@@ -237,11 +237,13 @@ export class MockBackend {
     ev.push({ kind: "log", svc, text: logs[fault] });
     if (fault === "bad_deploy") ev.push({ kind: "event", svc, text: `deploy ${BASE[svc].prev} -> ${this.versions[svc]} at T-2m, errors began 14s later` });
     const ups = this.upstreamOf(svc);
+    const conf = fault === "latency" ? 0.74 : fault === "dependency_timeout" ? 0.79 : 0.91;
     return {
+      causes: [{ svc, fault, confidence: conf, why: rb.cause, evidence: ev.slice(0, 2), primary: true }],
       root_cause: rb.cause,
       root_service: svc,
       fault_type: fault,
-      confidence: fault === "latency" ? 0.74 : fault === "dependency_timeout" ? 0.79 : 0.91,
+      confidence: conf,
       explanation:
         `${svc} is the earliest anomalous node on the impacted path and has no anomalous dependencies of its own, ` +
         `so upstream symptoms on ${ups.join(", ") || "no other services"} are downstream effects. ` +
@@ -366,6 +368,27 @@ export class MockBackend {
     this.faults = this.faults.filter((x) => x !== f);
   }
 
+  /** Turn a seeded bad_deploy into a compound incident: a payments memory leak was active at the same time. */
+  private compoundize(inc: IncidentDetail) {
+    if (!inc?.rca) return;
+    const t0 = inc.opened_ts;
+    inc.rca.causes.push({ svc: "payments", fault: "memory_leak", confidence: 0.82, primary: false,
+      why: "RSS kept climbing ~3 MB/s after the rollback; the session cache is never evicted, so the leak is independent of the deploy.",
+      evidence: [{ kind: "metric", text: "payments rss_mb = 486MB, +3.1 MB/s (baseline 140MB)" }] });
+    inc.title = `${inc.title} + memory leak`;
+    const act: Action = { id: id("ACT"), incident_id: inc.id, ts: t0 + 40, kind: "restart", svc: "payments", params: { rollback_plan: "none needed (idempotent)" }, status: "succeeded", approved_by: "policy", result: { ok: true, detail: "restart payments completed" }, risk: "low" };
+    inc.actions.push(act);
+    const vi = inc.timeline.findIndex((x) => x.kind === "verification_success");
+    const extra = [
+      { ts: t0 + 30, actor: "remediator", kind: "next_cause", text: "Also remediating memory_leak on payments: restart payments" },
+      { ts: t0 + 42, actor: "executor", kind: "action_done", text: "restart payments: ok" },
+    ];
+    inc.timeline.splice(vi < 0 ? inc.timeline.length : vi, 0, ...(extra as any));
+    const v = "Recovered after rollback payments + restart payments: error rate 0.3%, RSS flat, p95 within baseline for 30s";
+    if (vi >= 0) inc.timeline[vi + extra.length].text = v;
+    if (inc.verification) inc.verification.detail = v;
+  }
+
   private autoHealed(inc: IncidentDetail, a: Action, ts: number) {
     if (!inc.owner) return;
     const mttr = Math.round(ts - inc.opened_ts);
@@ -379,6 +402,7 @@ export class MockBackend {
     this.seedResolved("inventory", "crash", 3 * 3600, "inventory up = 0 (exit code 137)", "inventory healthy: up, error rate 0.2%, p95 within baseline for 30s");
     this.versions.payments = "1.4.3";
     this.seedResolved("payments", "bad_deploy", 2 * 3600, "payments error_rate = 18% right after 1.4.2 -> 1.4.3", "payments healthy on 1.4.2: error rate 0.3%, p95 within baseline for 30s");
+    this.compoundize(this.incidents[0]);
     this.versions.payments = BASE.payments.ver;
     this.seedResolved("gateway", "cpu_spike", 50 * 60, "gateway cpu = 94% (baseline 22%)", "gateway healthy: cpu 25%, p95 within baseline for 30s");
     // the only thing that needs a human: a critical action on the database tier
