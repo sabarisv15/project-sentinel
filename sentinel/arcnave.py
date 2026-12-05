@@ -158,9 +158,17 @@ def _profile(t: dict) -> dict:
         "infrastructure directly: every remediation goes through `sentinelctl action propose`, which Sentinel's policy "
         "approves, queues for a human (critical) or blocks. Evidence (metric values, log lines) goes in the RCA.\n\n"
         + chat_style())
+    name, role, watch = (t.get("name") or f"ArcMate {t.get('id')}", t.get("role") or "ArcNave on-call",
+                         scope.strip(", ") or "everything")
     friendly = plain.FRIENDLY.get(str(t.get("name") or ""))  # ArcNave's friendly names (seed ArcMates)
-    name, role, watch = friendly or (t.get("name") or f"ArcMate {t.get('id')}", t.get("role") or "ArcNave on-call",
-                                     scope.strip(", ") or "everything")
+    if friendly:  # each friendly field only while the fleet value is still the seed default; fleet changes flow
+        from .teammates import SEED
+        seed = next((x for x in SEED if x["name"] == t.get("name")), {})
+        name = friendly[0]
+        if not t.get("role") or t.get("role") == seed.get("role"):
+            role = friendly[1]
+        if (sc or {}) == (seed.get("scope") or {}) or not (svcs or sigs):
+            watch = friendly[2]
     return {"name": name, "role": role[:200], "instructions": instr[:10000], "scope": watch,
             "autonomy": "auto" if t.get("autonomy") in ("auto", "autonomous", None, "") else "review",
             "workspace": WORKSPACE, "avatar": {"shape": SHAPES[i % len(SHAPES)], "palette": PALETTES[i % len(PALETTES)]},
