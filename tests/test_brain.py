@@ -678,3 +678,63 @@ def test_custom_fault_validation_and_chaos_passthrough(monkeypatch, tmp_path):
     assert ok and ok["error_rate"] == 0.2 and ok["level"] == "ERROR"
     for bad in ({"error_rate": 2}, {"latency_ms": -1}, {"rss_growth_mb_s": 99}, {}, "nope", {"error_rate": "a"}):
         assert validate_custom(bad)[0] is None, bad
+
+
+# ------------------------------------------------------------------ dependency timeout vs callee, stale pool evidence
+def _ticks(db, t0, phases, step=2.0, seed=11):
+    """phases: list of (duration_s, [(fault, target), ...]); writes metrics+logs tick by tick."""
+    from sentinel.synth import TOPOLOGY as TP, apply_fault, normal
+    rnd = random.Random(seed)
+    ts = t0
+    for dur, faults in phases:
+        start = ts
+        while ts < start + dur:
+            m = {s: normal(s, rnd) for s in TP.nodes}
+            logs: list = []
+            for f, tgt in faults:
+                apply_fault(f, tgt, ts - start, m, logs, rnd, ts)
+            db.add_metrics([(ts, s, k, float(v)) for s, vals in m.items() for k, v in vals.items()])
+            for lts, svc, level, msg, extra in logs:
+                db.add_log(svc, level, msg, {"msg": msg, **extra}, ts=lts)
+            ts += step
+    return ts
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_dependency_timeout_on_payments_beats_idle_dbproxy(db, dirty):
+    t0 = time.time() - 400
+    phases = [(120, [])]
+    if dirty:  # an earlier pool exhaustion on dbproxy that has since drained
+        phases += [(40, [("db_pool_exhaustion", "dbproxy")]), (40, [])]
+    phases += [(40, [("dependency_timeout", "payments")])]
+    end = _ticks(db, t0, phases)
+    iid = db.create_incident("t", "sev1", ["gateway", "orders", "payments", "dbproxy"], 90, ts=end - 36)
+    ctx = build_context(db, iid, now=end)
+    v = ctx["signals"]["payments"]["dependency_verdicts"]["dbproxy"]
+    assert v["side"] == "caller" and v["callee_rps_drop"], v
+    rca = investigate(ctx, use_llm=False)
+    assert (rca["root_cause_service"], rca["fault"]) == ("payments", "dependency_timeout"), rca
+
+
+def test_dependency_guard_overrides_llm_blaming_idle_callee(db, monkeypatch):
+    monkeypatch.setenv("SENTINEL_LLM_DISABLED", "0")
+    resp = ('{"root_cause_service":"dbproxy","fault":"dependency_timeout","confidence":0.85,'
+            '"summary":"dbproxy silent wedge","evidence":[{"type":"metric","svc":"dbproxy","name":"rps","value":0}]}')
+    monkeypatch.setattr(llm, "_post", lambda *a, **k: resp)
+    t0 = time.time() - 300
+    end = _ticks(db, t0, [(120, []), (40, [("dependency_timeout", "payments")])])
+    iid = db.create_incident("t", "sev1", ["gateway", "orders", "payments"], 90, ts=end - 36)
+    rca = investigate(build_context(db, iid, now=end), use_llm=True)
+    assert rca["root_cause_service"] == "payments" and rca["guard"] == "dependency", rca
+    assert rca["llm_opinion"]["svc"] == "dbproxy"
+
+
+def test_compound_second_fault_found_after_pool_drains(db):
+    """S09: pool exhaustion on dbproxy + latency on payments; once the pool is fixed, payments must be next."""
+    t0 = time.time() - 400
+    end = _ticks(db, t0, [(120, []), (40, [("db_pool_exhaustion", "dbproxy"), ("latency", "payments")]),
+                          (30, [("latency", "payments")])])
+    iid = db.create_incident("t", "sev1", ["gateway", "orders", "payments", "dbproxy"], 90, ts=end - 66)
+    rca = investigate(build_context(db, iid, now=end), use_llm=False)
+    assert rca["root_cause_service"] == "payments", rca
+    assert rca["fault"] in ("latency", "dependency_timeout"), rca

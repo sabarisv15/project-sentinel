@@ -26,7 +26,7 @@ from ..kb import KnowledgeBase, make_signature
 from ..runbooks import FAULT_RUNBOOKS, FAULTS
 from ..topology import TOPOLOGY
 
-METRICS = ("up", "health", "latency_p95_ms", "error_rate", "cpu", "rss_mb", "pool_util", "rps", "replicas")
+METRICS = ("up", "health", "latency_p95_ms", "error_rate", "cpu", "rss_mb", "pool_util", "rps", "replicas", "inflight")
 FAULT_LIT = Literal["cpu_spike", "memory_leak", "latency", "error_burst", "crash", "bad_deploy",
                     "db_pool_exhaustion", "dependency_timeout", "unknown"]
 INJECTION_PAT = re.compile(r"(ignore (all|any|previous|prior)|disregard|system prompt|you are now|assistant:|"
@@ -267,6 +267,11 @@ def signals(ctx: dict, topo=TOPOLOGY) -> dict:
         out[s] = {
             "down": bool(up and up.get("min", 1) < 0.5) or any(lg["level"] == "FATAL" for lg in own_logs),
             "own_latency_excess_ms": round(max(0.0, lat_x - dep_lat, abs_own), 1),
+            "own_latency_now_ms": round(abs_own, 1),
+            # latency peaked earlier in the window but is back near baseline now (stale, e.g. a fault already fixed)
+            "latency_recovered": bool(_m(ctx, s, "latency_p95_ms") and lat_x >= 150
+                                      and lat_now - (_m(ctx, s, "latency_p95_ms").get("baseline") or 0) < 150
+                                      and lat_now < 0.5 * (_m(ctx, s, "latency_p95_ms").get("max") or 0)),
             "latency_excess_ms": round(lat_x, 1),
             "own_error_excess": round(max(0.0, err_x - dep_err), 4),
             "error_excess": round(err_x, 4),
@@ -275,6 +280,7 @@ def signals(ctx: dict, topo=TOPOLOGY) -> dict:
             "rss_growth_mb": round(max(0.0, rss.get("max", 0) - rss.get("baseline", 0)), 1) if rss else 0.0,
             "rss_slope_mb_s": rss.get("slope_per_s", 0.0) if rss else 0.0,
             "pool_util_max": _m(ctx, s, "pool_util").get("max"),
+            "pool_util_now": _m(ctx, s, "pool_util").get("now"),
             "deploy_events": _recent_deploys(ctx, s),
             "failed_actions": [a["kind"] for a in ctx.get("failed_attempts", []) if a.get("svc") == s],
             "deploy": ctx.get("deploy", {}).get(s, {}),
@@ -288,7 +294,56 @@ def signals(ctx: dict, topo=TOPOLOGY) -> dict:
             "slow_logs": sum(lg["count"] for lg in own_logs if "slow" in lg["msg"].lower()),
             "gc_logs": sum(lg["count"] for lg in own_logs if "gc" in lg["msg"].lower()),
         }
+    _dependency_verdicts(out, ctx, topo)
     return out
+
+
+def _pool_hot(f: dict) -> bool:
+    """Pool saturated NOW (a pool that was exhausted earlier in the window but has drained is stale evidence)."""
+    now, mx = f.get("pool_util_now"), f.get("pool_util_max") or 0
+    if now is not None:
+        return now >= 0.9
+    return mx >= 0.9 or bool(f.get("pool_exhausted_logs"))
+
+
+def _dependency_verdicts(sig: dict, ctx: dict, topo=TOPOLOGY) -> None:
+    """For every "timeout calling Y" edge, decide from Y's OWN signals whether the hang is on the caller side or in Y.
+    A callee that is healthy (no own errors/latency, pool not saturated) whose rps falls and whose in-flight count is
+    ~0 is idle BECAUSE the caller's requests never reach it - that is a consequence, not a wedged callee. A wedged
+    callee accumulates in-flight requests or shows its own latency/errors/pool saturation."""
+    for s, f in sig.items():
+        verdicts = {}
+        for d, n in (f.get("timeouts_calling") or {}).items():
+            if not d or d not in sig:
+                continue
+            g = sig[d]
+            rps, infl = _m(ctx, d, "rps"), _m(ctx, d, "inflight")
+            rps_now, rps_base = rps.get("now"), rps.get("baseline")
+            rps_drop = bool(rps and rps_base and rps_now is not None and rps_now < 0.3 * rps_base)
+            infl_now = infl.get("now") if infl else None
+            wedged = bool(infl_now is not None and infl_now >= 3)
+            callee_bad = bool(g.get("down") or _pool_hot(g) or g.get("own_latency_excess_ms", 0) >= 150
+                              or g.get("own_error_excess", 0) >= 0.08 or wedged)
+            if callee_bad:
+                side, why = "callee", (f"{d} itself is unhealthy (" + ", ".join(
+                    w for w, c in (("down", g.get("down")), ("pool saturated", _pool_hot(g)),
+                                   (f"own latency +{g.get('own_latency_excess_ms', 0):.0f}ms",
+                                    g.get("own_latency_excess_ms", 0) >= 150),
+                                   (f"own errors +{g.get('own_error_excess', 0):.0%}",
+                                    g.get("own_error_excess", 0) >= 0.08),
+                                   (f"in-flight {infl_now}", wedged)) if c) + ")")
+            else:
+                side = "caller"
+                why = (f"{d} is healthy (no own errors or latency, pool not saturated"
+                       + (f", in-flight {infl_now:g}" if infl_now is not None else "") + ")"
+                       + (f"; its rps fell {rps_base:g}->{rps_now:g} because {s}'s requests never reach it"
+                          if rps_drop else "")
+                       + f": the timeouts originate in {s}'s outbound path, root cause is {s}, not {d}")
+            verdicts[d] = {"side": side, "timeouts": n, "callee_rps_drop": rps_drop, "why": why}
+            if side == "caller":
+                g.setdefault("idle_because_callers_time_out", []).append(s)
+        if verdicts:
+            f["dependency_verdicts"] = verdicts
 
 
 # --------------------------------------------------------------------------------------------- fallback
@@ -313,7 +368,7 @@ def _ev_logs(ctx: dict, svc: str, pred, n: int = 2) -> list[dict]:
 
 def _unhealthy(sig: dict, ctx: dict, svc: str) -> bool:
     s = sig.get(svc, {})
-    return bool(s.get("down") or (s.get("pool_util_max") or 0) >= 0.9 or s.get("pool_exhausted_logs")
+    return bool(s.get("down") or _pool_hot(s)
                 or s.get("own_latency_excess_ms", 0) >= 150 or s.get("own_error_excess", 0) >= 0.08)
 
 
@@ -344,7 +399,9 @@ def hypotheses(ctx: dict, topo=TOPOLOGY) -> list[dict]:
                                                        "msg": f["deploy_events"][-1]}]
                 + _ev_logs(ctx, s, lambda lg: lg["level"] in ("ERROR", "FATAL"), 1))
         if (f.get("pool_util_max") or 0) >= 0.9 or f["pool_exhausted_logs"]:
-            add(s, "db_pool_exhaustion", 0.9, f"{s} connection pool saturated",
+            hot = _pool_hot(f)
+            add(s, "db_pool_exhaustion", 0.9 if hot else 0.45, f"{s} connection pool saturated" if hot else
+                f"{s} connection pool was saturated earlier but has drained (pool_util now {f.get('pool_util_now')})",
                 [_ev_metric(ctx, s, "pool_util")] + _ev_logs(ctx, s, lambda lg: "pool" in lg["msg"].lower(), 1))
         if f["rss_growth_mb"] >= 40 or (f["rss_slope_mb_s"] or 0) >= 0.8:
             add(s, "memory_leak", 0.8 + min(0.15, f["rss_growth_mb"] / 1000), f"{s} RSS grew "
@@ -356,7 +413,10 @@ def hypotheses(ctx: dict, topo=TOPOLOGY) -> list[dict]:
         healthy_deps = [d for d, n in f["timeouts_calling"].items() if d and not _unhealthy(sig, ctx, d)]
         if healthy_deps:
             d = max(healthy_deps, key=lambda x: f["timeouts_calling"][x])
-            add(s, "dependency_timeout", 0.82, f"{s} times out calling {d} while {d} itself looks healthy",
+            v = (f.get("dependency_verdicts") or {}).get(d) or {}
+            add(s, "dependency_timeout", 0.82 + (0.08 if v.get("callee_rps_drop") or f["own_error_excess"] >= 0.3
+                                                 else 0), f"{s} times out calling {d} while {d} itself looks healthy"
+                + (f" ({v['why']})" if v.get("why") else ""),
                 _ev_logs(ctx, s, lambda lg: "timeout" in lg["msg"].lower(), 2) + [_ev_metric(ctx, s, "latency_p95_ms"),
                                                                                   _ev_metric(ctx, d, "latency_p95_ms")])
         if f["own_error_excess"] >= 0.08 and not f["deploy_events"] and not f["down"]:
@@ -365,7 +425,9 @@ def hypotheses(ctx: dict, topo=TOPOLOGY) -> list[dict]:
             add(s, "error_burst", conf, f"{s} error rate +{f['own_error_excess']:.0%} not explained by its deps",
                 [_ev_metric(ctx, s, "error_rate")] + _ev_logs(ctx, s, lambda lg: lg["level"] == "ERROR"
                                                                and "upstream" not in lg["msg"].lower(), 1))
-        if f["own_latency_excess_ms"] >= 150 and not f["timeouts_calling"] and not (cpu_max and cpu_max >= 70):
+        still_slow = not f.get("latency_recovered")
+        slow_itself = f["own_latency_excess_ms"] >= 150 and still_slow and not (cpu_max and cpu_max >= 70)
+        if slow_itself and (not f["timeouts_calling"] or (f.get("own_latency_now_ms", 0) >= 150 and not healthy_deps)):
             add(s, "latency", 0.65 + min(0.15, f["own_latency_excess_ms"] / 4000),
                 f"{s} p95 latency +{f['own_latency_excess_ms']:.0f}ms beyond its dependencies",
                 [_ev_metric(ctx, s, "latency_p95_ms")] + _ev_logs(ctx, s, lambda lg: "slow" in lg["msg"].lower(), 1))
@@ -425,7 +487,11 @@ If "failed_attempts" lists actions that already ran and did NOT restore health, 
 - db_pool_exhaustion: pool_util ~1.0 and "pool exhausted" on the db proxy; callers time out calling it
 - memory_leak: steadily growing rss_mb on that service
 - cpu_spike: cpu near 100% on that service, latency up
-- dependency_timeout: service X logs "timeout calling Y" while Y itself is healthy => root is X (its outbound calls hang)
+- dependency_timeout: service X logs "timeout calling Y" while Y itself is healthy => root is X (its outbound calls hang).
+  Read signals[X].dependency_verdicts[Y]: side "caller" means Y has no own errors/latency and its pool is fine; Y's rps
+  dropping and in-flight ~0 are a CONSEQUENCE (X's requests never reach Y), NOT a silent wedge of Y. Blame Y only when
+  the verdict side is "callee" (Y down, pool saturated now, own latency/errors, or in-flight piling up).
+- A pool saturated earlier in the window that has drained now (pool_util_now low) is stale evidence, not the cause.
 - error_burst: a service returns many 5xx with its own stack traces (not "upstream error from ...")
 - latency: a service is slow by itself (own latency excess), without CPU saturation or timeouts
 Respond with ONLY one JSON object, no prose:
@@ -521,6 +587,16 @@ def investigate(context: dict, use_llm: bool = True) -> dict:
                 # deterministic guard: a version change right before the failure is the decisive evidence
                 fb["fallback_reason"] = "deploy guard: version change precedes the failure"
                 fb["guard"] = "deploy"
+                fb["llm_opinion"] = {"svc": out["root_cause_service"], "fault": out["fault"],
+                                     "confidence": out["confidence"]}
+                return fb
+            sig = context.get("signals") or {}
+            v = ((sig.get(fb["root_cause_service"]) or {}).get("dependency_verdicts") or {})
+            if fb["fault"] == "dependency_timeout" and out["root_cause_service"] in v and \
+                    v[out["root_cause_service"]].get("side") == "caller":
+                # deterministic guard: the blamed callee is healthy by its own signals; the caller's outbound path hangs
+                fb["fallback_reason"] = "dependency guard: " + v[out["root_cause_service"]]["why"]
+                fb["guard"] = "dependency"
                 fb["llm_opinion"] = {"svc": out["root_cause_service"], "fault": out["fault"],
                                      "confidence": out["confidence"]}
                 return fb
