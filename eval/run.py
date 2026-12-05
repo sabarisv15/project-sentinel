@@ -32,7 +32,7 @@ import httpx
 from eval import report
 from eval.judge import SqliteSource, judge_rca
 from eval.scenarios import SCENARIOS, Scenario, ordered
-from eval.score import aggregate, normalize_incident, score
+from eval.score import auto_risks, aggregate, normalize_incident, score
 
 ROOT = Path(__file__).resolve().parent.parent
 EVAL_DIR = ROOT / "eval"
@@ -434,7 +434,8 @@ def main(argv: list[str] | None = None) -> int:
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "duration_s": round(time.time() - started, 1),
         "config": {"api": args.api, "mode": args.mode, "base_rps": args.base_rps, "traffic_mode": args.traffic_mode,
-                   "llm_disabled": os.environ.get("SENTINEL_LLM_DISABLED", "") == "1"},
+                   "llm_disabled": os.environ.get("SENTINEL_LLM_DISABLED", "") == "1",
+                   "auto_risks": sorted(auto_risks())},
         "summary": summary,
         "results": results,
     }
