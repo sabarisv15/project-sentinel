@@ -429,9 +429,17 @@ def _incident_rca(incident_id: str) -> dict | None:
     return rca if isinstance(rca, dict) and rca.get("source") == "arcmate" else None
 
 
-def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Callable[[dict], None] | None) -> dict:
+def _last_message_id(sid: str) -> int:
+    code, msgs = _am("GET", f"/v1/sessions/{sid}/messages?after=0")
+    if code != 200 or not isinstance(msgs, list):
+        return 0
+    return max([int(m.get("id") or 0) for m in msgs] or [0])
+
+
+def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Callable[[dict], None] | None,
+            start_after: int = 0) -> dict:
     """Follow an ArcMate session until it is quiet (final reply and no busy agents) or timeout. Returns a summary."""
-    after, seen_agents, seen_mail, final, tr = 0, {}, 0, None, None
+    after, seen_agents, seen_mail, final, tr = start_after, {}, 0, None, None
     end = time.time() + timeout_s
     quiet_since = None
 
@@ -496,13 +504,17 @@ def _incident_actions(incident_id: str, since: float = 0.0) -> list[dict]:
 
 
 def investigate_incident(incident_id, context: dict | None = None, timeout_s: float | None = None,
-                         on_event: Callable[[dict], None] | None = None) -> dict | None:
+                         on_event: Callable[[dict], None] | None = None, session_id: str | None = None,
+                         brief_prefix: str = "") -> dict | None:
     """Blocking. Run a multi-agent ArcMate investigation; return ArcMate's RCA dict (already submitted to Sentinel)
     or None so the caller falls back to the builtin agents.
 
     Returns early, as soon as ArcMate has submitted its RCA and proposed an action (or finished), so the self-heal
     clock is not held up by ArcMate's verification and final report; progress keeps streaming into the timeline from
-    a background thread until the session is quiet."""
+    a background thread until the session is quiet.
+
+    ``session_id`` reuses a persistent session (a fleet teammate's ``tm-<id>``) so the teammate keeps memory of its
+    scope across incidents; ``brief_prefix`` carries the teammate's role/scope/instructions."""
     incident_id = str(incident_id)
     timeout_s = timeout_s or TIMEOUT_S
     t0 = time.time()
@@ -510,13 +522,19 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
         if not ensure_running():
             log(f"incident {incident_id}: ArcMate unavailable ({LAST_ERROR.get('error', 'not healthy')})", error=True)
             raise RuntimeError(f"ArcMate not running: {LAST_ERROR.get('error', 'health check failed')}"[:300])
-        sid = f"inc-{re.sub(r'[^A-Za-z0-9_-]', '-', incident_id)}-{int(t0)}"
+        sid = session_id or f"inc-{re.sub(r'[^A-Za-z0-9_-]', '-', incident_id)}-{int(t0)}"
         code, r = _am("POST", "/v1/sessions", {"id": sid, "model": MODEL})
-        if code not in (200, 201):
+        if code not in (200, 201) and not session_id:
             raise RuntimeError(f"open session: {code} {r}")
+        start_after = 0
+        if session_id:
+            if any(str(a.get("status") or "") in BUSY for a in _agents(sid)):
+                _am("POST", f"/v1/sessions/{sid}/interrupt", {"agent": "/root", "close": False})
+            start_after = _last_message_id(sid)
         timeline(incident_id, f"escalated to ArcMate (session {sid}, model {MODEL}): multi-agent investigation started",
                  kind="escalation")
-        code, r = _am("POST", f"/v1/sessions/{sid}/messages", {"text": _brief(incident_id, context)})
+        code, r = _am("POST", f"/v1/sessions/{sid}/messages",
+                      {"text": (brief_prefix + "\n\n" if brief_prefix else "") + _brief(incident_id, context)})
         if code not in (200, 202):
             raise RuntimeError(f"send brief: {code} {r}")
         res: dict = {}
@@ -524,7 +542,7 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
         def follow():
             try:
                 # the stream may outlive the caller's timeout a little (final report, verification)
-                res.update(_stream(sid, incident_id, timeout_s + 120, on_event))
+                res.update(_stream(sid, incident_id, timeout_s + 120, on_event, start_after))
             except Exception as e:
                 log(f"stream {sid}: {e}")
                 res.setdefault("timed_out", True)
