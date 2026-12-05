@@ -22,7 +22,7 @@ test:
 	$(PY) -m pytest -q
 
 demo:           ## inject a fault and watch Sentinel self-heal (needs `make dev` running)
-	$(PY) -m services.demo $(FAULT) $(SVC)
+	$(PY) -m services.demo $(or $(FAULT),db_pool_exhaustion) $(SVC)
 
 eval:
 	$(PY) -m eval.run

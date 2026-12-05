@@ -1,0 +1,7 @@
+.git
+.venv
+var
+**/node_modules
+dashboard/dist
+**/__pycache__
+eval/captures
