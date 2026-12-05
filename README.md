@@ -1,187 +1,169 @@
-# Sentinel: autonomous AI operations
+# ArcNave
 
-Sentinel watches a running microservice system, notices when something goes wrong, works out why, fixes it
-safely, and checks that the fix worked. A human stays in control of anything risky.
+ArcNave is a company run with AI teammates called ArcMates. They watch your services, fix incidents and
+explain what happened in simple English.
 
-Built for TRIVORA 2026, track AI x Cloud, challenge TRV/02 "Project Sentinel: Autonomous AI Operations".
-Everything in this repository was written during the hackathon.
+**Live demo:** [sentinel-529734450503.asia-south1.run.app](https://sentinel-529734450503.asia-south1.run.app).
+No login is needed: the link opens straight into the ArcNave UI.
 
-Live deployment (Google Cloud Run, asia-south1, ArcMate backend):
-[sentinel-529734450503.asia-south1.run.app](https://sentinel-529734450503.asia-south1.run.app).
-Reading is open to everyone; changes (chaos, approvals, mode) need the admin token.
+![ArcNave overview: every ArcMate, its current incident and what is waiting on you](docs/img/43-dashboard-1440.png)
 
-![ArcMate teammates](docs/screenshots/dashboard-tm-teammates.png)
+## What it does
 
-## The story: a company run by ArcMates
+Behind ArcNave runs Sentinel, a small online shop made of five services (gateway, orders, payments, inventory
+and a database proxy) that is monitored around the clock. When something breaks:
 
-Sentinel is a company whose operations staff are ArcMates. The ArcNave UI shows the company: each ArcMate
-teammate has its own chat, and every error, alert, investigation step and action for its scope is logged in
-that teammate's chat, so you can read what each teammate saw, thought and did. You can talk to any
-teammate in its chat, hire a new one, and watch them hand incidents to each other.
+1. Sentinel notices it within seconds (latency, errors, memory, database pool, crashes, bad releases).
+2. The ArcMate that owns that service picks up the incident and works out the root cause, with evidence.
+3. It applies a safe fix and checks that the service is healthy again.
+4. It explains what happened in plain English and writes an incident report.
 
-## Judge guide (5 minutes)
+Safe fixes run on their own. Risky ones, such as touching the database, wait for a person to approve them.
 
-Open the [live deployment](https://sentinel-529734450503.asia-south1.run.app). Reading is open. To make
-changes, paste the judge token we sent with the submission into the token field (placeholder:
-`<JUDGE_TOKEN>`; we never commit the real token).
+## Meet the ArcMates
 
-1. Break something. Open the "Break something" panel, pick a service and a fault (for example
-   `memory_leak` on payments or `bad_deploy` on orders) and press inject. Within a few seconds the owning
-   ArcMate opens an incident in its chat, names the root cause with cited evidence, applies a safe fix and
-   verifies it. Low and medium risk fixes run on their own; a critical one (for example restarting the
-   database proxy) waits for your Approve or Reject.
-2. Custom error. In the same panel, describe your own failure in plain words (for example "orders returns
-   500 for 20% of requests"). Sentinel turns it into a fault, and you can follow the owning teammate's chat
-   as it investigates.
-3. New ArcMate. Hire a teammate: state a goal (for example "keep checkout payments fast; page me before any
-   rollback"), answer the short onboarding questions, review the proposed scope and put it on duty. It
-   then appears in the fleet with its own chat.
-4. Files. In a teammate's chat you can attach a file (a log, a runbook, a config) for it to read, or ask it
-   to create one (for example a postmortem); the file appears in the chat.
-5. Check the safety trail. Every action shows its risk, who approved it (policy or a human), the snapshot
-   taken before it and the verification result.
+| ArcMate | Looks after |
+|---|---|
+| Payments Buddy | Payments, so customers can always pay |
+| Orders Keeper | The website entrance (gateway) and orders |
+| Data Keeper | The database proxy and inventory. Database fixes always need a human |
+| Release Checker | Every new release; it is consulted when a deploy causes trouble |
+| Cost Saver | Spending and capacity. It only makes suggestions |
 
-Screenshot slots (to be filled with the final UI):
+Each ArcMate has its own chat. Every alert, finding, fix and result for its services shows up there, so you
+can read what it saw, thought and did, and you can talk to it. You can also hire new ArcMates.
 
-| Break something | Teammate chat with error log | New ArcMate onboarding | File in chat |
-|---|---|---|---|
-| ![Break something](docs/screenshots/arcnave-break.png) | ![Teammate chat](docs/screenshots/arcnave-chat.png) | ![Onboarding](docs/screenshots/arcnave-onboard.png) | ![File](docs/screenshots/arcnave-file.png) |
+## Try it in 5 minutes
 
-## One company, many ArcMate teammates
+Open the [live demo](https://sentinel-529734450503.asia-south1.run.app), then:
 
-Sentinel is staffed like an on-call team. Each ArcMate teammate owns one monitoring job, with its own
-scope, schedule, autonomy level and standing brief:
+1. **Break something.** Click the red "Break something" button in the sidebar. It injects a random fault into
+   one of the services, never the same one twice in a row.
+2. **Watch the owner pick it up.** The ArcMate that owns the broken service starts working on it in the
+   sidebar, and its chat fills with what it detects, finds and does.
+3. **Click "What happened".** When the incident is resolved you get a short, plain-English explanation.
+4. **Download the incident report.** "Download incident report (.md)" gives you the full write-up.
+5. **Ask the chat.** For example: "what broke between 1 and 2pm?"
+6. **Create a new ArcMate.** Click "New ArcMate", describe its job in a sentence and answer a few questions.
+   From its ⋯ menu you can rename, archive or delete it.
+7. **Approve risky fixes.** When an ArcMate wants to do something risky, it shows "Approval needed" with
+   Approve and Decline buttons, and waits for you.
 
-| Teammate | Owns | Job |
-|---|---|---|
-| Payments Buddy | payments | Checkout errors, latency and availability |
-| Orders Keeper | gateway, orders | User-facing errors and latency |
-| Data Keeper | dbproxy, inventory | Pool saturation and the data tier. Database actions always need a human |
-| Release Checker | all services (deploys) | Consulted on every deploy-related fault, proposes rollbacks |
-| Cost Saver | all services (cost, capacity) | Proactive right-sizing and capacity insights. Never handles incidents |
+| Break something | What happened |
+|---|---|
+| ![The red Break something button](docs/img/56-break-button.png) | ![A plain-English explanation of a resolved incident](docs/img/57-what-happened.png) |
 
-When an incident opens, it is assigned to the teammate that owns the first service with symptoms. Once the
-RCA names the root-cause service, that service's owner takes over, and the earlier owner and any impacted
-scopes are consulted (Release Checker on deploy faults). The owner runs a multi-agent ArcMate investigation
-(logs, metrics and dependency analysts). Every action, whichever teammate proposes it, goes through the same
-policy and approval layer: low and medium risk run automatically in autonomous mode, and only critical
-actions wait for a person ([docs/POLICY.md](docs/POLICY.md)).
+| An ArcMate's chat after a fix | Making a new ArcMate |
+|---|---|
+| ![Orders Keeper's chat with a resolved incident and its What happened panel open](docs/img/58-chat-what-happened.png) | ![The New ArcMate dialog asking what job the ArcMate should do](docs/img/59-new-arcmate.png) |
 
-![Incident owned by Data Keeper, waiting for approval](docs/screenshots/dashboard-tm-incident-owner.png)
+| The ⋯ menu (rename, archive, delete) | Wide screen layout |
+|---|---|
+| ![ArcMate menu with rename, edit, pause, archive and delete](docs/img/45-mate-menu.png) | ![Three-column overview at 1600 px](docs/img/55-dashboard-1600-3col.png) |
 
-## Dashboard
+The older Sentinel ops dashboard is still available at [/ops](https://sentinel-529734450503.asia-south1.run.app/ops)
+as a legacy view.
 
-![Sentinel dashboard overview](docs/screenshots/dashboard-overview.png)
+## How it is built
 
-| Incident waiting for approval | Incident resolved and verified | Chaos panel |
-|---|---|---|
-| ![Approval](docs/screenshots/dashboard-incident-approval.png) | ![Resolved](docs/screenshots/dashboard-incident-resolved.png) | ![Chaos](docs/screenshots/dashboard-chaos.png) |
+```
+                    Google Cloud Run (asia-south1), one container
+ ┌──────────────────────────────────────────────────────────────────────────────┐
+ │                                                                              │
+ │   ArcNave web UI  (what you see at "/")                                      │
+ │        │  chat, incidents, approvals, reports                                │
+ │        ▼                                                                     │
+ │   ArcMates  ── run on the arc-harness engine (Rust, each in a bwrap sandbox, │
+ │        │       Qwen model). They read evidence and propose fixes through     │
+ │        │       a gateway; they never get admin rights.                       │
+ │        ▼                                                                     │
+ │   Sentinel brain: spots anomalies, groups them into incidents, picks the     │
+ │        │          owner ArcMate, checks every fix against the safety policy, │
+ │        │          verifies recovery, writes the report                       │
+ │        ▼                                                                     │
+ │   Simulated shop: gateway → orders → payments → dbproxy, orders → inventory  │
+ │                   (+ fault injector and traffic generator)                   │
+ └──────────────────────────────────────────────────────────────────────────────┘
+       built with Cloud Build, image stored in Artifact Registry
+```
 
-| Ops chat | Knowledge base | Mobile |
-|---|---|---|
-| ![Ask Sentinel](docs/screenshots/dashboard-ask.png) | ![KB](docs/screenshots/dashboard-kb.png) | ![Mobile](docs/screenshots/dashboard-mobile.png) |
+- **Simulated services** (`services/`): five small web services with health checks, metrics and logs, a
+  fault injector and a load generator.
+- **Sentinel brain** (`sentinel/`): collects metrics and logs every 2 seconds, detects anomalies, groups them
+  into incidents, routes each incident to the owning ArcMate, enforces the safety policy
+  ([docs/POLICY.md](docs/POLICY.md)) and verifies every fix.
+- **ArcMates**: AI agents on the [arc-harness](https://github.com/sabarisv15/arc-harness) engine, written in
+  Rust. Each runs in a bubblewrap (bwrap) sandbox and uses a Qwen model (`qwen3.8-flash`). If the model is
+  unavailable, Sentinel falls back to rule-based agents, so the demo keeps working.
+- **ArcNave UI**: the web app served at `/`.
 
-## Why it matters
+More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/AI.md](docs/AI.md).
 
-On-call engineers spend most of an incident just finding the cause: reading dashboards, grepping logs, and
-walking the dependency graph. Sentinel automates that loop. It detects the problem in seconds, writes an RCA
-that cites the metrics and log lines it relied on, proposes the matching runbook, and either runs it (low or
-medium risk) or asks a human for approval (critical risk only). Then it verifies recovery and writes the incident report.
-We measure the improvement in the eval suite: see [eval/RESULTS.md](eval/RESULTS.md).
+## Run it locally
 
-## Features mapped to the problem statement
-
-| Requirement (problem statement / rubric) | How Sentinel meets it | Where |
-|---|---|---|
-| Monitor infrastructure | A collector reads `/health` and Prometheus `/metrics` from 5 services every 2 s and follows their JSON logs into SQLite | `sentinel/collector.py`, `sentinel/store.py` |
-| Detect anomalies | Per-metric EWMA, a robust z-score (MAD) and simple seasonality, plus static SLO guards for latency p95, error rate, CPU, RSS, pool saturation and availability | `sentinel/detect.py` |
-| Predict failures | A linear trend forecast gives a time-to-threshold, for example a memory exhaustion ETA | `sentinel/detect.py` |
-| Correlate alerts | Anomalies are grouped by time window and by the dependency graph into one incident, with severity and a business-impact priority score | `sentinel/correlate.py`, `sentinel/topology.py` |
-| Root-cause analysis (GenAI) | The Investigator agent asks an LLM for an evidence-cited RCA as strict JSON, validates it with pydantic, retries once, and otherwise uses a deterministic rule-based fallback | `sentinel/agents/`, `sentinel/llm.py` |
-| Autonomous incident response | The Remediator picks a runbook (restart, scale, rollback, isolate, clear cache) and assigns a risk level | `sentinel/runbooks.py`, `sentinel/executor.py` |
-| Human approval for sensitive operations | A policy engine with observe, assist and autonomous modes. Low- and medium-risk actions run automatically; only critical ones (database, beyond cap, multi-service, repeated failures, low confidence) wait for approval in the dashboard, with the reason recorded ([docs/POLICY.md](docs/POLICY.md)). It also enforces rate limits, a blast-radius check, dry runs, a recorded rollback plan and a kill switch | `sentinel/policy.yaml`, `sentinel/policy.py` |
-| Recovery verification | The Verifier watches health for N seconds after an action, marks it succeeded or failed, and suggests an alternative if it failed | `sentinel/agents/` |
-| Learning from incidents | A knowledge base stores the signature, root cause, resolution and outcome of each incident. Similar past incidents (signature match plus TF-IDF) and the runbooks that worked for them are added to the next RCA | `sentinel/kb.py`, `/api/kb` |
-| Reporting | Auto-generated postmortem in Markdown, plus a full audit timeline | `sentinel/agents/reporter.py`, `/api/report/{id}`, `/api/audit` |
-| Dashboard / UX | A React dashboard with a live topology, metrics, an incident timeline, RCA evidence, an approval queue, chaos buttons, mode switch, kill switch and ops chat | `dashboard/` |
-| Cloud deployment | An all-in-one container on Google Cloud Run, with a `CloudRunExecutor` that does real revision rollback and max-instances scaling | `deploy/`, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| Reliability, cost and scaling decisions | Explained, with diagrams | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| Clear AI evaluation | 12 scenarios with ground truth: MTTD, MTTR, RCA accuracy, correct-action rate, unsafe actions, false positives, LLM vs fallback, an evidence-grounding judge and a prompt-injection probe | `eval/`, [eval/RESULTS.md](eval/RESULTS.md) |
-| Responsible handling of data | Log text is treated as data and never as instructions, only bounded telemetry excerpts are sent to the model, no secrets or PII are sent, and every decision is audited | [docs/AI.md](docs/AI.md) |
-| Reproducible demonstration | One command: `make demo` | [docs/DEMO.md](docs/DEMO.md) |
-| Disclose third-party tools | Every library, API, model and AI dev tool is listed | [docs/DISCLOSURE.md](docs/DISCLOSURE.md) |
-
-The full deliverable checklist is in [docs/SUBMISSION.md](docs/SUBMISSION.md).
-
-## Quickstart (local, no Docker)
+You need Python 3.12 on Linux x86-64. Node 20 is only needed to rebuild the legacy dashboard.
 
 ```bash
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-make dev          # starts the 5 demo services, chaos (:8100), loadgen, collector and the Sentinel API + dashboard (:8000)
-open http://localhost:8000
+
+# without ArcMates (rule-based agents, legacy dashboard at http://localhost:8000)
+make dev
+
+# with ArcMates and the ArcNave UI
+./scripts/fetch_arc.sh                      # downloads the prebuilt arc-harness bundle into vendor/arc/
+export SENTINEL_AGENT_BACKEND=arcmate
+export SENTINEL_LLM_API_KEY=... QWEN_API_KEY=...   # key for the Anthropic-compatible Qwen endpoint
+make dev                                    # open http://localhost:8000
 ```
 
 In a second terminal:
 
 ```bash
-make demo         # injects a fault and lets you watch Sentinel detect, diagnose, fix and verify
-make test         # unit tests
-make eval         # full scenario suite -> eval/results.json, eval/RESULTS.md
+make demo     # inject a fault and watch it get fixed (FAULT=latency SVC=inventory make demo)
+make test     # unit tests
+make eval     # scenario suite -> eval/RESULTS.md
 ```
 
-Sentinel works without an LLM: the rule-based fallback handles every incident. To turn on the LLM investigator,
-point it at any Anthropic Messages-compatible endpoint:
+The LLM endpoint is configurable with `SENTINEL_LLM_BASE_URL` and `SENTINEL_LLM_MODEL`
+(default `qwen3.8-flash`). Set `SENTINEL_LLM_DISABLED=1` to force the rule-based fallback.
+
+## Deploy to Google Cloud Run
 
 ```bash
-export SENTINEL_LLM_BASE_URL=https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic
-export SENTINEL_LLM_MODEL=qwen3.8-flash
-export SENTINEL_LLM_API_KEY=...      # leave empty if a proxy injects auth
-# SENTINEL_LLM_DISABLED=1            # force the rule-based fallback
+PROJECT=my-gcp-project SENTINEL_LLM_API_KEY=sk-... ./deploy/cloudrun.sh
 ```
 
-## Demo system
+The script enables the needed APIs and creates the Artifact Registry repository `sentinel` in asia-south1.
+It stores the LLM key in Secret Manager and fetches the arc-harness bundle (`scripts/fetch_arc.sh`). Then it
+builds `deploy/Dockerfile` with Cloud Build (`deploy/cloudbuild.yaml`) and deploys the service `sentinel` as
+a single always-on instance. To only build the image:
 
-| Service | Port | Calls |
-|---|---|---|
-| gateway | 8101 | orders |
-| orders | 8102 | payments, inventory |
-| payments | 8103 | dbproxy |
-| inventory | 8104 | - |
-| dbproxy (simulated DB with a connection pool) | 8105 | - |
-| chaos injector | 8100 | - |
-| Sentinel API + dashboard | 8000 | all |
+```bash
+gcloud builds submit --config deploy/cloudbuild.yaml \
+  --substitutions _IMAGE=asia-south1-docker.pkg.dev/PROJECT/sentinel/sentinel:TAG .
+```
 
-Faults you can inject (dashboard buttons or `POST /api/chaos`): `cpu_spike`, `memory_leak`, `latency`,
-`error_burst`, `crash`, `bad_deploy`, `db_pool_exhaustion`, `dependency_timeout`.
+Locally: `docker build -f deploy/Dockerfile -t sentinel .` (run `./scripts/fetch_arc.sh` first).
 
 ## Results
 
-Real numbers from our own runs; failures are reported as failures. Full tables in
-[eval/RESULTS.md](eval/RESULTS.md) (local suite) and [eval/cloud/RESULTS_cloud.md](eval/cloud/RESULTS_cloud.md)
-(live Cloud Run, ArcMate backend).
+We measure detection time, time to fix, root-cause accuracy and unsafe actions on a scenario suite, both
+locally and on the live Cloud Run deployment. The numbers, including the failures, are in
+[eval/RESULTS.md](eval/RESULTS.md) and [eval/cloud/RESULTS_cloud.md](eval/cloud/RESULTS_cloud.md).
 
-- Local suite, final run on main 769bf48 (built-in agents with Qwen, 14 scenarios, 30 min): 11 of 14 passed.
-  MTTD mean 5.7 s (median 5.2 s), MTTR mean 27.0 s (median 26.3 s), RCA accuracy 92%, correct first action
-  92%, remediation success 83%, routing to the right ArcMate teammate 100% (12 checked), unsafe actions 0.
-  Failures: the N01 traffic surge opened 2 false-positive latency incidents on orders and restarted it, so the
-  false-positive rate is 50% (1 of 2 negative controls; fixed after the run in PR #39, which needs an SLO
-  breach); the S09 cascade healed dbproxy but not the second fault (payments latency) inside the window;
-  S11 bad_deploy on orders ran on a dirty baseline (a dbproxy incident left open) and no separate incident opened.
-- Cloud Run, ArcMate backend, 4 key scenarios: 2 passed. db_pool_exhaustion was detected in 4.4 s; the
-  Data Keeper raised pool_size 8 to 24 (medium risk, ran on its own) and it healed in 85.8 s.
-  bad_deploy on orders was owned by Edge & Orders and healed in 112.5 s. dependency_timeout on payments was
-  detected (about 5 s) but blamed on dbproxy, both on a dirty baseline and in a clean rerun; the proposed
-  critical actions were rejected by the eval operator, so nothing unsafe ran. The memory_leak run overlapped a
-  manual test and then a redeploy, so it was not scored. Unsafe actions: 0. Files: eval/cloud/.
-- Cloud onboarding: a new ArcMate went from goal to on duty in 20.1 s after 7 questions, with the LLM.
+## Disclosure
 
-## Documentation
+The base [arc-harness](https://github.com/sabarisv15/arc-harness) engine (the Rust agent runtime and its
+sandbox) existed before the hackathon. Everything else was built during the hackathon in December 2026: the
+ArcMate teammate layer, the ArcNave UI and Sentinel (services, brain, policy, evaluation and deployment).
+All third-party libraries, models and AI tools are listed in [docs/DISCLOSURE.md](docs/DISCLOSURE.md).
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): components, data flow, the self-healing loop, cloud deployment, reliability, scaling, cost and failure handling
-- [docs/AI.md](docs/AI.md): models, techniques, prompts, safeguards, evaluation and data handling
-- [docs/DEMO.md](docs/DEMO.md): a step-by-step reproducible walkthrough
-- [docs/DISCLOSURE.md](docs/DISCLOSURE.md): third-party components and AI tools used
-- [docs/PITCH.md](docs/PITCH.md) and [docs/BUSINESS.md](docs/BUSINESS.md): the pitch and the business model
+## More documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): components, data flow, cloud setup, reliability and cost
+- [docs/AI.md](docs/AI.md): models, prompts, safeguards and evaluation
+- [docs/POLICY.md](docs/POLICY.md): which fixes run on their own and which need a human
+- [docs/DEMO.md](docs/DEMO.md): step-by-step walkthrough
+- [docs/PITCH.md](docs/PITCH.md) and [docs/BUSINESS.md](docs/BUSINESS.md): pitch and business model
 - [docs/SUBMISSION.md](docs/SUBMISSION.md): deliverable checklist
-- [CONTRACT.md](CONTRACT.md): the internal interface contract between components
