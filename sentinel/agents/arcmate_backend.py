@@ -195,8 +195,9 @@ def start_gateway() -> bool:
 
 # --------------------------------------------------------------------------------------------- ArcMate process
 def arc_bin() -> str | None:
-    cands = [os.environ.get("SENTINEL_ARC_BIN", ""), str(REPO / "vendor" / "arc" / "arc-rc1"), "/opt/arc/arc-rc1",
-             shutil.which("arc-rc1") or ""]
+    cands = [os.environ.get("SENTINEL_ARC_BIN", ""), str(REPO / "vendor" / "arc" / "arc-rc1"),
+             str(REPO / "vendor" / "arc" / "arc-harness"), "/opt/arc/arc-rc1", "/opt/arc/arc-harness",
+             shutil.which("arc-rc1") or "", shutil.which("arc-harness") or ""]
     return next((c for c in cands if c and os.path.isfile(c) and os.access(c, os.X_OK)), None)
 
 
