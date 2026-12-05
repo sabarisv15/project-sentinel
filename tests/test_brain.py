@@ -642,3 +642,39 @@ def test_engine_awaiting_approval_closes_when_health_restored(db, clock, monkeyp
     acts = db.list_actions(incs[0]["id"])
     assert acts and all(a["status"] != "pending_approval" for a in acts)
     assert ("restart", "dbproxy") not in ex.calls
+
+# ------------------------------------------------------------------ custom chaos fault
+def test_custom_fault_detected_and_diagnosed_from_evidence(db):
+    spec = {"log_line": "license server rejected token: quota exceeded", "error_rate": 0.45, "latency_ms": 0,
+            "rss_growth_mb_s": 0}
+    t0 = time.time() - 200
+    generate(db, "custom", "payments", t0, baseline_s=120, fault_s=40, custom=spec)
+    iid = db.create_incident("custom", "sev2", ["payments"] + sorted(__import__("sentinel.topology").topology
+                                                                    .TOPOLOGY.upstream("payments")), 50, ts=t0 + 125)
+    ctx = build_context(db, iid, now=t0 + 160)
+    assert any("license server" in lg["msg"] for lg in ctx["logs"]), "custom log line must reach the investigator"
+    rca = investigate(ctx, use_llm=False)
+    assert rca["root_cause_service"] == "payments", rca
+    assert rca["fault"] in ("error_burst", "unknown", "bad_deploy"), rca  # closest runbook or unknown
+    assert rca["evidence"]
+
+
+def test_custom_fault_latency_and_rss_in_sim(db):
+    rnd = random.Random(1)
+    from sentinel.synth import TOPOLOGY, apply_fault, normal
+    m = {s: normal(s, rnd) for s in TOPOLOGY.nodes}
+    base_lat, base_rss = m["inventory"]["latency_p95_ms"], m["inventory"]["rss_mb"]
+    logs: list = []
+    apply_fault("custom", "inventory", 10, m, logs, rnd, time.time(),
+                {"log_line": "cache shard 3 unreachable", "latency_ms": 900, "rss_growth_mb_s": 2})
+    assert m["inventory"]["latency_p95_ms"] >= base_lat + 900
+    assert m["inventory"]["rss_mb"] >= base_rss + 20
+    assert any(lg[3] == "cache shard 3 unreachable" for lg in logs)
+
+
+def test_custom_fault_validation_and_chaos_passthrough(monkeypatch, tmp_path):
+    from services.common import validate_custom
+    ok, _ = validate_custom({"log_line": "x", "error_rate": 0.2})
+    assert ok and ok["error_rate"] == 0.2 and ok["level"] == "ERROR"
+    for bad in ({"error_rate": 2}, {"latency_ms": -1}, {"rss_growth_mb_s": 99}, {}, "nope", {"error_rate": "a"}):
+        assert validate_custom(bad)[0] is None, bad
