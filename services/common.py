@@ -165,8 +165,7 @@ class Limiter:
         fut = asyncio.get_running_loop().create_future()
         self._waiters.append(fut)
         try:
-            await asyncio.wait_for(asyncio.shield(fut), timeout)
-            return True
+            return bool(await asyncio.wait_for(asyncio.shield(fut), timeout))
         except asyncio.TimeoutError:
             if fut.done() and fut.result():
                 self.release()  # granted just as we timed out
@@ -177,6 +176,16 @@ class Limiter:
     def release(self) -> None:
         self.in_use = max(0, self.in_use - 1)
         self._wake()
+
+    def drop_waiters(self) -> int:
+        """Fail every queued waiter immediately (clear_queue). Returns how many were dropped."""
+        n = 0
+        while self._waiters:
+            fut = self._waiters.popleft()
+            if not fut.done():
+                fut.set_result(False)
+                n += 1
+        return n
 
 
 class ServiceError(Exception):
@@ -240,6 +249,10 @@ class ServiceRuntime:
         self.extra_gauges: dict[str, float] = {}
         self.pool: Limiter | None = None
         self.leaked_conns = 0
+        self.leak_cap = 0
+        self._rl_tokens = 0.0
+        self._rl_ts = time.time()
+        self.shed = 0
         threading.Thread(target=self._cpu_sampler, daemon=True).start()
 
     # ---------- config ----------
@@ -265,12 +278,71 @@ class ServiceRuntime:
             old_rep = self.replicas
             self.deploy = read_deploy(self.name)
             self.limiter.set_capacity(self.capacity())
+            if self.pool is not None:
+                self.pool.set_capacity(int(self.config("pool_size", self.pool_default)))
             if self.replicas != old_rep:
                 self.log.log("INFO", f"scaled to {self.replicas} replicas", replicas=self.replicas, version=self.version)
 
+    # ---------- control plane (written by sentinel executors into var/deploy/<svc>.json) ----------
+    pool_default = 8
+
+    @property
+    def control(self) -> dict[str, Any]:
+        return dict(self.deploy.get("control") or {})
+
+    def config(self, key: str, default: Any = None) -> Any:
+        return (self.control.get("config") or {}).get(key, default)
+
+    def flag(self, name: str, default: Any = None) -> Any:
+        return (self.deploy.get("flags") or {}).get(name, default)
+
+    def circuit_open(self, dep: str) -> bool:
+        return bool((self.control.get("circuits") or {}).get(dep))
+
+    def upstream_timeout(self) -> float:
+        return float(self.config("upstream_timeout_s", UPSTREAM_TIMEOUT_S))
+
+    def admit(self) -> bool:
+        """Token-bucket rate limit (shed_load). Returns False if the request must be shed."""
+        rps = self.control.get("rate_limit_rps")
+        if not rps:
+            return True
+        now = time.time()
+        self._rl_tokens = min(float(rps), self._rl_tokens + (now - self._rl_ts) * float(rps))
+        self._rl_ts = now
+        if self._rl_tokens >= 1.0:
+            self._rl_tokens -= 1.0
+            return True
+        self.shed += 1
+        return False
+
+    def bug_hits(self) -> bool:
+        """A bad release hits requests unless its feature flag is off; with a canary split only
+        canary_weight% of requests reach the new release."""
+        if not self.bug or self.flag("new_pricing", True) is False:
+            return False
+        w = self.control.get("canary_weight")
+        if w is not None and random.uniform(0, 100) >= float(w):
+            return False
+        return True
+
+    def control_state(self) -> dict[str, Any]:
+        out = {"svc": self.name, "version": self.version, "replicas": self.replicas, "control": self.control,
+               "flags": dict(self.deploy.get("flags") or {}), "upstream_timeout_s": self.upstream_timeout(),
+               "queue_depth": len(self.limiter._waiters), "shed_total": self.shed, "cache_entries": len(self.cache)}
+        if self.pool is not None:
+            out.update(pool_size=self.pool.capacity, pool_in_use=self.pool.in_use, pool_waiters=len(self.pool._waiters),
+                       leaked_conns=self.leaked_conns)
+        return out
+
     def is_isolated(self, svc: str) -> bool:
+        """Callers treat a dependency as unavailable (and use their fallback) when it is isolated,
+        draining, or when this caller's circuit breaker to it is open."""
+        if self.circuit_open(svc):
+            return True
         try:
-            return bool(read_deploy(svc).get("flags", {}).get("isolated"))
+            d = read_deploy(svc)
+            return bool(d.get("flags", {}).get("isolated")) or bool((d.get("control") or {}).get("draining"))
         except Exception:
             return False
 
@@ -292,6 +364,8 @@ class ServiceRuntime:
         now = time.time()
         dur = float(duration_s) if duration_s else 300.0
         self.faults[fault] = {"fault": fault, "started_ts": now, "expires_ts": now + dur}
+        if fault == "db_pool_exhaustion" and self.pool is not None:
+            self.leak_cap = self.pool.capacity  # a fixed set of stuck transactions
         if fault == "cpu_spike" and self._spin_stop is None:
             self._spin_stop = threading.Event()
             threading.Thread(target=self._spin, args=(self._spin_stop,), daemon=True).start()
@@ -348,10 +422,11 @@ class ServiceRuntime:
                         self.log.log("WARN", "heap usage growing; session cache not evicted",
                                      rss_mb=round(rss_bytes() / 1e6, 1), objects=len(self.leak) * 1000)
                 if self.active("db_pool_exhaustion") and self.pool is not None:
-                    if self.leaked_conns < self.pool.capacity and self.pool.in_use < self.pool.capacity:
+                    cap = self.leak_cap or self.pool.capacity
+                    if self.leaked_conns < cap and self.pool.in_use < self.pool.capacity:
                         if await self.pool.acquire(timeout=0.01):
                             self.leaked_conns += 1
-                            if self.leaked_conns % 2 == 0 or self.leaked_conns == self.pool.capacity:
+                            if self.leaked_conns % 2 == 0 or self.leaked_conns == cap:
                                 self.log.log("WARN", "connection not returned to pool (long-running transaction)",
                                              pool_in_use=self.pool.in_use, pool_size=self.pool.capacity,
                                              txn_id=uuid.uuid4().hex[:8])
@@ -361,19 +436,22 @@ class ServiceRuntime:
 
     # ---------- outbound calls ----------
     async def call(self, dep: str, method: str, path: str, trace_id: str, json_body: Any = None) -> dict[str, Any]:
+        tmo = self.upstream_timeout()
+        if self.circuit_open(dep):
+            raise ServiceError(503, f"circuit open to {dep}; failing fast", dep=dep, circuit="open")
         if self.active("dependency_timeout"):
-            await asyncio.sleep(UPSTREAM_TIMEOUT_S)
+            await asyncio.sleep(tmo)
             self.metrics.upstream_errors[dep] += 1
             raise ServiceError(504, f"timeout calling {dep}", dep=dep, error="ReadTimeout",
-                               timeout_s=UPSTREAM_TIMEOUT_S, upstream_path=path)
+                               timeout_s=tmo, upstream_path=path)
         assert self.client is not None
         try:
             r = await self.client.request(method, url_of(dep) + path, json=json_body,
-                                          headers={"x-trace-id": trace_id}, timeout=UPSTREAM_TIMEOUT_S)
+                                          headers={"x-trace-id": trace_id}, timeout=tmo)
         except httpx.TimeoutException as e:
             self.metrics.upstream_errors[dep] += 1
             raise ServiceError(504, f"timeout calling {dep}", dep=dep, error=type(e).__name__,
-                               timeout_s=UPSTREAM_TIMEOUT_S, upstream_path=path)
+                               timeout_s=tmo, upstream_path=path)
         except httpx.TransportError as e:
             self.metrics.upstream_errors[dep] += 1
             raise ServiceError(503, f"connection refused calling {dep}", dep=dep, error=type(e).__name__,
@@ -429,6 +507,10 @@ class ServiceRuntime:
             out.append(f"pool_size{{{lbl}}} {self.pool.capacity}")
             out.append("# TYPE pool_waiters gauge")
             out.append(f"pool_waiters{{{lbl}}} {len(self.pool._waiters)}")
+        out.append("# TYPE shed_requests_total counter")
+        out.append(f"shed_requests_total{{{lbl}}} {self.shed}")
+        out.append("# TYPE queue_depth gauge")
+        out.append(f"queue_depth{{{lbl}}} {len(self.limiter._waiters)}")
         for k, v in self.extra_gauges.items():
             out.append(f"{k}{{{lbl}}} {v}")
         return "\n".join(out) + "\n"
@@ -441,6 +523,8 @@ class ServiceRuntime:
             status, _ = "degraded", reasons.append(f"error_rate={err:.2f}")
         if self.pool is not None and self.pool.in_use >= self.pool.capacity:
             status, _ = "degraded", reasons.append("pool exhausted")
+        if self.control.get("draining"):
+            reasons.append("draining")
         return {"status": status, "svc": self.name, "version": self.version, "replicas": self.replicas,
                 "uptime_s": round(time.time() - self.started, 1), "reasons": reasons}
 
@@ -498,6 +582,8 @@ def make_app(name: str, register) -> FastAPI:
         level = "INFO"
         msg = "request completed"
         try:
+            if not rt.admit():
+                raise ServiceError(429, "load shed: rate limit exceeded", rate_limit_rps=rt.control.get("rate_limit_rps"))
             # capacity / queueing model (local work holds a slot)
             got = await rt.limiter.acquire(timeout=8.0)
             if not got:
@@ -517,7 +603,7 @@ def make_app(name: str, register) -> FastAPI:
                            rss_mb=round(rss_bytes() / 1e6, 1), trace_id=trace_id)
             if rt.active("error_burst") and random.random() < 0.5:
                 _serialize_response({"route": route})
-            if rt.bug and random.random() < 0.6 and request.method == "POST":
+            if rt.bug_hits() and random.random() < 0.6 and request.method == "POST":
                 _apply_pricing_rules({"amount": 10}, rt.version)
             resp = await call_next(request)
             code = resp.status_code
@@ -576,6 +662,17 @@ def make_app(name: str, register) -> FastAPI:
         rt.cache.clear()
         rt.log.log("INFO", "cache cleared", entries=n)
         return {"ok": True, "detail": f"cleared {n} cache entries"}
+
+    @app.get("/_admin/control")
+    async def control_get():
+        rt.reload_deploy(force=True)
+        return rt.control_state()
+
+    @app.post("/_admin/clear_queue")
+    async def clear_queue():
+        n = rt.limiter.drop_waiters() + (rt.pool.drop_waiters() if rt.pool is not None else 0)
+        rt.log.log("WARN", "request queue cleared", dropped=n)
+        return {"ok": True, "detail": f"dropped {n} queued requests", "dropped": n}
 
     @app.post("/_admin/reload")
     async def reload():

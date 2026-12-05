@@ -271,6 +271,18 @@ def actions(status: str | None = None, incident_id: int | None = None):
     return db().list_actions(incident_id=incident_id, status=status)[::-1][:200]
 
 
+@app.get("/api/actions/catalog")
+def actions_catalog():
+    """Safe remediation toolbox for agents: kinds, params, bounds, risk tier (from policy), undo, faults fixed."""
+    from .actions import catalog
+    cat = catalog()
+    risk = (engine().safe.policy.get("risk") or {}) if hasattr(engine(), "safe") else {}
+    for a in cat["actions"]:
+        a["risk"] = risk.get(a["kind"], a["risk"])
+    cat["stateful_exempt"] = risk.get("stateful_exempt", [])
+    return cat
+
+
 @app.get("/api/actions/{aid}")
 def action(aid: int):
     a = db().get_action(aid)
