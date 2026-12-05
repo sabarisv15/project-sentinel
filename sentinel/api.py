@@ -55,26 +55,40 @@ app = FastAPI(title="Sentinel", version="1.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
+def _open_throttle(request: Request) -> None:
+    """SENTINEL_OPEN=1: loose per-IP safety throttle on chaos injection (1 per 3 s); nothing else is limited."""
+    from . import judge
+    if request.method == "POST" and request.url.path.startswith("/api/chaos") and judge.is_open(request):
+        try:
+            judge.LIMITER.check(judge.client_ip(request), "chaos")
+        except judge.RateLimited as e:
+            raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after)})
+
+
 def require_token(request: Request) -> None:
     """Admin-only writes: the admin token (X-Sentinel-Token, ?token= or Authorization: Bearer) is required when
-    SENTINEL_ADMIN_TOKEN is set. The scoped judge token is refused here with 403."""
+    SENTINEL_ADMIN_TOKEN is set, unless SENTINEL_OPEN=1 (everyone is admin). The judge token gets 403 here."""
     if not os.environ.get("SENTINEL_ADMIN_TOKEN", ""):
         return
     from . import judge
     r = judge.role_of(request)
     if r == "judge":
-        raise HTTPException(403, "judge token not allowed for this endpoint (admin only)")
+        raise HTTPException(403, judge.ADMIN_ONLY_MSG)
     if r != "admin":
-        raise HTTPException(401, "admin token required (X-Sentinel-Token header)")
+        raise HTTPException(401, judge.ADMIN_ONLY_MSG)
+    _open_throttle(request)
 
 
 def require_judge(request: Request) -> None:
-    """Judge-scoped writes (chaos, ArcMate chat, onboarding, approvals): admin or SENTINEL_JUDGE_TOKEN."""
+    """Judge-scoped writes (chaos, ArcMate chat, onboarding, approvals): admin or SENTINEL_JUDGE_TOKEN (or
+    anyone with SENTINEL_OPEN=1)."""
+    _open_throttle(request)
     if not os.environ.get("SENTINEL_ADMIN_TOKEN", ""):
         return
     from . import judge
     if judge.role_of(request) == "anonymous":
-        raise HTTPException(401, "admin or judge token required (X-Sentinel-Token or Authorization: Bearer)")
+        raise HTTPException(401, "This action needs a judge or admin token (X-Sentinel-Token or "
+                                 "Authorization: Bearer).")
 
 
 AUTH = [Depends(require_token)]
@@ -543,7 +557,13 @@ async def chaos_delete(svc: str):
 @app.get("/api/mode")
 def get_mode():
     return {"mode": engine().safe.mode, "killswitch": engine().safe.killswitch,
-            "auth_required": bool(os.environ.get("SENTINEL_ADMIN_TOKEN"))}
+            "auth_required": bool(os.environ.get("SENTINEL_ADMIN_TOKEN")) and not _open_mode(),
+            "open": _open_mode()}
+
+
+def _open_mode() -> bool:
+    from . import judge
+    return judge.open_mode()
 
 
 @app.post("/api/mode", dependencies=AUTH)

@@ -699,6 +699,9 @@ def _is_admin(request) -> bool:
     want = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
     if not want:
         return True  # local dev without a token: same rule as the Sentinel API
+    from . import judge
+    if judge.open_mode():
+        return True  # SENTINEL_OPEN=1: everyone gets full rights (only loose throttles apply)
     import hmac
     # judges (SENTINEL_JUDGE_TOKEN) may chat, upload and approve in the ArcMates app too
     wants = [w for w in (want, os.environ.get("SENTINEL_JUDGE_TOKEN", "")) if w]
@@ -725,7 +728,7 @@ def build_router():
         admin = _is_admin(request)
         if not admin:
             if method not in ("GET", "HEAD") or not any(p.match(path) for p in _PUBLIC_GET):
-                return JSONResponse({"error": "read-only: open the app with ?token=<SENTINEL_ADMIN_TOKEN> to act",
+                return JSONResponse({"error": "This action needs the admin token. Judges can do everything else.",
                                      "read_only": True}, status_code=403)
         q = [(k, v) for k, v in request.query_params.multi_items() if k != "token"]
         headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP} | _arc_headers()
@@ -791,7 +794,7 @@ def build_router():
     async def upload(request: Request, session: str, name: str, offset: int = 0):
         """Raw file bytes (or one chunk of them at ``offset``) for a chat attachment. Admin only."""
         if not _is_admin(request):
-            return JSONResponse({"error": "read-only: uploads need the admin token"}, status_code=403)
+            return JSONResponse({"error": "This action needs the admin token. Judges can do everything else."}, status_code=403)
         data = await request.body()
         try:
             return save_chunk(session, name, data, offset)

@@ -136,3 +136,44 @@ def test_random_endpoint_and_history(client):
     latest = [x for x in h if x["id"] in seen[-1]["ids"] and x["svc"] == seen[-1]["svc"]]
     assert latest and latest[0]["incident_id"] == str(inc)
     assert c.get("/api/chaos/history", params={"since": h[0]["ts"] + 1}).json()["history"] == []
+
+
+def test_open_mode_full_admin(client, monkeypatch):
+    from sentinel import judge
+    c = client
+    judge.LIMITER.reset()
+    # without SENTINEL_OPEN: anonymous writes are refused with the plain-language message
+    r = c.post("/api/mode", json={"mode": "supervised"})
+    assert r.status_code == 401 and r.json()["detail"] == judge.ADMIN_ONLY_MSG
+    assert c.post("/api/mode", headers=J, json={"mode": "supervised"}).json()["detail"] == judge.ADMIN_ONLY_MSG
+    for k in ("SENTINEL_OPEN", "SENTINEL_OPEN_JUDGE"):
+        monkeypatch.setenv(k, "1")
+        w = c.get("/api/auth/whoami").json()
+        assert w["role"] == "admin" and w["open"] and w["via"] == "open" and not w["read_only"]
+        assert not w["auth_required"] and c.get("/api/mode").json()["auth_required"] is False
+        assert c.post("/api/mode", json={"mode": "supervised"}).status_code not in (401, 403)
+        assert c.post("/api/killswitch", json={"on": False}).status_code not in (401, 403)
+        assert c.patch("/api/teammates/1", json={"role": "x"}).status_code not in (401, 403)
+        monkeypatch.delenv(k)
+    monkeypatch.setenv("SENTINEL_OPEN", "1")
+    # loose chaos throttle per client IP (X-Forwarded-For), 1 per 3 s; other IPs and token holders unaffected
+    ip1, ip2 = {"X-Forwarded-For": "1.2.3.4, 10.0.0.1"}, {"X-Forwarded-For": "5.6.7.8"}
+    body = {"svc": "orders", "fault": "latency"}
+    assert c.post("/api/chaos", headers=ip1, json=body).status_code == 200
+    r = c.post("/api/chaos", headers=ip1, json=body)
+    assert r.status_code == 429 and "try again" in r.json()["detail"] and r.headers["retry-after"]
+    assert c.post("/api/chaos", headers=ip2, json=body).status_code == 200
+    assert c.post("/api/chaos", headers={**ip1, **A}, json=body).status_code == 200
+    assert c.post("/api/teammates/1/message", headers=ip1, json={"text": "hi"}).status_code != 429
+
+
+def test_arcnave_open_mode(monkeypatch):
+    from types import SimpleNamespace
+    from sentinel import arcnave
+    monkeypatch.setenv("SENTINEL_ADMIN_TOKEN", "s3cret")
+    monkeypatch.delenv("SENTINEL_OPEN", raising=False)
+    monkeypatch.delenv("SENTINEL_OPEN_JUDGE", raising=False)
+    req = SimpleNamespace(headers={}, query_params={}, cookies={})
+    assert not arcnave._is_admin(req)
+    monkeypatch.setenv("SENTINEL_OPEN", "1")
+    assert arcnave._is_admin(req)

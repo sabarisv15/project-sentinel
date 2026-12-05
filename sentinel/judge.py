@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 import threading
 import time
 import uuid
@@ -61,8 +62,18 @@ def _tok(request) -> str:
     return got
 
 
-def role_of(request) -> str:
-    """admin | judge | anonymous (anonymous == no token or a wrong one)."""
+ADMIN_ONLY_MSG = "This action needs the admin token. Judges can do everything else."
+
+
+def open_mode() -> bool:
+    """SENTINEL_OPEN=1 (or SENTINEL_OPEN_JUDGE=1): anonymous visitors get full admin rights everywhere; only loose
+    per-IP safety throttles apply (chaos at most 1 per 3 s)."""
+    return any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes", "on")
+               for k in ("SENTINEL_OPEN", "SENTINEL_OPEN_JUDGE"))
+
+
+def token_role(request) -> str:
+    """Role from the presented token only: admin | judge | anonymous."""
     got = _tok(request).encode()
     admin = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
     judge = os.environ.get("SENTINEL_JUDGE_TOKEN", "")
@@ -73,6 +84,62 @@ def role_of(request) -> str:
     return "anonymous"
 
 
+def role_of(request) -> str:
+    """admin | judge | anonymous. With SENTINEL_OPEN=1 everyone without a token is admin."""
+    r = token_role(request)
+    return "admin" if r == "anonymous" and open_mode() else r
+
+
+def is_open(request) -> bool:
+    """Anonymous caller with admin rights via SENTINEL_OPEN (gets the loose safety throttles)."""
+    return open_mode() and token_role(request) == "anonymous"
+
+
+def client_ip(request) -> str:
+    xff = request.headers.get("x-forwarded-for") or ""
+    if xff.strip():
+        return xff.split(",")[0].strip()
+    return getattr(getattr(request, "client", None), "host", None) or "unknown"
+
+
+# loose per-IP safety throttles for anonymous (open-mode) calls; a normal user never hits them
+LIMITS: dict[str, list[tuple[int, float]]] = {"chaos": [(1, 3.0)]}
+
+
+class RateLimited(Exception):
+    def __init__(self, msg: str, retry_after: float):
+        super().__init__(msg)
+        self.retry_after = max(1, int(retry_after + 0.999))
+
+
+class Limiter:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.hits: dict[tuple[str, str], list[float]] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self.hits.clear()
+
+    def check(self, ip: str, cat: str, now: float | None = None) -> None:
+        rules = LIMITS.get(cat) or []
+        if not rules:
+            return
+        now = now or time.time()
+        with self._lock:
+            h = [t for t in self.hits.get((ip, cat), []) if now - t < max(w for _, w in rules)]
+            for n, w in rules:
+                recent = [t for t in h if now - t < w]
+                if len(recent) >= n:
+                    wait = w - (now - min(recent))
+                    raise RateLimited(f"One break at a time: try again in {int(wait + 0.999)} s.", wait)
+            h.append(now)
+            self.hits[(ip, cat)] = h
+
+
+LIMITER = Limiter()
+
+
 def auth_required() -> bool:
     return bool(os.environ.get("SENTINEL_ADMIN_TOKEN"))
 
@@ -81,8 +148,10 @@ def whoami(request) -> dict:
     r = role_of(request)
     if r == "anonymous" and not auth_required():
         r = "admin"  # open dev mode: no admin token configured
-    return {"role": r, "auth_required": auth_required(),
-            "judge_enabled": bool(os.environ.get("SENTINEL_JUDGE_TOKEN")),
+    return {"role": r, "auth_required": auth_required() and not open_mode(), "open": open_mode(),
+            "via": "token" if token_role(request) != "anonymous" else ("open" if open_mode() else "none"),
+            "read_only": r == "anonymous",
+            "judge_enabled": bool(os.environ.get("SENTINEL_JUDGE_TOKEN")) or open_mode(),
             "scopes": ["*"] if r == "admin" else (JUDGE_SCOPES if r == "judge" else [])}
 
 
