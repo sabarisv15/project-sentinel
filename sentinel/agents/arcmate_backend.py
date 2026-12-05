@@ -57,6 +57,25 @@ _proc: subprocess.Popen | None = None
 _gw: ThreadingHTTPServer | None = None
 _chat_lock = threading.Lock()
 _session_locks: dict[str, threading.Lock] = {}
+# Persistent sessions (tm-<id>) are shared by a teammate's incidents: the newest incident owns the session's output,
+# so an older incident's stream never posts the next incident's messages/helpers (or its "[interrupted]") as its own.
+SESSION_OWNER: dict[str, str] = {}
+PENDING_REPORT: dict[str, list[str]] = {}  # sid -> incident ids whose final report was cut off (retried once)
+BUSY_WAIT_S = float(os.environ.get("SENTINEL_ARCMATE_BUSY_WAIT_S", "30"))
+INTERRUPTED = {"[interrupted]", "interrupted", "[cancelled]", "[canceled]"}
+
+
+_RETRIED: set[tuple[str, str]] = set()
+
+
+def _pending(sid: str, iid) -> None:
+    iid = str(iid)
+    if (sid, iid) not in _RETRIED and iid not in PENDING_REPORT.get(sid, []):
+        PENDING_REPORT.setdefault(sid, []).append(iid)
+
+
+def is_interrupted(text: str | None) -> bool:
+    return str(text or "").strip().lower() in INTERRUPTED
 
 
 def _session_lock(sid: str) -> threading.Lock:
@@ -438,7 +457,9 @@ def _brief(incident_id, context: dict | None) -> str:
     inc = ctx.get("incident") or {}
     sim = ctx.get("similar_incidents") or []
     lines = [
-        f"Sentinel opened incident {incident_id}: {inc.get('title', '')}".strip(),
+        f"NEW Sentinel incident INC-{incident_id} (incident id {incident_id}): {inc.get('title', '')}".strip(),
+        f"This is incident {incident_id}. Earlier incidents in this conversation are different incidents: use id "
+        f"{incident_id} in every sentinelctl call, helper task and report for this one.",
         f"Severity: {inc.get('severity', '?')}  services: {', '.join(map(str, inc.get('services') or [])) or '?'}",
         f"Similar past incidents in the KB: {len(sim)}" + (" (no matching runbook: novel incident)" if not sim else ""),
         "",
@@ -495,8 +516,22 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
     after, seen_agents, seen_mail, final, tr = start_after, {}, 0, None, None
     end = time.time() + timeout_s
     quiet_since = None
+    # helpers / mail that already exist belong to earlier work in this (persistent) session
+    for a in _agents(sid):
+        seen_agents[(a.get("path"), str(a.get("task") or "")[:200])] = str(a.get("status") or "")
+    code, tr0 = _am("GET", f"/v1/sessions/{sid}/trace")
+    seen_mail = len((tr0.get("mail") or []) if code == 200 and isinstance(tr0, dict) else [])
+
+    def owned() -> bool:
+        return incident_id is None or SESSION_OWNER.get(sid, str(incident_id)) == str(incident_id)
 
     def emit(text: str, actor: str = "arcmate", kind: str = "agent"):
+        if not owned():
+            return
+        if kind == "report" and is_interrupted(text):
+            text = (f"Incident report pending… my report on INC-{incident_id} was interrupted; "
+                    "I will finish it once the current work is done.")
+            kind = "update"
         if incident_id:
             timeline(incident_id, text, actor, kind)
         if on_event:
@@ -506,6 +541,12 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
                 pass
 
     while time.time() < end:
+        if not owned():
+            # a newer incident took over the session; if our report never came, retry it once later
+            if incident_id and (final is None or is_interrupted(final)):
+                _pending(sid, incident_id)
+            return {"final": final, "timed_out": final is None, "agents": [k[0] for k in seen_agents],
+                    "usage": None, "superseded": True}
         code, msgs = _am("GET", f"/v1/sessions/{sid}/messages?after={after}")
         for m in (msgs if code == 200 and isinstance(msgs, list) else []):
             after = max(after, int(m.get("id") or 0))
@@ -513,6 +554,8 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
                 continue
             if m.get("kind") == "final":
                 final = m.get("text") or ""
+                if is_interrupted(final) and incident_id:
+                    _pending(sid, incident_id)
                 emit(final, "arcmate:/root", "report")
             else:
                 emit(m.get("text") or "", "arcmate:/root", "update")
@@ -521,11 +564,12 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
             p, st = a.get("path"), str(a.get("status") or "")
             if p == "/root":
                 continue
-            if p not in seen_agents:
+            k = (p, str(a.get("task") or "")[:200])
+            if k not in seen_agents:
                 emit(f"spawned helper {p}: {str(a.get('task') or '')[:160]}", "arcmate:/root", "spawn")
-            elif seen_agents[p] in BUSY and st not in BUSY:
+            elif seen_agents[k] in BUSY and st not in BUSY:
                 emit(f"helper {p} finished ({a.get('tool_calls', 0)} tool calls)", f"arcmate:{p}", "helper_done")
-            seen_agents[p] = st
+            seen_agents[k] = st
         code, tr = _am("GET", f"/v1/sessions/{sid}/trace")
         mail = (tr.get("mail") or []) if code == 200 and isinstance(tr, dict) else []
         for row in mail[seen_mail:]:
@@ -547,7 +591,7 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
             quiet_since = None
         time.sleep(2)
     usage = tr.get("usage") if isinstance(tr, dict) else None
-    return {"final": final, "timed_out": final is None, "agents": list(seen_agents), "usage": usage}
+    return {"final": final, "timed_out": final is None, "agents": [k[0] for k in seen_agents], "usage": usage}
 
 
 def _incident_actions(incident_id: str, since: float = 0.0) -> list[dict]:
@@ -555,6 +599,28 @@ def _incident_actions(incident_id: str, since: float = 0.0) -> list[dict]:
     code, inc = _api("GET", f"/incidents/{incident_id}")
     acts = (inc.get("actions") or []) if code == 200 and isinstance(inc, dict) else []
     return [a for a in acts if float(a.get("ts") or 0) >= since]
+
+
+def _retry_reports(sid: str, on_event=None) -> None:
+    """Once per incident: ask the session to finish a final report that a newer incident interrupted."""
+    while PENDING_REPORT.get(sid):
+        iid = PENDING_REPORT[sid].pop(0)
+        _RETRIED.add((sid, iid))
+        prev = SESSION_OWNER.get(sid)
+        SESSION_OWNER[sid] = iid
+        after = _last_message_id(sid)
+        code, _ = _am("POST", f"/v1/sessions/{sid}/messages", {"text": (
+            f"Your final report on Sentinel incident INC-{iid} was interrupted by newer work. Write it now, briefly: "
+            f"what happened on INC-{iid}, the root cause, the action taken and whether recovery was verified "
+            f"(use `sentinelctl incident {iid}` if you need to re-check). Do not act on any incident.")})
+        if code not in (200, 202):
+            SESSION_OWNER[sid] = prev or iid
+            continue
+        r = _stream(sid, iid, 180, on_event, after)
+        if r.get("final") is None or is_interrupted(r.get("final")):
+            timeline(iid, f"Incident report pending: ArcMate's final report on INC-{iid} could not be completed; "
+                          "Sentinel's own incident report stands.", "arcmate", "update")
+        PENDING_REPORT[sid] = [x for x in PENDING_REPORT.get(sid, []) if x != iid]  # retried once only
 
 
 def investigate_incident(incident_id, context: dict | None = None, timeout_s: float | None = None,
@@ -583,9 +649,14 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
         baseline_rca = _incident_rca(incident_id) if require_new else None
         start_after = 0
         if session_id:
+            # let the previous incident's work (final report) finish before taking the session over
+            wait_end = time.time() + BUSY_WAIT_S
+            while time.time() < wait_end and any(str(a.get("status") or "") in BUSY for a in _agents(sid)):
+                time.sleep(2)
             if any(str(a.get("status") or "") in BUSY for a in _agents(sid)):
                 _am("POST", f"/v1/sessions/{sid}/interrupt", {"agent": "/root", "close": False})
             start_after = _last_message_id(sid)
+        SESSION_OWNER[sid] = incident_id
         timeline(incident_id, f"escalated to ArcMate (session {sid}, model {MODEL}): multi-agent investigation started",
                  kind="escalation")
         code, r = _am("POST", f"/v1/sessions/{sid}/messages",
@@ -598,6 +669,8 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
             try:
                 # the stream may outlive the caller's timeout a little (final report, verification)
                 res.update(_stream(sid, incident_id, timeout_s + 120, on_event, start_after))
+                if session_id and not res.get("superseded"):
+                    _retry_reports(sid, on_event)
             except Exception as e:
                 log(f"stream {sid}: {e}")
                 res.setdefault("timed_out", True)

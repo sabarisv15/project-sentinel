@@ -272,6 +272,7 @@ class Mirror:
         self.seen: set = set()
         self.carded: set = set()
         self.rca_posted: dict[int, str] = {}
+        self.titles: dict[int, str] = {}
         self.last_insight: dict[str, float] = {}
         self.stats = {"posted": 0, "failed": 0, "dropped": 0, "last_error": ""}
         self._th: threading.Thread | None = None
@@ -354,12 +355,22 @@ class Mirror:
         if len(self.seen) > 20000:
             self.seen.clear()
         step, title = STEP[kind]
+        if kind == "report" and text.strip().lower() in {"[interrupted]", "interrupted", "[cancelled]", "[canceled]", ""}:
+            text = "Incident report pending…"  # a cut-off ArcMate reply is never shown raw
         inc = self._incident(int(iid))
         owner, consults = self._assign(int(iid))
         base = {"incident_id": int(iid), "step": step, "severity": inc.get("severity"),
                 "status": inc.get("status"), "incident_title": inc.get("title"), "link": f"/ops/#/incidents/{iid}",
                 "source": "sentinel", "ts": e.get("ts") or time.time()}
         out: list[tuple[int, dict]] = []
+        # one id source (the Sentinel incident id) and the incident's current title: announce retitles once
+        cur = str(inc.get("title") or "")
+        prev = self.titles.get(int(iid))
+        self.titles[int(iid)] = cur or prev or ""
+        if prev and cur and prev != cur and owner is not None:
+            out.append((owner, base | {"kind": "incident_step", "step": "info", "title": f"INC-{iid}: retitled",
+                                       "body": f"INC-{iid} is now \"{cur}\" (was \"{prev}\").",
+                                       "dedupe_key": f"INC-{iid}-title-" + __import__("hashlib").sha1(cur.encode()).hexdigest()[:10]}))
         if kind == "consult":
             m = re.match(r"consulting (.+)$", text)
             tid = (e.get("evidence") or {}).get("teammate_id") if isinstance(e.get("evidence"), dict) else None
