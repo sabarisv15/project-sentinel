@@ -21,7 +21,10 @@ import httpx
 from services.common import SERVICES, read_deploy, url_of, write_deploy
 
 MAX_REPLICAS = int(os.environ.get("SENTINEL_MAX_REPLICAS", "10"))
-ACTIONS = ("restart", "scale", "rollback", "isolate", "unisolate", "clear_cache")
+from sentinel import actions as _cat  # noqa: E402
+
+LEGACY_ACTIONS = ("restart", "scale", "rollback", "isolate", "unisolate", "clear_cache")
+ACTIONS = _cat.ALL_KINDS
 
 
 def _res(ok: bool, detail: str, **extra: Any) -> dict[str, Any]:
@@ -46,6 +49,9 @@ ROLLBACK_PLANS = {
     "isolate": "unisolate {svc} (re-enable traffic) via circuit breaker reset",
     "unisolate": "isolate {svc} again",
     "clear_cache": "cache warms up automatically; nothing to undo",
+    **{k: "automatic undo: restore pre-snapshot of control/flags ({undo})".replace("{undo}", v["undo"])
+       for k, v in _cat.CATALOG.items() if k in _cat.CONTROL_ACTIONS},
+    "remediation_plan": "every applied step is reverted in reverse order on the first failed verification",
 }
 
 
@@ -60,14 +66,28 @@ class Executor:
     def clear_cache(self, svc: str) -> dict[str, Any]: raise NotImplementedError
     def status(self, svc: str) -> dict[str, Any]: raise NotImplementedError
 
+    def control(self, kind: str, svc: str, params: dict[str, Any]) -> dict[str, Any]:
+        return _res(False, f"{kind} is not supported by the {self.name} executor")
+
+    def undo(self, svc: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        return _res(False, f"undo is not supported by the {self.name} executor")
+
     def execute(self, kind: str, svc: str, **params: Any) -> dict[str, Any]:
-        """Dispatch by action kind (used by the Remediator)."""
+        """Dispatch by action kind (used by the Remediator). Params are validated against the catalog bounds."""
         if kind not in ACTIONS:
             return _res(False, f"unknown action {kind}")
         try:
+            p = _cat.validate(kind, svc, params) if kind not in LEGACY_ACTIONS else params
+        except ValueError as e:
+            return _res(False, f"invalid {kind} params: {e}")
+        try:
             if kind == "scale":
-                return self.scale(svc, int(params.get("replicas", 2)))
-            return getattr(self, kind)(svc)
+                return self.scale(svc, int(p.get("replicas", 2)))
+            if kind in LEGACY_ACTIONS:
+                return getattr(self, kind)(svc)
+            if kind == "remediation_plan":
+                return _cat.run_plan(self, p["steps"])
+            return self.control(kind, svc, p)
         except Exception as e:  # executors never raise to the agent loop
             return _res(False, f"{kind} {svc} failed: {type(e).__name__}: {e}")
 
@@ -86,7 +106,7 @@ class Executor:
             "isolate": f"isolate {svc} (callers use fallbacks)",
             "unisolate": f"re-enable traffic to {svc}",
             "clear_cache": f"clear in-memory cache of {svc}",
-        }.get(kind, kind)
+        }.get(kind, f"{kind} {svc} {params}" if kind in ACTIONS else kind)
         return _res(True, desc, dry_run=True, action=kind, svc=svc, params=params,
                     rollback_plan=ROLLBACK_PLANS.get(kind, "n/a").format(prev=prev, version=version, svc=svc))
 
@@ -184,6 +204,82 @@ class LocalExecutor(Executor):
             return self._done(svc, _res(True, f"{svc}: {r.get('detail', 'cache cleared')}"))
         except Exception as ex:
             return self._done(svc, _res(False, f"clear_cache {svc} failed: {type(ex).__name__}"))
+
+    # ---- control-plane primitives: pre-snapshot -> mutate -> reload -> post-verify -> auto-undo ----
+    def _control_state(self, svc: str) -> dict[str, Any]:
+        return self.client.get(url_of(svc) + "/_admin/control", timeout=3).json()
+
+    @staticmethod
+    def _snapshot(cfg: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(json.dumps({"control": cfg.get("control") or {}, "flags": cfg.get("flags") or {}}))
+
+    def control(self, kind: str, svc: str, params: dict[str, Any]) -> dict[str, Any]:
+        if (e := self._check(svc)):
+            return e
+        if kind == "clear_queue":
+            try:
+                r = self.client.post(url_of(svc) + "/_admin/clear_queue", timeout=5).json()
+                return self._done(svc, _res(True, f"{svc}: {r.get('detail')}", dropped=r.get("dropped", 0)))
+            except Exception as ex:
+                return self._done(svc, _res(False, f"clear_queue {svc} failed: {type(ex).__name__}"))
+        cfg = read_deploy(svc)
+        snap = self._snapshot(cfg)
+        ctl = dict(cfg.get("control") or {})
+        flags = dict(cfg.get("flags") or {})
+        if kind == "set_config":
+            ctl["config"] = {**(ctl.get("config") or {}), params["key"]: params["value"]}
+            desc = f"set {svc} {params['key']}={params['value']}"
+        elif kind == "resize_pool":
+            ctl["config"] = {**(ctl.get("config") or {}), "pool_size": params["size"]}
+            desc = f"resized {svc} pool to {params['size']}"
+        elif kind == "toggle_feature_flag":
+            flags[params["flag"]] = params["enabled"]
+            desc = f"flag {params['flag']}={'on' if params['enabled'] else 'off'} on {svc}"
+        elif kind == "shed_load":
+            ctl["rate_limit_rps"] = params["rps"]
+            desc = f"rate-limited {svc} to {params['rps']} rps"
+        elif kind == "circuit_break":
+            ctl["circuits"] = {**(ctl.get("circuits") or {}), params["dep"]: params["open"]}
+            desc = f"circuit {svc}->{params['dep']} {'open' if params['open'] else 'closed'}"
+        elif kind == "drain":
+            ctl["draining"] = params["enabled"]
+            desc = f"{'drained' if params['enabled'] else 'undrained'} {svc}"
+        elif kind == "traffic_shift":
+            ctl["canary_weight"] = params["canary_weight"]
+            desc = f"shifted {svc} canary weight to {params['canary_weight']}%"
+        else:
+            return _res(False, f"unknown control action {kind}")
+        cfg["control"], cfg["flags"] = ctl, flags
+        write_deploy(svc, cfg)
+        self._reload(svc)
+        pred = _cat.expected(kind, params)
+        st: dict[str, Any] = {}
+        for _ in range(10):  # post-verify: the running service must report the new state
+            try:
+                st = self._control_state(svc)
+                if pred(st):
+                    return self._done(svc, _res(True, desc, verified=True, snapshot=snap,
+                                                state={k: st.get(k) for k in ("control", "flags", "pool_size",
+                                                                              "upstream_timeout_s") if k in st}))
+            except Exception:
+                pass
+            time.sleep(0.3)
+        u = self.undo(svc, snap)
+        return self._done(svc, _res(False, f"{desc}: post-verify failed, auto-undo ok={u['ok']}", verified=False,
+                                    undone=True))
+
+    def undo(self, svc: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        if (e := self._check(svc)):
+            return e
+        if snapshot is None:
+            return _res(True, "nothing to undo")
+        cfg = read_deploy(svc)
+        cfg["control"], cfg["flags"] = snapshot.get("control") or {}, snapshot.get("flags") or {}
+        if not cfg["control"]:
+            cfg.pop("control")
+        write_deploy(svc, cfg)
+        self._reload(svc)
+        return self._done(svc, _res(True, f"restored {svc} control state from snapshot"))
 
     def status(self, svc: str) -> dict[str, Any]:
         if (e := self._check(svc)):
@@ -356,6 +452,41 @@ class CloudRunExecutor(Executor):
     def clear_cache(self, svc: str) -> dict[str, Any]:
         return _res(False, "clear_cache is not supported on Cloud Run; use restart (new revision)")
 
+    ENV = {"set_config": lambda p: {f"SENTINEL_CFG_{p['key'].upper()}": str(p["value"])},
+           "toggle_feature_flag": lambda p: {f"SENTINEL_FLAG_{p['flag'].upper()}": "1" if p["enabled"] else "0"},
+           "shed_load": lambda p: {"SENTINEL_RATE_LIMIT_RPS": str(p["rps"])}}
+
+    def control(self, kind: str, svc: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Config-style primitives become env vars on a new revision (snapshot = previous env)."""
+        if kind not in self.ENV:
+            return _res(False, f"{kind} is not supported on Cloud Run")
+        try:
+            s = self._get(self._url(svc))
+            c = ((s.setdefault("template", {}).get("containers")) or [{}])[0]
+            env = list(c.get("env") or [])
+            snap = {"env": json.loads(json.dumps(env))}
+            new = self.ENV[kind](params)
+            env = [e for e in env if e.get("name") not in new] + [{"name": k, "value": v} for k, v in new.items()]
+            c["env"] = env
+            s["template"]["containers"] = [c] + (s["template"].get("containers") or [])[1:]
+            op = self._patch(svc, s, "template.containers")
+            return _res(True, f"{kind} on {self._svc_name(svc)}: {new}", snapshot=snap, operation=op.get("name"))
+        except Exception as e:
+            return _res(False, f"{kind} {svc} failed: {e}")
+
+    def undo(self, svc: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        if not snapshot or "env" not in snapshot:
+            return _res(True, "nothing to undo")
+        try:
+            s = self._get(self._url(svc))
+            c = ((s.setdefault("template", {}).get("containers")) or [{}])[0]
+            c["env"] = snapshot["env"]
+            s["template"]["containers"] = [c] + (s["template"].get("containers") or [])[1:]
+            self._patch(svc, s, "template.containers")
+            return _res(True, f"restored env of {self._svc_name(svc)}")
+        except Exception as e:
+            return _res(False, f"undo {svc} failed: {e}")
+
     def status(self, svc: str) -> dict[str, Any]:
         try:
             s = self._get(self._url(svc))
@@ -432,6 +563,12 @@ class HybridExecutor(Executor):
 
     def clear_cache(self, svc: str) -> dict[str, Any]:
         return self._route(svc).clear_cache(svc)
+
+    def control(self, kind: str, svc: str, params: dict[str, Any]) -> dict[str, Any]:
+        return self._route(svc).control(kind, svc, params)
+
+    def undo(self, svc: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        return self._route(svc).undo(svc, snapshot)
 
     def status(self, svc: str) -> dict[str, Any]:
         return self._route(svc).status(svc)

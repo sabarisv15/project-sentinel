@@ -23,6 +23,8 @@ All access to Sentinel goes through `sentinelctl` (run it with bash). Output is 
 | `sentinelctl note INC "TEXT"` | add a progress line to the incident timeline the operator watches |
 | `sentinelctl rca submit INC --file rca.json` | submit the RCA (schema below) |
 | `sentinelctl action propose INC --kind KIND --svc SVC --reason "..." [--replicas N] --wait 60` | propose ONE action; Sentinel's policy decides |
+| `sentinelctl actions` | the safe action catalog: kinds, params, bounds, risk tier, undo, faults each one fixes |
+| `sentinelctl plan propose INC --svc SVC --steps '[{"kind":..,"params":{..}}]'` | ordered plan of primitives (max 6); each step is policy-checked, the plan reverts on first failure |
 | `sentinelctl action status ID` | approved -> executing -> succeeded/failed; `result_json.verification` has the verifier result |
 | `sentinelctl verify INC [--svc SVC]` | read-only recovery check `{ok, detail, checks[]}` |
 
@@ -65,6 +67,10 @@ RCA schema (`sentinelctl rca submit INC --json '...'` or `--file rca.json`):
    dependency_timeout, unknown`. `confidence` is 0..1 and honest: below 0.5 say what is missing. Every claim in the
    summary must be backed by an evidence item you actually saw in sentinelctl output. Never invent values.
 5. Propose the least risky action that fixes the root cause (not a symptom):
+   run `sentinelctl actions` first and pick from the catalog; prefer a targeted reversible primitive over restart:
+   db_pool_exhaustion -> resize_pool (dbproxy, size within bounds); dependency_timeout -> plan of
+   set_config upstream_timeout_s + circuit_break on the slow dependency; bad_deploy -> rollback, or traffic_shift
+   canary_weight=0 / toggle_feature_flag new_pricing=false; traffic_spike -> scale or shed_load; queue backlog -> clear_queue.
    bad_deploy -> rollback; memory_leak / crash / db_pool_exhaustion -> restart; cpu_spike or saturation under load ->
    scale (replicas <= 3 is low risk); error_burst from a dependency -> fix the dependency, isolate only as last resort;
    cache corruption -> clear_cache.

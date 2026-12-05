@@ -142,6 +142,7 @@ _ID = r"[A-Za-z0-9_.\-]+"
 GATEWAY_RULES: list[tuple[str, re.Pattern, Callable[[dict], dict] | None]] = [
     ("GET", re.compile(r"^/api/(overview|topology|metrics|logs|kb|incidents)$"), None),
     ("GET", re.compile(rf"^/api/incidents/{_ID}(/context)?$"), None),
+    ("GET", re.compile(r"^/api/actions/catalog$"), None),
     ("GET", re.compile(rf"^/api/actions/{_ID}$"), None),
     ("POST", re.compile(rf"^/api/incidents/{_ID}/rca$"), lambda b: {**(b or {}), "source": "arcmate"}),
     ("POST", re.compile(r"^/api/actions/propose$"), _force("proposed_by", "arcmate")),
