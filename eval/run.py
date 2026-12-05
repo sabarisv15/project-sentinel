@@ -31,7 +31,7 @@ import httpx
 
 from eval import report
 from eval.judge import SqliteSource, judge_rca
-from eval.scenarios import SCENARIOS, Scenario
+from eval.scenarios import SCENARIOS, Scenario, ordered
 from eval.score import aggregate, normalize_incident, score
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -354,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         for sc in SCENARIOS:
             print(f"{sc.id:36s} {sc.kind:9s} {sc.title}")
         return 0
-    chosen = [sc for sc in SCENARIOS if not args.only or sc.id in args.only.split(",")]
+    chosen = [sc for sc in ordered() if not args.only or sc.id in args.only.split(",")]
     s = System(args.api, args.chaos, args.gateway)
     if not s.up():
         log(f"Sentinel API not reachable at {args.api}. Start it with `make dev` first.")

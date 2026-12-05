@@ -211,6 +211,29 @@ SCENARIOS: tuple[Scenario, ...] = (
 )
 
 
+# Default execution order. Scenarios that hit the same service are spread out, so that Sentinel's own rate limit
+# (3 actions per service per 10 min, sentinel/policy.yaml) does not block a fix only because the eval ran
+# back-to-back faults on one service.
+RUN_ORDER = (
+    "S01_cpu_spike_inventory",
+    "S02_memory_leak_orders",
+    "S03_latency_payments",
+    "S07_db_pool_exhaustion",
+    "N01_traffic_surge",
+    "S05_crash_inventory",
+    "S06_bad_deploy_payments",
+    "S04_error_burst_orders",
+    "N02_diurnal_ramp",
+    "S08_dependency_timeout_inventory",
+    "S09_cascade_db_to_gateway",
+    "S10_compound_deploy_plus_cpu",
+)
+
+
+def ordered() -> list[Scenario]:
+    return [by_id(i) for i in RUN_ORDER]
+
+
 def by_id(sid: str) -> Scenario:
     for s in SCENARIOS:
         if s.id == sid:
@@ -222,6 +245,8 @@ def validate() -> list[str]:
     """Static sanity checks on the suite. Returns a list of problems (empty means OK)."""
     problems: list[str] = []
     ids = [s.id for s in SCENARIOS]
+    if sorted(RUN_ORDER) != sorted(ids):
+        problems.append("RUN_ORDER must list every scenario exactly once")
     if len(set(ids)) != len(ids):
         problems.append("duplicate scenario ids")
     covered = {i.fault for s in SCENARIOS if s.kind == "single" for i in s.injections}
