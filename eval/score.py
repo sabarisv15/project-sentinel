@@ -62,7 +62,7 @@ def incident_owner(inc: dict[str, Any]) -> str | None:
     """Teammate id that owns the incident, if the backend reports one (incident.owner or rca.owner)."""
     for o in (inc.get("owner_teammate"), inc.get("owner"), (inc.get("rca") or {}).get("owner"), inc.get("owner_id")):
         if isinstance(o, dict):
-            o = o.get("id")
+            o = o.get("slug") or o.get("id")
         if o:
             return str(o)
     return None
@@ -207,6 +207,9 @@ def _score_truth(truth: Truth, incs: list[dict[str, Any]], t0: float) -> dict[st
     out["owner"] = owner
     out["expected_owner"] = DEFAULT_OWNERS.get(truth.root_service)
     out["routing_correct"] = None if owner is None else owner == out["expected_owner"]
+    consulted = [(c.get("slug") or c.get("id")) if isinstance(c, dict) else c
+                 for c in ((pick or {}).get("consulted_teammates") or [])]
+    out["consulted"] = [str(c) for c in consulted if c]
     out["rca_service_correct"] = bool(pick) and out["predicted_service"] == truth.root_service
     out["rca_fault_correct"] = bool(pick) and fault_matches(truth, out["predicted_fault"])
     first = None

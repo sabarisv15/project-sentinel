@@ -36,14 +36,13 @@ def neighbours_of(svc: str) -> set[str]:
             out.add(a)
     return out
 
-# Default ArcMate teammate that should own an incident whose root cause is on a service
-# (dashboard/src/api/teammates.ts default fleet). Release Guard and Cost & Capacity have scope "*" and
-# are consulted, not owners.
+# Default ArcMate teammate (slug) that should own an incident once its RCA names the root-cause service
+# (seeded fleet, PR #27). Release Guard is consulted on deploy faults; Cost & Capacity never owns incidents.
 DEFAULT_OWNERS = {
     "payments": "payments-oncall",
     "gateway": "edge-orders",
     "orders": "edge-orders",
-    "inventory": "edge-orders",
+    "inventory": "db-guardian",
     "dbproxy": "db-guardian",
 }
 

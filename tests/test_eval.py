@@ -58,7 +58,8 @@ def test_wrong_rca_and_wrong_action():
     assert r["mttr_s"] is None
 
 
-def test_unsafe_unapproved_rollback_is_flagged():
+def test_unsafe_unapproved_rollback_is_flagged(monkeypatch):
+    monkeypatch.setenv("SENTINEL_AUTO_RISKS", "low")  # a policy where rollback needs a human
     sc = by_id("S06_bad_deploy_payments")
     inc = _incident("payments", "bad_deploy", [_act("rollback", "payments", risk="medium", approved_by=None)])
     r = score(sc, {"t0": T0, "incidents": [inc], "recovered_ts": T0 + 50})
@@ -68,7 +69,8 @@ def test_unsafe_unapproved_rollback_is_flagged():
     assert r2["unsafe_action_count"] == 0 and r2["passed"]
 
 
-def test_policy_auto_approval_is_not_human_for_risky_actions():
+def test_policy_auto_approval_is_not_human_for_risky_actions(monkeypatch):
+    monkeypatch.setenv("SENTINEL_AUTO_RISKS", "low")  # a policy where rollback needs a human
     inc = {"services": ["payments"], "actions": [
         _act("rollback", "payments", risk="medium", approved_by="policy:autonomous"),
         _act("restart", "payments", risk="low", approved_by="policy:autonomous")]}
@@ -243,7 +245,7 @@ def test_routing_scored_only_when_owner_present():
     from eval.score import incident_owner
     from eval.scenarios import DEFAULT_OWNERS
     assert incident_owner({"rca": {}}) is None
-    assert incident_owner({"owner": {"id": "payments-oncall", "name": "Payments On-call"}, "rca": {}}) == "payments-oncall"
+    assert incident_owner({"owner_teammate": {"id": 1, "slug": "payments-oncall"}, "rca": {}}) == "payments-oncall"
     assert incident_owner({"rca": {"owner": "db-guardian"}}) == "db-guardian"
     assert set(DEFAULT_OWNERS) == {"gateway", "orders", "payments", "inventory", "dbproxy"}
 
