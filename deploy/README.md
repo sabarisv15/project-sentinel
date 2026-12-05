@@ -26,3 +26,11 @@ PROJECT=my-project SENTINEL_LLM_API_KEY=... ./deploy/cloudrun.sh
 for when each microservice is its own Cloud Run service named `sentinel-<svc>`):
 restart = new revision via bumped template annotation, scale = min/max instance count,
 rollback = 100% traffic to previous ready revision, isolate = ingress internal-only.
+
+### Real Cloud Run actions: `sentinel-demo-app`
+`./deploy/demoapp.sh` deploys a tiny Cloud Run service (the `inventory` demo service from the same image, two
+revisions) and grants the Sentinel runtime SA `roles/run.developer` on it. With `SENTINEL_EXECUTOR=hybrid`
+(default in `cloudrun.sh`) the in-container demo services are healed locally, the logical service id `demo-app`
+is handled by `CloudRunExecutor` (restart = new revision, scale = maxInstanceCount, rollback = traffic to the
+previous revision), and with `SENTINEL_CLOUDRUN_MIRROR=1` every successful local restart/scale/rollback is also
+mirrored onto `sentinel-demo-app` so a judge can see the real revision/traffic change in the Cloud Console.

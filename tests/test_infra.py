@@ -291,7 +291,7 @@ def test_cloudrun_restart_scale_rollback_isolate():
     assert "etag" not in body
 
     r = ex.scale("orders", 3)
-    assert r["ok"] and sess.patches[-1][2]["template"]["scaling"] == {"minInstanceCount": 3, "maxInstanceCount": 5}
+    assert r["ok"] and sess.patches[-1][2]["template"]["scaling"] == {"minInstanceCount": 0, "maxInstanceCount": 3}
 
     r = ex.rollback("orders")
     assert r["ok"] and r["revision"] == "r2" and r["from_revision"] == "r3"
@@ -309,7 +309,7 @@ def test_cloudrun_restart_scale_rollback_isolate():
 def test_cloudrun_idempotent_and_errors():
     svc = _svc()
     svc["traffic"] = [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": "r2", "percent": 100}]
-    svc["template"]["scaling"]["minInstanceCount"] = 3
+    svc["template"]["scaling"]["maxInstanceCount"] = 3
     sess = FakeSession(svc, REVS)
     ex = CloudRunExecutor(project="p", session=sess)
     assert "already routed" in ex.rollback("orders")["detail"]
@@ -347,3 +347,22 @@ def test_supervisor_restart_stop_start(var, monkeypatch):
         assert sup.handle("GET", "/procs/nope")[0] == 404
     finally:
         sup.stop_all()
+
+
+def test_hybrid_routes_demo_app_to_cloudrun_and_mirrors(var):
+    from sentinel.executor import HybridExecutor
+
+    sess = FakeSession(_svc(), REVS)
+    cloud = CloudRunExecutor(project="p", session=sess, service_map={"demo-app": "sentinel-demo-app"})
+    local = LocalExecutor(supervisor_url="http://sup", audit=False, client=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"ok": True, "detail": "restarted orders", "status": {"pid": 7}}))))
+    hy = HybridExecutor(local=local, cloud=cloud, mirror=True)
+    assert hy.rollback("demo-app")["revision"] == "r2"
+    assert sess.patches[-1][0].endswith("/services/sentinel-demo-app")
+    n = len(sess.patches)
+    assert hy.restart("orders")["pid"] == 7
+    deadline = time.time() + 5
+    while len(sess.patches) == n and time.time() < deadline:
+        time.sleep(0.05)
+    assert len(sess.patches) == n + 1 and "annotations" in sess.patches[-1][2]["template"]
+    assert hy.scale("orders", 2)["ok"] and common.read_deploy("orders")["replicas"] == 2

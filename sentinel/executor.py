@@ -281,19 +281,21 @@ class CloudRunExecutor(Executor):
             return _res(False, f"restart {svc} failed: {e}")
 
     def scale(self, svc: str, replicas: int) -> dict[str, Any]:
+        """Scale = template.scaling.maxInstanceCount (capacity ceiling); minInstanceCount kept <= max."""
         try:
-            n = max(0, min(int(os.environ.get("SENTINEL_CLOUDRUN_MAX", "100")), int(replicas)))
+            n = max(1, min(int(os.environ.get("SENTINEL_CLOUDRUN_MAX", "100")), int(replicas)))
             s = self._get(self._url(svc))
             tmpl = s.setdefault("template", {})
             sc = dict(tmpl.get("scaling") or {})
-            prev = int(sc.get("minInstanceCount", 0) or 0)
-            if prev == n and int(sc.get("maxInstanceCount", n) or n) >= n:
-                return _res(True, f"{svc} already at min {n} instances", replicas=n)
-            sc["minInstanceCount"] = n
-            sc["maxInstanceCount"] = max(int(sc.get("maxInstanceCount", 0) or 0), n, 1)
+            prev = int(sc.get("maxInstanceCount", 0) or 0)
+            if prev == n:
+                return _res(True, f"{svc} already at max {n} instances", replicas=n)
+            sc["maxInstanceCount"] = n
+            if int(sc.get("minInstanceCount", 0) or 0) > n:
+                sc["minInstanceCount"] = n
             tmpl["scaling"] = sc
             op = self._patch(svc, s, "template.scaling")
-            return _res(True, f"scaled {svc} min instances {prev}->{n} (max {sc['maxInstanceCount']})",
+            return _res(True, f"scaled {self._svc_name(svc)} max instances {prev}->{n}",
                         replicas=n, previous_replicas=prev, operation=op.get("name"))
         except Exception as e:
             return _res(False, f"scale {svc} failed: {e}")
@@ -365,13 +367,85 @@ class CloudRunExecutor(Executor):
             return _res(False, f"status {svc} failed: {e}")
 
 
+CLOUD_DEMO_SVC = os.environ.get("SENTINEL_CLOUD_DEMO_SVC", "demo-app")
+
+
+class HybridExecutor(Executor):
+    """Local demo services are healed in-container (LocalExecutor); the logical service
+    `demo-app` maps to a real Cloud Run service (env SENTINEL_CLOUDRUN_DEMO_SERVICE,
+    default sentinel-demo-app) so restart/scale/rollback are real Cloud Run operations.
+    With SENTINEL_CLOUDRUN_MIRROR=1, successful local restart/scale/rollback actions are also
+    mirrored onto the Cloud Run demo service (in the background) to demonstrate the cloud path.
+    """
+
+    name = "hybrid"
+
+    def __init__(self, local: Executor | None = None, cloud: CloudRunExecutor | None = None,
+                 mirror: bool | None = None):
+        self.local = local or LocalExecutor()
+        target = os.environ.get("SENTINEL_CLOUDRUN_DEMO_SERVICE", "sentinel-demo-app")
+        self.cloud = cloud or CloudRunExecutor(service_map={CLOUD_DEMO_SVC: target})
+        self.mirror = (os.environ.get("SENTINEL_CLOUDRUN_MIRROR") == "1") if mirror is None else mirror
+        self.mirrored: list[dict[str, Any]] = []
+
+    def _route(self, svc: str) -> Executor:
+        return self.cloud if svc == CLOUD_DEMO_SVC else self.local
+
+    def _mirror(self, kind: str, *args: Any) -> None:
+        if not self.mirror:
+            return
+        import threading
+
+        def go() -> None:
+            r = getattr(self.cloud, kind)(CLOUD_DEMO_SVC, *args)
+            self.mirrored.append({"ts": time.time(), "kind": kind, **r})
+            _audit(CLOUD_DEMO_SVC, f"[cloudrun mirror] {r.get('detail')} ok={r.get('ok')}")
+
+        threading.Thread(target=go, daemon=True).start()
+
+    def restart(self, svc: str) -> dict[str, Any]:
+        r = self._route(svc).restart(svc)
+        if svc != CLOUD_DEMO_SVC and r.get("ok"):
+            self._mirror("restart")
+        return r
+
+    def scale(self, svc: str, replicas: int) -> dict[str, Any]:
+        r = self._route(svc).scale(svc, replicas)
+        if svc != CLOUD_DEMO_SVC and r.get("ok"):
+            self._mirror("scale", replicas)
+        return r
+
+    def rollback(self, svc: str) -> dict[str, Any]:
+        r = self._route(svc).rollback(svc)
+        if svc != CLOUD_DEMO_SVC and r.get("ok"):
+            self._mirror("rollback")
+        return r
+
+    def isolate(self, svc: str) -> dict[str, Any]:
+        return self._route(svc).isolate(svc)
+
+    def unisolate(self, svc: str) -> dict[str, Any]:
+        return self._route(svc).unisolate(svc)
+
+    def clear_cache(self, svc: str) -> dict[str, Any]:
+        return self._route(svc).clear_cache(svc)
+
+    def status(self, svc: str) -> dict[str, Any]:
+        return self._route(svc).status(svc)
+
+
 _EXEC: Executor | None = None
 
 
 def get_executor(kind: str | None = None) -> Executor:
-    """Executor factory: env SENTINEL_EXECUTOR=local|cloudrun (default local)."""
+    """Executor factory: env SENTINEL_EXECUTOR=local|cloudrun|hybrid (default local)."""
     global _EXEC
     kind = (kind or os.environ.get("SENTINEL_EXECUTOR", "local")).lower()
     if _EXEC is None or _EXEC.name != kind:
-        _EXEC = CloudRunExecutor() if kind == "cloudrun" else LocalExecutor()
+        if kind == "cloudrun":
+            _EXEC = CloudRunExecutor()
+        elif kind == "hybrid":
+            _EXEC = HybridExecutor()
+        else:
+            _EXEC = LocalExecutor()
     return _EXEC
