@@ -95,3 +95,28 @@ def test_api_onboarding(tmp_path, monkeypatch):
         assert any(a["kind"] == "sweep" for a in t.get("activity", []))  # first sweep ran at once
         assert c.post("/api/teammates/onboard/nope/answer", headers=h,
                       json={"question_id": "scope", "answer": "x"}).status_code == 404
+
+
+def test_autonomy_lists_follow_live_policy_tiers(monkeypatch):
+    from sentinel.safeguards import load_policy
+    auto, human = ob.default_autonomy(["payments", "dbproxy"])
+    a, h = " | ".join(auto), " | ".join(human)
+    # owner policy: rollback/isolate are MEDIUM -> auto in autonomous mode, not "needs a human"
+    assert "rollback (payments)" in auto and "isolate (payments)" in auto
+    assert not any(x.startswith(("rollback", "isolate")) for x in human)
+    # new catalog actions relevant to the scope are auto-heal; dbproxy-only ones only on dbproxy
+    assert "resize_pool (dbproxy)" in auto and "set_config (dbproxy)" in auto
+    assert "shed_load (payments)" in a and "circuit_break (payments)" in a and "remediation_plan" not in a
+    # restarting the stateful dbproxy stays critical; exempt actions do not
+    db_line = next(x for x in human if x.startswith("dbproxy"))
+    assert "restart" in db_line and "resize_pool" not in db_line and "set_config" not in db_line
+    assert any("scale above 4" in x for x in human) and "confidence" in h
+    # the tiers are live: tightening the policy moves actions to the human list
+    monkeypatch.setenv("SENTINEL_AUTO_RISKS", "low")
+    auto, human = ob.default_autonomy(["payments"], policy=load_policy())
+    assert "rollback (payments)" in human and "rollback (payments)" not in auto
+    monkeypatch.setenv("SENTINEL_RISK_RESTART", "critical")
+    _, human = ob.default_autonomy(["payments"], policy=load_policy())
+    assert "restart (payments)" in human
+    s = ob.start("watch payments", use_llm=False)
+    assert "rollback (payments)" in s["draft"]["critical_requires_human"]
