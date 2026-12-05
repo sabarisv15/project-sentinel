@@ -58,7 +58,7 @@ ready.
   narrate the analyst agents on the timeline while it works; after 240 s the engine falls back to the
   built-in agents.
 - If the live cloud URL fails, run the same demo locally with `make dev`.
-- Screenshots of every step are in `docs/screenshots/` if the live demo fails.
+- Screenshots of every step are in `docs/img/` if the live demo fails.
 
 ## Likely judge questions
 

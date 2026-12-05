@@ -6,4 +6,4 @@ var
 dashboard/dist
 **/__pycache__
 eval/captures
-docs/screenshots
+docs/img

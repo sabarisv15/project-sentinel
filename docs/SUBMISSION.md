@@ -62,4 +62,4 @@ Status key: [x] done and verified on `main`, [ ] pending.
 | Impact | 15 | docs/BUSINESS.md, MTTD and MTTR numbers in eval/RESULTS.md |
 | UX | 5 | Dashboard: topology, approval queue, timeline, ops chat |
 | Business potential | 5 | docs/BUSINESS.md (users, cost model, per-teammate pricing) |
-| Presentation | 5 | docs/PITCH.md (slides and a 5-minute script), screenshots in docs/screenshots |
+| Presentation | 5 | docs/PITCH.md (slides and a 5-minute script), screenshots in docs/img |
