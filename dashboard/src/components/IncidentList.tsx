@@ -24,7 +24,7 @@ export function IncidentList({ incidents, selected, limit }: { incidents: Incide
             <SevBadge sev={i.severity} />
             <StateBadge state={i.phase && isActive(i.status) ? i.phase : i.status} />
             <span className="prio" title="Business-impact priority score">P{Math.round(i.priority_score)}</span>
-            <span className="meta mono">{i.id}</span>
+            <span className="meta mono">{/^\d+$/.test(i.id) ? `INC-${i.id}` : i.id}</span>
           </div>
           <div className="title">{i.title}</div>
           <div className="meta">

@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { api } from "../api/client";
+import { useEffect, useState } from "react";
+import { api, getToken, setToken } from "../api/client";
 import type { Mode } from "../api/types";
 import { useApp } from "../state";
 
@@ -20,6 +20,16 @@ const NAV = [
 export function Header({ page }: { page: string }) {
   const { overview, source, refreshAll, toast, incidents } = useApp();
   const [busy, setBusy] = useState(false);
+  const [auth, setAuth] = useState(false);
+  const [hasToken, setHasToken] = useState(Boolean(getToken()));
+  useEffect(() => { api.authRequired().then(setAuth).catch(() => undefined); }, [source]);
+  const editToken = () => {
+    const t = window.prompt("Sentinel admin token (stored in this browser only). Leave empty to clear.", getToken());
+    if (t == null) return;
+    setToken(t.trim());
+    setHasToken(Boolean(t.trim()));
+    toast(t.trim() ? "Admin token saved" : "Admin token cleared", "ok");
+  };
   const mode = overview?.mode ?? "assist";
   const kill = overview?.killswitch ?? false;
   const active = incidents.filter((i) => !["resolved", "closed"].includes(i.status)).length;
@@ -75,6 +85,12 @@ export function Header({ page }: { page: string }) {
             <span className="dot" style={{ background: overview.llm.enabled ? "var(--purple)" : "var(--faint)" }} aria-hidden="true" />
             {overview.llm.enabled ? overview.llm.model || "LLM" : "LLM off (rules)"}
           </span>
+        )}
+        {auth && (
+          <button type="button" className="btn sm" onClick={editToken}
+            title="Write actions (approve, chaos, mode, kill switch) require the admin token">
+            {hasToken ? "Admin token set" : "Set admin token"}
+          </button>
         )}
         <div className="seg" role="group" aria-label="Operating mode">
           {MODES.map((m) => (
