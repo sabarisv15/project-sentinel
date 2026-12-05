@@ -35,7 +35,7 @@ pytest tests/test_eval.py                  # unit tests for the scorer, judge an
 | S09 | dbproxy pool exhaustion, then payments latency 10 s later | dbproxy / db_pool_exhaustion (deepest cause) | restart, clear_cache, scale |
 | S10 | bad_deploy on orders + cpu_spike on inventory | both root causes | rollback orders; restart/scale inventory |
 | N01 | 2.5x traffic surge for 60 s | no critical incident, no action | - |
-| N02 | diurnal ramp 1.5x -> 2x -> base -> base | no critical incident, no action | - |
+| N02 | diurnal ramp 1.5x -> 2x -> 0.3x -> 1x | no critical incident, no action | - |
 
 ## Method
 
@@ -51,5 +51,7 @@ pytest tests/test_eval.py                  # unit tests for the scorer, judge an
 - The grounding judge accepts a metric citation when the series exists within 60 s of the cited ts and the
   value is within 10% of an observed sample, or inside the observed min/max range (for derived values such
   as p95). It accepts a log citation when the text is a substring of a stored log line for that service.
-- Limitations: the negative controls can only add traffic on top of loadgen, because the eval cannot slow
-  loadgen down. There is a single run per scenario, so numbers on a laptop vary by a few seconds.
+- Negative controls drive loadgen's own multiplier file (`var/loadgen.json`), so traffic can go up and down
+  (`--traffic-mode extra` sends extra gateway requests instead). This multiplies loadgen's built-in
+  diurnal sine (+/-35% over 10 min).
+- Limitation: there is a single run per scenario, so numbers on a laptop vary by a few seconds.

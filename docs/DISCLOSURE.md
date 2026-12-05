@@ -40,9 +40,11 @@ Dashboard (pinned in `dashboard/package.json` and the lockfile):
 
 | Library | Purpose | License |
 |---|---|---|
-| React, React DOM | UI | MIT |
-| Vite | Build tool | MIT |
-| TypeScript | Language | Apache-2.0 |
+| React, React DOM 18.3.1 | UI | MIT |
+| Recharts 2.15.0 | Metric charts | MIT |
+| Vite 5.4.11, @vitejs/plugin-react 4.3.4 | Build tool | MIT |
+| TypeScript 5.6.3, @types/react, @types/react-dom | Language and types | Apache-2.0 / MIT |
+| Vitest 2.1.8 | Dashboard unit tests | MIT |
 
 The full dependency tree is in `dashboard/package-lock.json`.
 

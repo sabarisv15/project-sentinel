@@ -1,6 +1,6 @@
 # Reproducible demo walkthrough
 
-This takes about 10 minutes on a laptop with Python 3.12 and Node 20+. No Docker is needed.
+This takes about 10 minutes on a laptop with Python 3.12. Node is only needed if you rebuild the dashboard. No Docker is needed.
 
 ## 1. Install
 
@@ -8,7 +8,8 @@ This takes about 10 minutes on a laptop with Python 3.12 and Node 20+. No Docker
 git clone https://github.com/sabarisv15/project-sentinel && cd project-sentinel
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-(cd dashboard && npm ci && npm run build)   # the API serves dashboard/dist at /
+# The dashboard build (dashboard/dist) is committed, and the API serves it at /.
+# To rebuild it (needs Node 20+): make dashboard
 ```
 
 Optional: turn on the LLM investigator (without it, the rule-based fallback is used):

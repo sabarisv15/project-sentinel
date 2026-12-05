@@ -202,9 +202,9 @@ SCENARIOS: tuple[Scenario, ...] = (
         id="N02_diurnal_ramp",
         title="Negative control: diurnal ramp up and back down",
         kind="negative",
-        description="Traffic ramps 1.5x -> 2x -> back to base, like the time of day changing. Seasonality-aware "
+        description="Traffic ramps 1.5x -> 2x -> 0.3x -> 1x, like the time of day changing. Seasonality-aware "
         "detection must not raise a critical incident.",
-        traffic=((1.5, 20), (2.0, 20), (1.0, 30), (1.0, 20)),
+        traffic=((1.5, 20), (2.0, 20), (0.3, 30), (1.0, 20)),
         max_mttd_s=0,
         tags=("negative",),
     ),
