@@ -75,13 +75,14 @@ curl -s -XPOST localhost:8000/api/chaos -H 'content-type: application/json' \
 
 1. The error rate on payments jumps right after a version-change event.
 2. The RCA blames the payments deploy and cites the version change and the new errors.
-3. The proposed action is `rollback payments`, which is medium risk. It waits in the approval queue with its
-   rollback plan and a dry-run preview.
-4. Click Approve, or run:
-   `curl -XPOST localhost:8000/api/actions/<id>/approve -H 'content-type: application/json' -d '{"by":"you"}'`
-5. payments returns to its previous version, verification passes, and the incident resolves.
+3. The proposed action is `rollback payments`, which is medium risk. In autonomous mode it runs automatically
+   after a dry run and a pre-action snapshot.
+4. payments returns to its previous version, verification passes, and the incident resolves.
 
-Try Reject instead: the action is recorded as rejected, and the incident stays open with an escalation.
+To see the approval flow on this scenario, switch to `assist` mode first (`POST /api/mode {"mode":"assist"}`). The
+rollback then waits in the approval queue. Click Approve, or run
+`curl -XPOST localhost:8000/api/actions/<id>/approve -H 'content-type: application/json' -d '{"by":"you"}'`.
+If you click Reject instead, the action is recorded as rejected and the incident stays open with an escalation.
 
 ## 6. Scenario C: a cascade (DB pool exhaustion)
 
@@ -91,7 +92,8 @@ curl -s -XPOST localhost:8000/api/chaos -H 'content-type: application/json' \
 ```
 
 payments, orders and gateway all degrade, but Sentinel opens one incident and blames dbproxy (pool
-saturation 1.0). Because the target is the database, the restart needs approval.
+saturation 1.0). Because the target is the database (stateful, data-loss risk), the restart is critical. It waits for a human
+with "why approval required" shown on the card.
 
 ## 7. Safeguards
 

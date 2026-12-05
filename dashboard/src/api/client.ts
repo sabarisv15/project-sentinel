@@ -8,7 +8,6 @@ import {
   normActivity, normInsight, normTeammate, normTeammateDetail, summarize,
   type ChatReply, type FleetSummary, type Insight, type Teammate, type TeammateActivity, type TeammateDetail, type TeammateDraft,
 } from "./teammates";
-import { LocalOnboarding, normSession, type OnboardSession } from "./onboard";
 import type {
   Action, AskResponse, Fault, Incident, IncidentDetail, KBEntry, Mode, Overview, Point, SentinelEvent, Topology,
 } from "./types";
@@ -113,17 +112,6 @@ async function run<T>(live: () => Promise<T>, fallback: (m: MockBackend) => T | 
 const post = (path: string, body: unknown, timeoutMs = 4000) => http<any>(path, { method: "POST", body: JSON.stringify(body ?? {}) }, timeoutMs);
 const tpath = (id: string) => `/api/teammates/${encodeURIComponent(id)}`;
 
-// Onboarding sessions served by the builtin engine (when /api/teammates/onboard is unavailable).
-const localOnboard = new Map<string, LocalOnboarding>();
-const onboardPrev = new Map<string, OnboardSession>();
-async function onboardLocal(goal: string): Promise<OnboardSession> {
-  const [ov, topo] = await Promise.all([api.overview(), api.topology()]);
-  const o = new LocalOnboarding(ov, topo, goal);
-  localOnboard.set(o.s.sid, o);
-  return o.snapshot();
-}
-const unavailable = (e: unknown) => !(e instanceof ApiError) || e.status === 404 || e.status === 405 || e.status >= 500;
-
 export const api = {
   overview: (): Promise<Overview> => run(async () => normOverview(await http("/api/overview")), (m) => m.overview()),
   topology: (): Promise<Topology> => run(async () => normTopology(await http("/api/topology")), (m) => m.topology()),
@@ -204,45 +192,6 @@ export const api = {
       try { return incidentOwners(await http(`/api/incidents/${encodeURIComponent(iid)}/assignment`)); }
       catch (e) { if (e instanceof ApiError && e.status === 404) return null; throw e; }
     }, (m) => m.assignment(iid)),
-  // ---------- conversational onboarding ----------
-  onboardStart: async (goal: string): Promise<OnboardSession> => {
-    if (FORCE_MOCK) return onboardLocal(goal);
-    try {
-      const s = normSession(await post("/api/teammates/onboard", { goal, text: goal }, 65000));
-      if (!s.turns.some((t) => t.role === "user")) s.turns.unshift({ role: "user", text: goal, reasoning: [], ts: Date.now() / 1000 });
-      onboardPrev.set(s.sid, s);
-      return s;
-    } catch (e) {
-      if (unavailable(e)) return onboardLocal(goal);
-      throw e;
-    }
-  },
-  onboardAnswer: async (sid: string, answers: Record<string, string>, text?: string): Promise<OnboardSession> => {
-    const local = localOnboard.get(sid);
-    if (local) return text && !Object.keys(answers).length ? local.say_free(text) : local.answer(answers);
-    const prev = onboardPrev.get(sid);
-    const said = text ?? Object.values(answers).join(" · ");
-    const base = prev ? { ...prev, turns: [...prev.turns, { role: "user" as const, text: said, reasoning: [], ts: Date.now() / 1000 }] } : undefined;
-    let r: any = null;
-    for (const [question_id, answer] of Object.entries(answers)) {
-      r = await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/answer`, { question_id, answer }, 65000);
-    }
-    const s = normSession(r ?? {}, base);
-    onboardPrev.set(sid, s);
-    return s;
-  },
-  onboardConfirm: async (sid: string, d: TeammateDraft): Promise<Teammate> => {
-    if (!localOnboard.has(sid)) {
-      try {
-        const r: any = await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/confirm`, {});
-        return normTeammate(r?.teammate ?? r);
-      } catch (e) {
-        if (!unavailable(e)) throw e;
-      }
-    }
-    localOnboard.delete(sid);
-    return api.createTeammate(d);
-  },
   ask: (question: string): Promise<AskResponse> =>
     run(async () => normAsk(await http("/api/ask", { method: "POST", body: JSON.stringify({ question }) }, 45000)), (m) => m.ask(question)),
 };

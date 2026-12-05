@@ -176,6 +176,8 @@ class BrainDB:
     def _act(self, r: dict) -> dict:
         r["params"] = _loads(r.pop("params_json", None), {})
         r["result"] = _loads(r.pop("result_json", None), None)
+        r["approval_required"] = bool(r["params"].get("approval_required")) if isinstance(r["params"], dict) else False
+        r["approval_reason"] = r["params"].get("approval_reason") if isinstance(r["params"], dict) else None
         return r
 
     def create_action(self, incident_id: int, kind: str, svc: str, params: dict, status: str, risk: str,

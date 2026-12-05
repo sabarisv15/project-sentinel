@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import llm
 from .agents.blackboard import Blackboard, IncidentBoard
-from .agents.investigator import RCAOut, build_context, finalize, investigate
+from .agents.investigator import RCAOut, build_context, finalize, investigate, signals
 from .agents.monitor import Monitor
 from .agents.remediator import Remediator
 from .agents.reporter import Reporter
@@ -66,6 +66,12 @@ class Engine:
         self.last_tick: float | None = None
         self.tick_errors = 0
         self._lock = threading.RLock()
+        self.fleet = None
+        try:
+            from .teammates import Fleet
+            self.fleet = Fleet(self.db, bus)
+        except Exception:
+            log.exception("fleet init failed")
 
     # ------------------------------------------------------------------ lifecycle
     def close_orphans(self) -> int:
@@ -75,6 +81,7 @@ class Engine:
             if inc["id"] not in self.board.boards:
                 self.db.update_incident(inc["id"], status="closed", closed_ts=time.time())
                 self.db.add_timeline(inc["id"], "engine", "closed", "Closed on engine restart (stale incident)")
+                self._fleet("close", inc["id"], "closed")
                 n += 1
         return n
 
@@ -111,6 +118,17 @@ class Engine:
                 self._correlate(a.to_dict())
             for b in list(self.board.active()):
                 self._advance(b, now)
+            self._fleet("tick", now)
+
+    def _fleet(self, method: str, *args):
+        """Call a Fleet hook; fleet failures must never break the engine loop."""
+        if self.fleet is None:
+            return None
+        try:
+            return getattr(self.fleet, method)(*args)
+        except Exception:
+            log.exception("fleet %s failed", method)
+            return None
 
     def _correlate(self, ad: dict) -> None:
         g, new = self.correlator.ingest(ad)
@@ -130,6 +148,7 @@ class Engine:
             b = IncidentBoard(iid, g.key, ad["ts"], services=list(g.services), severity=sev)
             self.board.boards[iid] = b
             self.board.post(iid, "monitor", "detected", f"Anomaly detected: {ad['message']}", [ad])
+            self._fleet("route", iid, list(g.services), title, list(g.anomalies), ad.get("svc"))
             self.bus.publish("incident", self.db.get_incident(iid) | {"phase": b.phase})
             self.safe.record("incident", "monitor", f"INC-{iid} opened: {title} ({sev}, priority {pr})")
             return
@@ -151,7 +170,12 @@ class Engine:
             self.bus.publish("incident", self.db.get_incident(b.incident_id) | {"phase": b.phase})
 
     def _set_phase(self, b: IncidentBoard, phase: str, text: str | None = None, actor: str = "engine") -> None:
+        prev = b.phase
         b.set_phase(phase)
+        if phase == "awaiting_approval" and prev != phase:
+            self._fleet("waiting", b.incident_id, True)
+        elif prev == "awaiting_approval" and phase != prev:
+            self._fleet("waiting", b.incident_id, False)
         if text:
             self.board.post(b.incident_id, actor, phase, text)
         status = {"remediating": "mitigating", "awaiting_approval": "mitigating", "executing": "mitigating",
@@ -316,8 +340,9 @@ class Engine:
                     continue
                 if b.phase != "awaiting_approval":
                     b.action_id = a["id"]
+                    why = (a.get("params") or {}).get("approval_reason") or f"risk {a['risk']}"
                     self._set_phase(b, "awaiting_approval", f"Waiting for human approval of {a['kind']} "
-                                                            f"{a['svc']} (risk {a['risk']})", "safeguards")
+                                                            f"{a['svc']} (risk {a['risk']}): {why}", "safeguards")
                 return True
         return False
 
@@ -350,8 +375,76 @@ class Engine:
                                             f"{self.verify_window:.0f}s", "verifier")
         else:
             b.tried.append({"action_id": aid, "kind": act["kind"], "svc": act["svc"], "outcome": "failed"})
-            self._set_phase(b, "remediating", f"Action failed: {res.get('detail')} - trying next option",
-                            "remediator")
+            self.board.post(b.incident_id, "remediator", "action_failed", f"Action failed: {res.get('detail')}")
+            self._start_rediagnosis(b, sync=True)
+
+    # ------------------------------------------------------------------ re-diagnosis after a failed recovery
+    def _failed_attempts(self, b: IncidentBoard) -> list[dict]:
+        out = []
+        for t in b.tried:
+            if t.get("outcome") != "failed":
+                continue
+            act = self.db.get_action(t["action_id"]) or {}
+            ver = ((act.get("result") or {}).get("verification") or {})
+            out.append({"kind": t["kind"], "svc": t["svc"], "outcome": "did not restore health",
+                        "after": ver.get("detail") or (act.get("result") or {}).get("detail")})
+        return out
+
+    def _start_rediagnosis(self, b: IncidentBoard, sync: bool = False) -> None:
+        self._set_phase(b, "investigating", "Re-diagnosing: the last recovery did not help", "investigator")
+        if sync:
+            self._job_rediagnose(b)
+        else:
+            self._submit(b, self._job_rediagnose)
+
+    def _job_rediagnose(self, b: IncidentBoard) -> None:
+        """A recovery failed: rebuild the context with the new evidence ("restart didn't help"), revise the RCA,
+        and re-plan without repeating what already failed. A recent deploy in scope always brings rollback in."""
+        prev = dict(b.rca or {})
+        failed = self._failed_attempts(b)
+        g = self._group(b)
+        try:
+            ctx = build_context(self.db, b.incident_id, anomalies=g.anomalies if g else [])
+            ctx["failed_attempts"] = failed
+            ctx["signals"] = signals(ctx, self.topo)
+            ctx["previous_rca"] = {k: prev.get(k) for k in ("root_cause_service", "fault", "confidence")}
+            rca = investigate(ctx, use_llm=True)
+            b.context = ctx
+        except Exception as e:  # never break the loop
+            log.exception("re-diagnosis failed")
+            rca, ctx = prev, b.context or {}
+            self.board.post(b.incident_id, "investigator", "error", f"re-diagnosis failed: {e}")
+        if rca is not prev:
+            rca["revised"] = True
+            rca["previous"] = ctx.get("previous_rca")
+            rca["failed_attempts"] = failed
+            changed = (rca.get("fault"), rca.get("root_cause_service")) != (prev.get("fault"),
+                                                                              prev.get("root_cause_service"))
+            self.board.post(b.incident_id, "investigator", "rediagnosed",
+                            (f"Revised diagnosis: {prev.get('fault')} on {prev.get('root_cause_service')} -> "
+                             f"{rca['fault']} on {rca['root_cause_service']}" if changed else
+                             f"Diagnosis confirmed after failed {', '.join(a['kind'] for a in failed)}: "
+                             f"{rca['fault']} on {rca['root_cause_service']}"), rca.get("evidence"))
+            self._store_rca(b, rca)
+        tried = {(t["kind"], t["svc"]) for t in b.tried if t.get("outcome") in ("failed", "blocked")}
+        opts = [o for o in self.remediator.plan(rca) if (o["kind"], o["svc"]) not in tried]
+        for o in b.options:  # keep untried options from the previous plan as later alternatives
+            if (o["kind"], o["svc"]) not in tried and all((o["kind"], o["svc"]) != (x["kind"], x["svc"]) for x in opts):
+                opts.append(o)
+        # a recent deploy on a service in scope -> rollback is always a candidate before giving up
+        sig = ctx.get("signals") or {}
+        for svc in [rca.get("root_cause_service")] + list(b.services):
+            if svc and (sig.get(svc) or {}).get("deploy_events") and ("rollback", svc) not in tried and \
+                    all(not (o["kind"] == "rollback" and o["svc"] == svc) for o in opts):
+                opts.insert(0, {"kind": "rollback", "svc": svc, "params": {}, "runbook": "rollback",
+                                "rationale": f"recent deploy {sig[svc]['deploy_events'][-1]} on {svc} and "
+                                             f"{', '.join(a['kind'] for a in failed) or 'previous fix'} did not help"})
+                break
+        b.options = opts
+        if opts:
+            self.board.post(b.incident_id, "remediator", "replanned",
+                            "Next options: " + ", ".join(f"{o['kind']} {o['svc']}" for o in opts[:4]))
+        self._set_phase(b, "remediating")
 
     def _verify_step(self, b: IncidentBoard, now: float) -> None:
         v = b.verification or {}
@@ -379,18 +472,16 @@ class Engine:
             self.db.update_action(aid, status="failed", result={**(act.get("result") or {}),
                                                                 "verification": {"ok": False, **res}})
             b.tried.append({"action_id": aid, "kind": act["kind"], "svc": act["svc"], "outcome": "failed"})
+            if self.safe.policy.get("auto_revert", True):
+                try:
+                    self.remediator.revert(aid)
+                except Exception as e:  # pragma: no cover
+                    log.warning("auto-revert failed: %s", e)
             self.bus.publish("action", self.db.get_action(aid))
             self.board.post(b.incident_id, "verifier", "verification_failed",
-                            f"{act['kind']} {act['svc']} did not restore health: {res['detail']} - trying "
-                            f"alternative", res["checks"])
-            # alternative suggestion: if RCA alternatives exist and options are exhausted, plan from them
-            if not b.options and (b.rca or {}).get("alternatives"):
-                alt = b.rca["alternatives"][0]
-                if alt["svc"] in b.services:
-                    b.options = self.remediator.plan({"root_cause_service": alt["svc"], "fault": alt["fault"]})
-                    self.board.post(b.incident_id, "verifier", "alternative",
-                                    f"Switching hypothesis to {alt['fault']} on {alt['svc']}")
-            self._set_phase(b, "remediating")
+                            f"{act['kind']} {act['svc']} did not restore health: {res['detail']} - re-diagnosing "
+                            f"with the new evidence", res["checks"])
+            self._start_rediagnosis(b)
 
     def _resolve(self, b: IncidentBoard, why: str, outcome: str) -> None:
         now = time.time()
@@ -407,6 +498,7 @@ class Engine:
         except Exception as e:
             self.board.post(b.incident_id, "reporter", "error", f"report failed: {e}")
         b.set_phase("done")
+        self._fleet("close", b.incident_id, outcome)
         self.bus.publish("incident", (self.db.get_incident(b.incident_id) or {}) | {"phase": "done"})
 
     # ------------------------------------------------------------------ human controls

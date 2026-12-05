@@ -1,0 +1,144 @@
+"""Fleet of ArcMate teammates: registry, routing, stats, proactive sweep, API."""
+from __future__ import annotations
+
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("SENTINEL_LLM_DISABLED", "1")
+
+from sentinel.brain_db import BrainDB  # noqa: E402
+from sentinel.teammates import Fleet  # noqa: E402
+
+
+@pytest.fixture
+def fleet(tmp_path):
+    return Fleet(BrainDB(str(tmp_path / "f.db")))
+
+
+def by_name(fl, name):
+    return next(t for t in fl.list() if t["name"] == name)
+
+
+def test_seed_five_once(fleet):
+    names = [t["name"] for t in fleet.list()]
+    assert names == ["Payments On-call", "Edge & Orders Guardian", "Database Guardian", "Release Guard",
+                     "Cost & Capacity Analyst"]
+    assert by_name(fleet, "Cost & Capacity Analyst")["autonomy"] == "recommend"
+    assert all(t["status"] == "on_duty" for t in fleet.list())
+    Fleet(fleet.db)  # restart: no reseed
+    assert len(fleet.list()) == 5
+
+
+def test_routing_owner_consults_and_stats(fleet):
+    db = fleet.db
+    iid = db.create_incident("payments: down", "sev1", ["payments", "orders", "gateway"], 90)
+    asg = fleet.route(iid, ["payments", "orders", "gateway"], "payments: down")
+    assert asg["owner"]["name"] == "Payments On-call"
+    assert [c["name"] for c in asg["consults"]] == ["Edge & Orders Guardian"]
+    texts = [t["text"] for t in db.timeline(iid)]
+    assert "assigned to Payments On-call" in texts and "consulting Edge & Orders Guardian" in texts
+    owner = by_name(fleet, "Payments On-call")
+    assert owner["status"] == "investigating" and owner["current_incident_id"] == iid
+    fleet.waiting(iid, True)
+    assert by_name(fleet, "Payments On-call")["status"] == "waiting_on_you"
+    assert fleet.summary()["waiting_on_you"] == 1
+    db.update_incident(iid, status="resolved", closed_ts=time.time())
+    fleet.close(iid, "success")
+    owner = by_name(fleet, "Payments On-call")
+    assert owner["status"] == "on_duty"
+    assert owner["stats"]["incidents_handled"] == 1 and owner["stats"]["auto_resolved"] == 1
+    assert owner["stats"]["success_rate"] == 1.0 and owner["stats"]["spend_usd"] > 0
+    assert fleet.summary()["auto_resolved_today"] == 1
+    assert fleet.incidents(owner["id"])[0]["role"] == "owner"
+
+
+def test_routing_db_and_paused_skip(fleet):
+    db = fleet.db
+    iid = db.create_incident("dbproxy: pool", "sev2", ["dbproxy", "payments"], 50)
+    assert fleet.route(iid, ["dbproxy", "payments"], "dbproxy pool saturation")["owner"]["name"] == "Database Guardian"
+    dg = by_name(fleet, "Database Guardian")
+    fleet.pause(dg["id"])
+    iid2 = db.create_incident("inventory: latency", "sev3", ["inventory"], 10)
+    owner = fleet.route(iid2, ["inventory"], "inventory latency p95")["owner"]
+    assert owner is None or owner["name"] != "Database Guardian"
+    iid3 = db.create_incident("orders: bad deploy", "sev2", ["orders"], 10)
+    fleet.pause(by_name(fleet, "Edge & Orders Guardian")["id"])
+    assert fleet.route(iid3, ["orders"], "orders version deploy errors")["owner"]["name"] == "Release Guard"
+
+
+def test_sweep_and_schedule(fleet):
+    db = fleet.db
+    now = time.time()
+    for i in range(10):
+        db.add_metric("payments", "rss_mb", 100 + i * 20, now - 300 + i * 30)
+    db.add_metric("payments", "latency_p95_ms", 900, now)
+    db.add_metric("payments", "error_rate", 0.1, now)
+    tid = by_name(fleet, "Payments On-call")["id"]
+    findings = fleet.sweep(tid, now)
+    assert {"p95_ms", "error_rate", "rss_slope"} <= {k for f in findings for k in f}
+    kinds = [a["kind"] for a in fleet.activity(tid)]
+    assert kinds[0] == "sweep" and "insight" in kinds
+    assert fleet.tick(now) == 4  # seeded teammates are due; the one just swept is not
+    assert fleet.tick(now + 1) == 0
+
+
+def test_create_validate_update(fleet):
+    with pytest.raises(ValueError):
+        fleet.create({"name": ""})
+    with pytest.raises(ValueError):
+        fleet.create({"name": "x", "scope": {"services": ["nope"]}})
+    t = fleet.create({"name": "Inventory Watch", "scope": {"services": ["inventory"], "signals": ["latency"]}})
+    assert t["status"] == "on_duty"
+    assert fleet.activity(t["id"])[0]["kind"] == "sweep"
+    t = fleet.update(t["id"], {"autonomy": "recommend", "enabled": False})
+    assert t["autonomy"] == "recommend" and t["status"] == "paused"
+    assert fleet.delete(t["id"]) and fleet.get(t["id"]) is None
+
+
+def test_message_uses_teammate_session(fleet):
+    seen = {}
+
+    def ask(q, sid):
+        seen["q"], seen["sid"] = q, sid
+        return {"answer": "fine", "evidence": ["x"], "source": "arcmate"}
+
+    fleet.ask_fn = ask
+    r = fleet.message(1, "how is payments?")
+    assert r["answer"] == "fine" and r["session"] == "tm-1" and seen["sid"] == "tm-1"
+    assert "Payments On-call" in seen["q"] and "payments" in seen["q"]
+
+
+def test_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("SENTINEL_DB", str(tmp_path / "api.db"))
+    monkeypatch.setenv("SENTINEL_ENGINE", "0")
+    monkeypatch.setenv("SENTINEL_ADMIN_TOKEN", "s3cret")
+    monkeypatch.setenv("SENTINEL_TEAMMATE_ARCMATE", "0")
+    from fastapi.testclient import TestClient
+    import sentinel.api as api
+    api.ENGINE = None
+    h = {"X-Sentinel-Token": "s3cret"}
+    with TestClient(api.app) as c:
+        assert len(c.get("/api/teammates").json()) == 5
+        assert c.post("/api/teammates", json={"name": "A"}).status_code == 401
+        assert c.post("/api/teammates", json={"name": ""}, headers=h).status_code == 422
+        t = c.post("/api/teammates", json={"name": "A", "scope": {"services": ["orders"]}}, headers=h).json()
+        assert t["status"] == "on_duty"
+        d = c.get(f"/api/teammates/{t['id']}").json()
+        assert d["activity"] and d["incidents"] == []
+        assert c.patch(f"/api/teammates/{t['id']}", json={"role": "r"}, headers=h).json()["role"] == "r"
+        assert c.post(f"/api/teammates/{t['id']}/pause", headers=h).json()["status"] == "paused"
+        assert c.get("/api/fleet/summary").json()["paused"] == 1
+        assert c.post(f"/api/teammates/{t['id']}/resume", headers=h).json()["status"] == "on_duty"
+        assert c.get(f"/api/teammates/{t['id']}/activity").json()
+        m = c.post("/api/teammates/1/message", json={"text": "status?"}, headers=h).json()
+        assert "arcmate unavailable" in m["source"] and m["teammate_id"] == 1
+        eng = api.engine()
+        iid = eng.db.create_incident("payments: down", "sev1", ["payments"], 90)
+        eng.fleet.route(iid, ["payments"], "payments: down")
+        assert c.get(f"/api/incidents/{iid}").json()["assignment"]["owner"]["name"] == "Payments On-call"
+        s = c.get("/api/fleet/summary").json()
+        assert s["investigating"] == 1 and s["total"] == 6
+        assert c.delete(f"/api/teammates/{t['id']}", headers=h).json()["ok"]
+        assert c.get(f"/api/teammates/{t['id']}").status_code == 404

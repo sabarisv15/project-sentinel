@@ -90,7 +90,11 @@ class Remediator:
         if kind == "scale" and "replicas" not in params:
             params["replicas"] = int(state.get("replicas") or 1) + int(params.pop("delta", 1))
         params.pop("delta", None)
-        decision = self.safe.evaluate(kind, svc, params, incident_services=inc["services"], state=state)
+        rca = inc.get("rca") or {}
+        conf = rca.get("confidence")
+        failed = len([a for a in self.db.list_actions(incident_id) if a["status"] == "failed"])
+        decision = self.safe.evaluate(kind, svc, params, incident_services=inc["services"], state=state,
+                                      confidence=conf, failed_attempts=failed, has_rca=bool(rca))
         dry = self.safe.dry_run(kind, svc, params, state) if self.safe.policy.get("dry_run_first", True) else None
         if dry is not None and not dry["ok"] and decision.verdict in ("execute", "needs_approval"):
             decision.verdict = "blocked"
@@ -100,7 +104,10 @@ class Remediator:
         full = {**params, "dry_run": dry, "rollback_plan": decision.rollback_plan, "rationale": rationale[:500],
                 "proposer": proposer, "runbook": runbook, "reasons": decision.reasons,
                 "blast_radius": decision.blast_radius, "evidence": evidence,
-                "pre_state": {k: state.get(k) for k in ("version", "previous", "replicas")}}
+                "pre_state": {k: state.get(k) for k in ("version", "previous", "replicas")},
+                "approval_required": decision.verdict == "needs_approval",
+                "approval_reason": decision.approval_reason if decision.verdict == "needs_approval" else None,
+                "rca_confidence": conf, "failed_attempts": failed}
         aid = self.db.create_action(incident_id, kind, svc, full, status, decision.risk)
         if status == "approved":
             self.db.update_action(aid, approved_by=f"policy:{self.safe.mode}")
@@ -113,7 +120,38 @@ class Remediator:
         self.safe.record("propose", proposer, f"#{aid} {kind} {svc} risk={decision.risk} -> {status}", svc=svc,
                          action_id=aid, incident_id=incident_id)
         return {"action_id": aid, "status": status, "risk": decision.risk, "reasons": decision.reasons,
+                "approval_reason": full["approval_reason"],
                 "rollback_plan": decision.rollback_plan, "dry_run": dry}
+
+    # ---- revert --------------------------------------------------------------
+    def revert(self, action_id: int, actor: str = "verifier") -> dict:
+        """Undo a reversible action whose verification failed (scale -> previous replicas, isolate -> unisolate)."""
+        act = self.db.get_action(action_id)
+        if act is None:
+            raise KeyError(action_id)
+        kind, svc, p = act["kind"], act["svc"], act["params"]
+        snap = p.get("snapshot") or p.get("pre_state") or {}
+        try:
+            if kind == "scale" and snap.get("replicas"):
+                res = self.executor.scale(svc, int(snap["replicas"]))
+                what = f"scaled {svc} back to {snap['replicas']}"
+            elif kind == "isolate":
+                res = self.executor.unisolate(svc)
+                what = f"unisolated {svc}"
+            else:
+                why = {"restart": "restart is idempotent", "clear_cache": "cache rebuilds on demand",
+                       "rollback": "re-deploying the suspect version would re-introduce the fault",
+                       "unisolate": "re-isolating needs a fresh decision"}.get(kind, "not reversible")
+                return {"ok": True, "reverted": False, "detail": f"nothing to revert: {why}"}
+            res = res if isinstance(res, dict) else {"ok": bool(res), "detail": str(res)}
+        except Exception as e:
+            res, what = {"ok": False, "detail": f"{type(e).__name__}: {e}"}, f"revert {kind} {svc}"
+        out = {"ok": bool(res.get("ok")), "reverted": bool(res.get("ok")), "detail": f"{what}: {res.get('detail', '')}"}
+        self.db.update_action(action_id, result={**(act.get("result") or {}), "revert": out})
+        self.db.add_timeline(act["incident_id"], actor, "auto_revert", f"Auto-revert of {kind} {svc}: {out['detail']}",
+                             {"action_id": action_id, "snapshot": snap})
+        self.safe.record("revert", actor, f"#{action_id} {kind} {svc} ok={out['ok']}", svc=svc, action_id=action_id)
+        return out
 
     # ---- execution ---------------------------------------------------------
     def execute(self, action_id: int, actor: str = "remediator") -> dict:
@@ -126,10 +164,20 @@ class Remediator:
             self.db.update_action(action_id, status="blocked", result={"ok": False, "detail": "kill switch engaged"})
             self.bus.publish("action", self.db.get_action(action_id))
             return {"ok": False, "detail": "kill switch engaged"}
-        if act["risk"] != "low" and not act.get("approved_by"):
-            # defence in depth: medium/high never executes without a recorded approver
+        appr = str(act.get("approved_by") or "")
+        if (act["risk"] != "low" and not appr) or (act["risk"] == "critical" and appr.startswith("policy:")):
+            # defence in depth: medium needs a recorded approver, critical needs a human one
             self.db.update_action(action_id, status="blocked", result={"ok": False, "detail": "missing approval"})
             return {"ok": False, "detail": "missing approval"}
+        # pre-action snapshot (used for auto-revert and the audit trail)
+        snap = {"ts": time.time(), **{k: v for k, v in self._state(act["svc"]).items()
+                                      if k in ("version", "previous", "replicas", "isolated", "ok")}}
+        try:
+            snap["metrics"] = self.db.latest_metrics(30).get(act["svc"], {})
+        except Exception:
+            pass
+        self.db.update_action(action_id, params={**act["params"], "snapshot": snap})
+        act = self.db.get_action(action_id)
         self.db.update_action(action_id, status="executing")
         self.bus.publish("action", self.db.get_action(action_id))
         kind, svc, p = act["kind"], act["svc"], act["params"]
