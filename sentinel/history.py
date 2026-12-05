@@ -132,7 +132,28 @@ def digest(db, inc: dict, tz: tzinfo) -> dict:
             "status": inc.get("status"), "opened": clock(inc["opened_ts"], tz, True),
             "closed": clock(closed, tz, True) if closed else None, "mttr": duration(mttr) if mttr else None,
             "cause": cause or None, "root_cause_service": rca.get("root_cause_service"),
-            "fix": _fix_text(acts), "summary": line}
+            "fix": _fix_text(acts), "summary": line, "say": say_incident(db, inc, tz)}
+
+
+def say_incident(db, inc: dict, tz: tzinfo) -> str:
+    """One plain sentence for chat: no ids, severities, commands or metric names."""
+    from . import plain
+    at = clock(inc["opened_ts"], tz)
+    what = plain.incident_line(inc)
+    if inc.get("status") in ("resolved", "closed"):  # past tense for things that are over
+        for a, b in ((" keeps ", " kept "), (" are hanging", " were hanging"), (" is ", " was "), (" has ", " had "),
+                     (" have ", " had ")):
+            what = what.replace(a, b)
+    acts = [a for a in db.list_actions(inc["id"]) if a.get("status") == "succeeded"]
+    did = " and ".join(dict.fromkeys(plain.ACTION_PLAIN.get(a["kind"], "fixed {svc}").format(
+        svc=plain.svc_name(a["svc"])) for a in acts[-2:]))
+    if inc.get("status") in ("resolved", "closed"):
+        took = duration((inc.get("closed_ts") or inc["opened_ts"]) - inc["opened_ts"])
+        fix = f"we {did} and it was fixed in {took}" if did else f"it recovered on its own in {took}"
+        return f"At {at}, {what[0].lower() + what[1:]}; {fix}."
+    pend = [a for a in db.list_actions(inc["id"]) if a.get("status") == "pending_approval"]
+    return f"At {at}, {what[0].lower() + what[1:]}; " + (
+        "a fix is waiting for someone's OK." if pend else "it is still being worked on.")
 
 
 def chaos_in(db, since: float, until: float, tz: tzinfo) -> list[dict]:
@@ -147,7 +168,9 @@ def chaos_in(db, since: float, until: float, tz: tzinfo) -> list[dict]:
         inc = f" (it became INC-{r['incident_id']})" if r.get("incident_id") else ""
         out.append({"at": clock(st, tz, True), "service": r.get("svc"), "fault": r.get("fault"),
                     "label": r.get("label"), "incident_id": r.get("incident_id"), "source": r.get("source"),
-                    "summary": f"{clock(st, tz)}: chaos test injected {what} into {r.get('svc')}{inc}."})
+                    "summary": f"{clock(st, tz)}: chaos test injected {what} into {r.get('svc')}{inc}.",
+                    "say": f"At {clock(st, tz)}, a practice test deliberately caused {what} in "
+                           f"{_svc_plain(r.get('svc'))}."})
     return out
 
 
@@ -171,7 +194,28 @@ def window(db, since: Any = "-1h", until: Any = "now", tz_name: str | None = Non
             f"({getattr(tz, 'key', None) or tz_name or default_tz()})" + (f", {len(chaos)} chaos test(s)." if chaos else "."))
     return {"window": {"since": clock(t0, tz, True), "until": clock(t1, tz, True),
                        "tz": getattr(tz, "key", None) or tz_name or default_tz(), "since_ts": t0, "until_ts": t1},
-            "answer": head, "incidents": incs, "chaos": chaos}
+            "answer": head, "say": _say_window(incs, chaos, clock(t0, tz), clock(t1, tz)),
+            "incidents": incs, "chaos": chaos}
+
+
+def _svc_plain(svc) -> str:
+    from . import plain
+    return plain.svc_name(svc)
+
+
+def _say_window(incs: list[dict], chaos: list[dict], a: str, b: str) -> str:
+    """The plain-English answer to "what broke between a and b" (English; the ArcMate translates if needed)."""
+    n = len(incs)
+    if not n:
+        head = f"Nothing broke between {a} and {b}."
+    else:
+        head = f"{'One thing' if n == 1 else f'{n} things'} broke between {a} and {b}."
+    lines = [head] + [i["say"] for i in incs[:5]] + ([f"And {n - 5} more."] if n > 5 else [])
+    if chaos:
+        lines.append(f"{len(chaos)} of these {'was a practice test' if len(chaos) == 1 else 'were practice tests'} "
+                     "we ran on purpose." if n else
+                     f"There {'was' if len(chaos) == 1 else 'were'} {len(chaos)} practice test(s), nothing real.")
+    return " ".join(lines)
 
 
 def resolution_summary(db, iid: int, tz_name: str | None = None) -> str:

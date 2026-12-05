@@ -126,3 +126,45 @@ def test_user_chat_after_report_is_not_mirrored_as_incident(monkeypatch):
     r = ab._stream("tm-9", "4", 30, None)
     assert r.get("superseded") and any("rolled back" in t for _, _, t in posted)
     assert not any("nothing" in t for _, _, t in posted)
+
+
+def test_concurrent_incidents_findings_land_on_their_own_incident(monkeypatch):
+    """Two incidents in one shared work session: an INC-1 helper's late finding is filed under INC-1, not INC-2."""
+    posted = []
+    monkeypatch.setattr(ab, "timeline", lambda iid, text, actor="arcmate", kind="agent", evidence=None:
+                        posted.append((str(iid), kind, text)))
+    monkeypatch.setattr(ab.time, "sleep", lambda s: None)
+    monkeypatch.setattr(ab, "_incident_state", lambda iid: ("investigating", ""))
+    old = {"path": "/root/metrics_analyst", "status": "running", "task": "INC-1 inventory memory metrics"}
+    anon = {"path": "/root/logs_analyst", "status": "running", "task": "logs from before"}
+    new = {"path": "/root/pool_analyst", "status": "running", "task": "check the dbproxy pool"}
+    st = {"n": 0}
+
+    def fake_am(method, path, body=None, timeout=10):
+        if path.endswith("/trace"):
+            if st["n"] < 2:
+                return 200, {"mail": []}
+            return 200, {"mail": [
+                [1, "/root", "/root/metrics_analyst", "high", "message", "inventory memory leak, ~2 min to limit", 0, 1],
+                [2, "/root", "/root/logs_analyst", "high", "message", "logs: heap growing", 0, 1],
+                [3, "/root", "/root/pool_analyst", "high", "message", "dbproxy pool is full", 0, 1]]}
+        if "/messages" in path:
+            st["n"] += 1
+            if st["n"] == 1:
+                return 200, []
+            if st["n"] == 2:
+                return 200, [{"id": 5, "role": "assistant", "kind": "update", "text": "INC-1 is the inventory one"}]
+            return 200, [{"id": 9, "role": "assistant", "kind": "final", "text": "dbproxy pool exhausted, resized."}]
+        agents = [{"path": "/root", "status": "running"}, old, anon] + ([new] if st["n"] >= 1 else [])
+        if st["n"] >= 3:
+            agents = [dict(a, status="idle") for a in agents]
+        return 200, {"agents": agents}
+    monkeypatch.setattr(ab, "_am", fake_am)
+    ab.SESSION_OWNER["work-tm-3"] = "2"
+    ab.HELPER_INC.clear()
+    ab._stream("work-tm-3", "2", 30, None)
+    findings = [(i, t) for i, k, t in posted if k == "finding"]
+    assert ("1", "Metrics analyst: inventory memory leak, ~2 min to limit") in findings
+    assert ("2", "Pool analyst: dbproxy pool is full") in findings
+    assert not any(i == "2" and ("inventory" in t or "heap" in t) for i, t in findings)  # never misfiled
+    assert not any("INC-1 is the inventory one" in t for _, _, t in posted)
