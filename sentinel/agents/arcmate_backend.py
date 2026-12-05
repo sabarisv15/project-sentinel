@@ -506,7 +506,7 @@ def _incident_actions(incident_id: str, since: float = 0.0) -> list[dict]:
 
 def investigate_incident(incident_id, context: dict | None = None, timeout_s: float | None = None,
                          on_event: Callable[[dict], None] | None = None, session_id: str | None = None,
-                         brief_prefix: str = "") -> dict | None:
+                         brief_prefix: str = "", require_new: bool = False) -> dict | None:
     """Blocking. Run a multi-agent ArcMate investigation; return ArcMate's RCA dict (already submitted to Sentinel)
     or None so the caller falls back to the builtin agents.
 
@@ -527,6 +527,7 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
         code, r = _am("POST", "/v1/sessions", {"id": sid, "model": MODEL})
         if code not in (200, 201) and not session_id:
             raise RuntimeError(f"open session: {code} {r}")
+        baseline_rca = _incident_rca(incident_id) if require_new else None
         start_after = 0
         if session_id:
             if any(str(a.get("status") or "") in BUSY for a in _agents(sid)):
@@ -553,6 +554,8 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
         while time.time() - t0 < timeout_s:
             th.join(1.5)
             rca = _incident_rca(incident_id)
+            if require_new and rca is not None and rca == baseline_rca:
+                rca = None  # re-diagnosis: wait for a revised RCA, not the one already on the incident
             if rca is not None:
                 rca_ts = rca_ts or time.time()
                 # ArcMate proposed an action, finished, or is slow to propose: hand the RCA back

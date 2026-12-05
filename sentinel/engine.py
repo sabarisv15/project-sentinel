@@ -8,6 +8,7 @@ pool so the loop keeps detecting while an incident is being handled.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -120,6 +121,14 @@ class Engine:
                 self._advance(b, now)
             self._fleet("tick", now)
 
+    def _inc_event(self, iid: int) -> dict:
+        """Incident payload for SSE: includes owner_teammate/consulted_teammates so list views stay in sync."""
+        inc = self.db.get_incident(iid) or {}
+        a = self._fleet("assignment", iid) if inc else None
+        if a is not None:
+            inc |= {"assignment": a, "owner_teammate": a["owner"], "consulted_teammates": a["consults"]}
+        return inc
+
     def _fleet(self, method: str, *args):
         """Call a Fleet hook; fleet failures must never break the engine loop."""
         if self.fleet is None:
@@ -150,7 +159,7 @@ class Engine:
             self.board.post(iid, "monitor", "detected", f"Anomaly detected: {ad['message']}", [ad])
             self._fleet("route", iid, list(g.services), title, list(g.anomalies), ad.get("svc"))
             self._fleet("consult", iid, title, agent_backend() == "arcmate")
-            self.bus.publish("incident", self.db.get_incident(iid) | {"phase": b.phase})
+            self.bus.publish("incident", self._inc_event(iid) | {"phase": b.phase})
             self.safe.record("incident", "monitor", f"INC-{iid} opened: {title} ({sev}, priority {pr})")
             return
         b = self.board.get(g.incident_id) if g.incident_id else None
@@ -168,7 +177,7 @@ class Engine:
             if b.rca is None:
                 fields["title"] = title
             self.db.update_incident(b.incident_id, **fields)
-            self.bus.publish("incident", self.db.get_incident(b.incident_id) | {"phase": b.phase})
+            self.bus.publish("incident", self._inc_event(b.incident_id) | {"phase": b.phase})
 
     def _set_phase(self, b: IncidentBoard, phase: str, text: str | None = None, actor: str = "engine") -> None:
         prev = b.phase
@@ -185,7 +194,7 @@ class Engine:
             inc = self.db.get_incident(b.incident_id)
             if inc and inc["status"] == "open":
                 self.db.update_incident(b.incident_id, status=status)
-        self.bus.publish("incident", (self.db.get_incident(b.incident_id) or {}) | {"phase": phase})
+        self.bus.publish("incident", self._inc_event(b.incident_id) | {"phase": phase})
 
     def _submit(self, b: IncidentBoard, fn, *args) -> None:
         b.busy = True
@@ -240,34 +249,50 @@ class Engine:
             return
 
     # ------------------------------------------------------------------ agents
+    def _arcmate_rca(self, b: IncidentBoard, ctx: dict, rediagnose: bool = False) -> dict | None:
+        """Ask ArcMate for an RCA, in the owning teammate's tm-<id> session when the incident has an owner.
+        Returns a validated RCA or None (caller falls back to the builtin investigator)."""
+        if agent_backend() != "arcmate":
+            return None
+        owner = (self._fleet("assignment", b.incident_id) or {}).get("owner")
+        sid = f"tm-{owner['id']}" if owner else None
+        who = f" ({owner['name']}, session {sid})" if owner else ""
+        what = "re-diagnosis" if rediagnose else "investigation"
+        self.board.post(b.incident_id, "engine", "delegated", f"Delegating {what} to ArcMate agents{who}")
+        rca = None
+        try:
+            from .agents import arcmate_backend  # type: ignore
+            prefix = (self._fleet("brief", owner["id"]) or "") if owner else ""
+            if rediagnose:
+                prefix += ("\n\nRE-DIAGNOSIS: the previous recovery did not restore health. Previous RCA: "
+                           + json.dumps(ctx.get("previous_rca"), default=str) + ". Failed attempts: "
+                           + json.dumps(ctx.get("failed_attempts"), default=str)[:1500]
+                           + ". Submit a REVISED RCA (do not resubmit the same one) and propose a different fix.")
+            kw: dict = {"session_id": sid, "brief_prefix": prefix.strip()} if owner else (
+                {"brief_prefix": prefix.strip()} if prefix else {})
+            if rediagnose:
+                kw["require_new"] = True
+            rca = arcmate_backend.investigate_incident(b.incident_id, ctx, timeout_s=240, **kw)
+        except Exception as e:
+            self.board.post(b.incident_id, "engine", "fallback", f"ArcMate unavailable ({type(e).__name__}: "
+                                                                 f"{str(e)[:120]}); using builtin agents")
+            return None
+        if rca is None:
+            if not any(t.get("kind") == "fallback" for t in self.db.timeline(b.incident_id)[-5:]):
+                self.board.post(b.incident_id, "engine", "fallback", "ArcMate returned no RCA; using builtin agents "
+                                                                   "(details: GET /api/arcmate/status)")
+            return None
+        try:
+            return self.validate_rca(rca, ctx)
+        except Exception as e:
+            self.board.post(b.incident_id, "engine", "fallback", f"ArcMate RCA invalid ({e}); builtin")
+            return None
+
     def _job_investigate(self, b: IncidentBoard) -> None:
         g = self._group(b)
         ctx = build_context(self.db, b.incident_id, anomalies=g.anomalies if g else [])
         b.context = ctx
-        rca = None
-        if agent_backend() == "arcmate":
-            owner = (self._fleet("assignment", b.incident_id) or {}).get("owner")
-            sid = f"tm-{owner['id']}" if owner else None
-            who = f" ({owner['name']}, session {sid})" if owner else ""
-            self.board.post(b.incident_id, "engine", "delegated", f"Delegating investigation to ArcMate agents{who}")
-            try:
-                from .agents import arcmate_backend  # type: ignore
-                kw = {"session_id": sid, "brief_prefix": self._fleet("brief", owner["id"]) or ""} if owner else {}
-                rca = arcmate_backend.investigate_incident(b.incident_id, ctx, timeout_s=240, **kw)
-            except Exception as e:
-                self.board.post(b.incident_id, "engine", "fallback", f"ArcMate unavailable ({type(e).__name__}: "
-                                                                     f"{str(e)[:120]}); using builtin agents")
-                rca = None
-            else_note = rca is None
-            if else_note and not any(t.get("kind") == "fallback" for t in self.db.timeline(b.incident_id)[-5:]):
-                self.board.post(b.incident_id, "engine", "fallback", "ArcMate returned no RCA; using builtin agents "
-                                                                       "(details: GET /api/arcmate/status)")
-            if rca is not None:
-                try:
-                    rca = self.validate_rca(rca, ctx)
-                except Exception as e:
-                    self.board.post(b.incident_id, "engine", "fallback", f"ArcMate RCA invalid ({e}); builtin")
-                    rca = None
+        rca = self._arcmate_rca(b, ctx)
         if rca is None:
             rca = investigate(ctx, use_llm=True)
         self._store_rca(b, rca)
@@ -311,7 +336,7 @@ class Engine:
         self.board.post(b.incident_id, actor or ("investigator" if src in ("llm", "fallback") else str(src)), "rca",
                         f"Root cause: {rca['fault']} on {rca['root_cause_service']} (confidence "
                         f"{rca['confidence']}, {src}). {rca.get('summary', '')}", rca.get("evidence"))
-        self.bus.publish("incident", (self.db.get_incident(b.incident_id) or {}) | {"phase": b.phase})
+        self.bus.publish("incident", self._inc_event(b.incident_id) | {"phase": b.phase})
 
     def attach_rca(self, incident_id: int, rca: dict) -> dict:
         """POST /api/incidents/{id}/rca: external RCA (e.g. ArcMate)."""
@@ -418,7 +443,7 @@ class Engine:
             ctx["failed_attempts"] = failed
             ctx["signals"] = signals(ctx, self.topo)
             ctx["previous_rca"] = {k: prev.get(k) for k in ("root_cause_service", "fault", "confidence")}
-            rca = investigate(ctx, use_llm=True)
+            rca = self._arcmate_rca(b, ctx, rediagnose=True) or investigate(ctx, use_llm=True)
             b.context = ctx
         except Exception as e:  # never break the loop
             log.exception("re-diagnosis failed")
@@ -509,7 +534,7 @@ class Engine:
             self.board.post(b.incident_id, "reporter", "error", f"report failed: {e}")
         b.set_phase("done")
         self._fleet("close", b.incident_id, outcome)
-        self.bus.publish("incident", (self.db.get_incident(b.incident_id) or {}) | {"phase": "done"})
+        self.bus.publish("incident", self._inc_event(b.incident_id) | {"phase": "done"})
 
     # ------------------------------------------------------------------ human controls
     def approve(self, aid: int, by: str) -> dict:
