@@ -4,24 +4,37 @@ dry_run_first: true         # simulate every action (pre-checks) before executin
 stateful_services: [dbproxy]
 protected_services: []      # never touched automatically (always approval)
 
+# Owner policy: "wait for a human only in critical cases, otherwise act autonomously".
+# Risk tiers: low < medium < high < critical. In autonomous mode low AND medium run automatically
+# (every auto action still gets: dry run, pre-action snapshot, post-action verification, auto-revert or escalate
+# on failed verification, rate limits, kill switch, audit trail). Only CRITICAL waits for a human.
 risk:
-  # base risk per action kind
-  restart: low
-  clear_cache: low
-  scale: low                # scale up to max_auto_replicas is low; beyond that -> medium
-  rollback: medium
-  isolate: medium
+  # base risk per action kind (env override: SENTINEL_RISK_<KIND>=low|medium|high|critical)
+  restart: low              # restart a stateless service
+  clear_cache: low          # cache flush
+  scale: low                # scale within max_auto_replicas
   unisolate: low
-  # anything targeting a stateful service is escalated to at least this level
-  stateful_min: high
-  max_auto_replicas: 3
+  rollback: medium          # roll back a deploy
+  isolate: medium           # circuit-break a dependency
+  stateful_min: critical    # anything on a stateful service (dbproxy/DB, failover): data-loss risk
+  max_auto_replicas: 4      # scaling beyond this cap is critical (env SENTINEL_MAX_AUTO_REPLICAS)
 
 approval:
-  # risk levels that may run without a human in each mode
-  autonomous: [low]
+  # risk levels that may run without a human in each mode (env SENTINEL_AUTO_RISKS=low,medium)
+  autonomous: [low, medium]
   assist: []                # assist: everything proposed, a human approves
   observe: []               # observe: never executes, only records recommendations
   timeout_s: 900            # pending approvals expire (-> blocked) after this
+
+# Conditions that make ANY action critical (-> human approval). Each one records "why approval required".
+critical:
+  min_confidence: 0.6       # RCA confidence below this (or no RCA at all) -> critical (env SENTINEL_MIN_CONFIDENCE)
+  max_failed_attempts: 2    # 2+ failed recovery attempts on the incident -> critical (env SENTINEL_MAX_FAILED_ATTEMPTS)
+  max_targets: 1            # an action touching more than one service at once -> critical
+  cost_per_replica_usd_hr: 0.10   # ~1 vCPU / 2 GiB Cloud Run instance-hour
+  max_added_cost_usd_hr: 0.25   # scale-ups adding more than this hourly cost -> critical (env SENTINEL_MAX_ADDED_COST)
+
+auto_revert: true           # on failed verification revert reversible actions (scale, isolate) before moving on
 
 rate_limits:
   per_service_actions: 6    # max executed actions per service (stops restart loops)...
@@ -29,7 +42,7 @@ rate_limits:
   global_actions: 30        # max executed actions across all services per window
 
 blast_radius:
-  max_auto_impacted: 3      # actions whose blast radius exceeds this many services need approval
+  max_auto_impacted: 3      # isolate/circuit-break impacting more than this many services is critical
   require_incident_scope: true  # action target must be one of the incident's services
 
 verification:

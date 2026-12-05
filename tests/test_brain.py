@@ -168,19 +168,60 @@ def test_llm_valid_output_with_citation_check(db, monkeypatch):
 def test_policy_risk_and_modes(db):
     s = Safeguards(load_policy(), db=db)
     s.mode = "autonomous"
-    assert s.evaluate("restart", "payments", incident_services=["payments"]).verdict == "execute"
-    assert s.evaluate("rollback", "payments", incident_services=["payments"]).verdict == "needs_approval"
-    d = s.evaluate("restart", "dbproxy", incident_services=["dbproxy"])
-    assert d.risk == "high" and d.verdict == "needs_approval"
-    assert s.evaluate("scale", "orders", {"replicas": 5}, incident_services=["orders"]).verdict == "needs_approval"
+    ok = dict(incident_services=["payments"], confidence=0.9)
+    # low and medium run automatically in autonomous mode
+    assert s.evaluate("restart", "payments", **ok).verdict == "execute"
+    d = s.evaluate("rollback", "payments", **ok)
+    assert d.risk == "medium" and d.verdict == "execute" and not d.approval_reasons
+    assert s.evaluate("isolate", "payments", **ok).verdict == "execute"
+    assert s.evaluate("clear_cache", "payments", **ok).verdict == "execute"
+    assert s.evaluate("scale", "payments", {"replicas": 3}, state={"replicas": 1}, **ok).verdict == "execute"
+    # critical -> human, with a recorded reason
+    d = s.evaluate("restart", "dbproxy", incident_services=["dbproxy"], confidence=0.9)
+    assert d.risk == "critical" and d.verdict == "needs_approval" and "stateful" in d.approval_reason
+    d = s.evaluate("scale", "orders", {"replicas": 6}, incident_services=["orders"], state={"replicas": 2},
+                   confidence=0.9)
+    assert d.verdict == "needs_approval" and "cap" in d.approval_reason
     assert s.evaluate("restart", "inventory", incident_services=["payments"]).verdict == "blocked"
     s.mode = "assist"
-    assert s.evaluate("restart", "payments", incident_services=["payments"]).verdict == "needs_approval"
+    assert s.evaluate("restart", "payments", **ok).verdict == "needs_approval"
     s.mode = "observe"
-    assert s.evaluate("restart", "payments", incident_services=["payments"]).verdict == "recommend"
+    assert s.evaluate("restart", "payments", **ok).verdict == "recommend"
     s.mode = "autonomous"
     s.set_killswitch(True)
-    assert s.evaluate("restart", "payments", incident_services=["payments"]).verdict == "blocked"
+    assert s.evaluate("restart", "payments", **ok).verdict == "blocked"
+
+
+@pytest.mark.parametrize("kw,needle", [
+    (dict(confidence=0.4), "low RCA confidence"),
+    (dict(has_rca=False), "no root-cause"),
+    (dict(confidence=0.9, failed_attempts=2), "2 recovery attempts already failed"),
+    (dict(confidence=0.9, params={"services": ["payments", "orders"]}), "touches 2 services"),
+    (dict(confidence=0.9, params={"replicas": 4}, state={"replicas": 1}), "cost threshold"),
+])
+def test_critical_conditions_need_human(db, kw, needle):
+    s = Safeguards(load_policy(), db=db)
+    s.mode = "autonomous"
+    kind = "scale" if "replicas" in (kw.get("params") or {}) else "restart"
+    d = s.evaluate(kind, "payments", incident_services=["payments", "orders"], **kw)
+    assert d.risk == "critical" and d.verdict == "needs_approval", d.reasons
+    assert needle in d.approval_reason
+
+
+def test_risk_tiers_configurable_by_env(monkeypatch, db):
+    monkeypatch.setenv("SENTINEL_RISK_ROLLBACK", "critical")
+    monkeypatch.setenv("SENTINEL_MIN_CONFIDENCE", "0.95")
+    monkeypatch.setenv("SENTINEL_AUTO_RISKS", "low")
+    pol = load_policy()
+    assert pol["risk"]["rollback"] == "critical" and pol["critical"]["min_confidence"] == 0.95
+    s = Safeguards(pol, db=db)
+    s.mode = "autonomous"
+    assert s.evaluate("rollback", "payments", incident_services=["payments"], confidence=0.99).verdict == \
+        "needs_approval"
+    assert s.evaluate("isolate", "payments", incident_services=["payments"], confidence=0.99).verdict == \
+        "needs_approval"  # medium no longer auto
+    assert s.evaluate("restart", "payments", incident_services=["payments"], confidence=0.9).verdict == \
+        "needs_approval"  # below the raised confidence bar
 
 
 def test_rate_limit(db):
@@ -291,22 +332,58 @@ def test_engine_self_heals_low_risk(db, clock):
         assert k in tl
 
 
-def test_engine_requires_approval_for_rollback(db, clock):
-    eng, ex, incs = _run_engine(db, "bad_deploy", "payments", {"rollback"}, approve=False, max_s=30, clock=clock)
-    acts = db.list_actions(incs[0]["id"])
-    assert acts[0]["kind"] == "rollback" and acts[0]["status"] == "pending_approval"
-    assert ex.calls == []  # nothing executed without approval
-
-
-def test_engine_rollback_after_approval(db, clock):
-    eng, ex, incs = _run_engine(db, "bad_deploy", "payments", {"rollback"}, approve=True, clock=clock)
+def test_engine_rollback_runs_automatically(db, clock):
+    eng, ex, incs = _run_engine(db, "bad_deploy", "payments", {"rollback"}, clock=clock)
     assert incs[0]["status"] == "resolved"
     act = db.list_actions(incs[0]["id"])[0]
+    assert act["kind"] == "rollback" and act["risk"] == "medium" and act["status"] == "succeeded"
+    assert act["approved_by"] == "policy:autonomous" and act["params"]["snapshot"]
+    assert not act["approval_required"]
+
+
+def test_engine_critical_waits_for_human(db, clock):
+    eng, ex, incs = _run_engine(db, "db_pool_exhaustion", "dbproxy", {"restart"}, approve=False, max_s=40,
+                                clock=clock)
+    acts = db.list_actions(incs[0]["id"])
+    assert acts[0]["svc"] == "dbproxy" and acts[0]["status"] == "pending_approval" and acts[0]["risk"] == "critical"
+    assert acts[0]["approval_required"] and "stateful" in acts[0]["approval_reason"]
+    assert ("restart", "dbproxy") not in ex.calls  # nothing critical executed without a human
+
+
+def test_engine_critical_after_human_approval(db, clock):
+    eng, ex, incs = _run_engine(db, "db_pool_exhaustion", "dbproxy", {"restart"}, approve=True, clock=clock)
+    assert incs[0]["status"] == "resolved"
+    act = [a for a in db.list_actions(incs[0]["id"]) if a["svc"] == "dbproxy"][0]
     assert act["approved_by"] == "tester" and act["status"] == "succeeded"
 
 
+def test_critical_never_runs_on_policy_approval(db):
+    from sentinel.agents.remediator import Remediator
+    from sentinel.bus import Bus
+    ex = HealingExecutor({"target": None, "fixes": set(), "fault": None})
+    r = Remediator(db, Bus(), Safeguards(load_policy(), db=db), executor=ex)
+    iid = db.create_incident("t", "sev1", ["dbproxy"], 10)
+    aid = db.create_action(iid, "restart", "dbproxy", {}, "approved", "critical")
+    db.update_action(aid, approved_by="policy:autonomous")
+    assert r.execute(aid)["detail"] == "missing approval" and ex.calls == []
+
+
+def test_failed_verification_auto_reverts_scale(db):
+    from sentinel.agents.remediator import Remediator
+    from sentinel.bus import Bus
+    ex = HealingExecutor({"target": None, "fixes": set(), "fault": None})
+    r = Remediator(db, Bus(), Safeguards(load_policy(), db=db), executor=ex)
+    iid = db.create_incident("t", "sev2", ["payments"], 10)
+    aid = db.create_action(iid, "scale", "payments", {"replicas": 3, "snapshot": {"replicas": 1}}, "failed", "low")
+    out = r.revert(aid)
+    assert out["reverted"] and ex.calls == [("scale", "payments")]
+    assert "auto_revert" in [e["kind"] for e in db.timeline(iid)]
+    aid2 = db.create_action(iid, "restart", "payments", {}, "failed", "low")
+    assert r.revert(aid2)["reverted"] is False
+
+
 def test_engine_tries_alternative_when_first_fix_fails(db, clock):
-    # error_burst: restart does not fix it in this fake world, rollback (alternative, needs approval) does
+    # error_burst: restart does not fix it in this fake world, rollback (alternative, medium risk, runs automatically) does
     eng, ex, incs = _run_engine(db, "error_burst", "payments", {"rollback"}, approve=True, max_s=200, clock=clock)
     kinds = [a["kind"] for a in db.list_actions(incs[0]["id"])]
     assert kinds[:2] == ["restart", "rollback"], kinds
@@ -342,7 +419,9 @@ def test_api_endpoints(tmp_path, monkeypatch):
         assert c.post("/api/mode", json={"mode": "assist"}, headers=h).json()["mode"] == "assist"
         r = c.post("/api/actions/propose", headers=h, json={"incident_id": iid, "kind": "restart", "svc": "payments",
                                                             "reason": "test", "proposed_by": "arcmate"}).json()
-        assert r["status"] == "pending_approval" and r["risk"] == "low"
+        # no RCA recorded yet -> critical, with the reason recorded
+        assert r["status"] == "pending_approval" and r["risk"] == "critical"
+        assert "no root-cause" in r["approval_reason"]
         r2 = c.post("/api/actions/propose", headers=h, json={"incident_id": iid, "kind": "restart",
                                                              "svc": "inventory"}).json()
         assert r2["status"] == "blocked"

@@ -14,8 +14,8 @@ Everything in this repository was written during the hackathon.
 
 On-call engineers spend most of an incident just finding the cause: reading dashboards, grepping logs, and
 walking the dependency graph. Sentinel automates that loop. It detects the problem in seconds, writes an RCA
-that cites the metrics and log lines it relied on, proposes the matching runbook, and either runs it (low
-risk) or asks a human for approval (medium or high risk). Then it verifies recovery and writes the postmortem.
+that cites the metrics and log lines it relied on, proposes the matching runbook, and either runs it (low or
+medium risk) or asks a human for approval (critical risk only). Then it verifies recovery and writes the postmortem.
 We measure the improvement in the eval suite: see [eval/RESULTS.md](eval/RESULTS.md).
 
 ## Features mapped to the problem statement
@@ -28,7 +28,7 @@ We measure the improvement in the eval suite: see [eval/RESULTS.md](eval/RESULTS
 | Correlate alerts | Anomalies are grouped by time window and by the dependency graph into one incident, with severity and a business-impact priority score | `sentinel/correlate.py`, `sentinel/topology.py` |
 | Root-cause analysis (GenAI) | The Investigator agent asks an LLM for an evidence-cited RCA as strict JSON, validates it with pydantic, retries once, and otherwise uses a deterministic rule-based fallback | `sentinel/agents/`, `sentinel/llm.py` |
 | Autonomous incident response | The Remediator picks a runbook (restart, scale, rollback, isolate, clear cache) and assigns a risk level | `sentinel/runbooks.py`, `sentinel/executor.py` |
-| Human approval for sensitive operations | A policy engine with observe, assist and autonomous modes. Medium- and high-risk actions wait for approval in the dashboard. It also enforces rate limits, a blast-radius check, dry runs, a recorded rollback plan and a kill switch | `sentinel/policy.yaml`, `sentinel/policy.py` |
+| Human approval for sensitive operations | A policy engine with observe, assist and autonomous modes. Low- and medium-risk actions run automatically; only critical ones (database, beyond cap, multi-service, repeated failures, low confidence) wait for approval in the dashboard, with the reason recorded ([docs/POLICY.md](docs/POLICY.md)). It also enforces rate limits, a blast-radius check, dry runs, a recorded rollback plan and a kill switch | `sentinel/policy.yaml`, `sentinel/policy.py` |
 | Recovery verification | The Verifier watches health for N seconds after an action, marks it succeeded or failed, and suggests an alternative if it failed | `sentinel/agents/` |
 | Learning from incidents | A knowledge base stores the signature, root cause, resolution and outcome of each incident, and similar past incidents are shown during an RCA | `kb` table, `/api/kb` |
 | Reporting | Auto-generated postmortem in Markdown, plus a full audit timeline | `/api/report/{id}` |

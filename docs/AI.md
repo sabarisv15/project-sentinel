@@ -69,8 +69,8 @@ USER: <incident> ... </incident> <topology> ... </topology> <metrics> ... </metr
 
 | Safeguard | Behaviour |
 |---|---|
-| Modes | `observe` (never act), `assist` (every action needs approval) and `autonomous` (low risk runs automatically) |
-| Risk gating (`sentinel/policy.yaml`) | Low risk, such as restarting a stateless service or clearing a cache, runs automatically in autonomous mode. Medium and high risk need a human approval: rollback, scale above 3, isolate, and anything on the database |
+| Modes | `observe` (never act), `assist` (every action needs approval) and `autonomous` (low and medium risk run automatically) |
+| Risk gating (`sentinel/policy.yaml`, [POLICY.md](POLICY.md)) | Low and medium risk run automatically in autonomous mode: restarting a stateless service, rolling back a deploy, scaling within the cap, flushing a cache, and isolating a dependency. Only critical actions wait for a human: anything on the database, scaling beyond the cap or cost threshold, touching more than one service, after 2 failed recoveries, or when RCA confidence is below 0.6. Each approval records why it is needed |
 | Rate limit | At most 3 actions per service per 10 minutes |
 | Blast radius | An action must target a service inside the incident's scope |
 | Dry run and rollback plan | Recorded on the action before it runs |
