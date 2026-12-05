@@ -1,0 +1,387 @@
+"""Live evaluation driver. Run it against a running system (`make dev`):
+
+    python -m eval.run                      # full suite
+    python -m eval.run --only S01_cpu_spike_inventory,N01_traffic_surge
+    python -m eval.run --list
+
+For each scenario it:
+  1. waits for a clean baseline (all services ok, no active incidents),
+  2. injects the fault(s) through the Sentinel API (POST /api/chaos, falling back to chaos :8100),
+  3. polls incidents/actions and plays the human operator: an action that needs approval is approved
+     (by "eval-bot") only when it matches the ground-truth runbook, and is rejected otherwise,
+  4. records detection, RCA, actions and recovery, then cleans up (clears faults, and restores crash or
+     bad_deploy if Sentinel did not),
+  5. scores the run (eval/score.py) and judges RCA grounding against the store (eval/judge.py).
+Writes eval/results.json and eval/RESULTS.md. It also saves investigator contexts to eval/captures/ for
+the offline LLM-vs-fallback comparison (eval/llm_compare.py).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from eval import report
+from eval.judge import SqliteSource, judge_rca
+from eval.scenarios import SCENARIOS, Scenario
+from eval.score import aggregate, normalize_incident, score
+
+ROOT = Path(__file__).resolve().parent.parent
+EVAL_DIR = ROOT / "eval"
+CAPTURES = EVAL_DIR / "captures"
+
+
+def log(msg: str) -> None:
+    print(f"[eval {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+class System:
+    def __init__(self, api: str, chaos: str, gateway: str, timeout: float = 5.0):
+        self.api = api.rstrip("/")
+        self.chaos = chaos.rstrip("/")
+        self.gateway = gateway.rstrip("/")
+        self.c = httpx.Client(timeout=timeout)
+
+    # --- reads
+    def overview(self) -> dict[str, Any]:
+        return self.c.get(f"{self.api}/api/overview").json()
+
+    def incidents(self) -> list[dict[str, Any]]:
+        return self.c.get(f"{self.api}/api/incidents").json()
+
+    def incident(self, iid: Any) -> dict[str, Any]:
+        return self.c.get(f"{self.api}/api/incidents/{iid}").json()
+
+    def statuses(self) -> dict[str, str]:
+        try:
+            return {s["name"]: s.get("status", "unknown") for s in self.overview().get("services", [])}
+        except Exception:  # noqa: BLE001 - API might be restarting
+            return {}
+
+    # --- writes
+    def set_mode(self, mode: str) -> None:
+        self.c.post(f"{self.api}/api/mode", json={"mode": mode})
+
+    def inject(self, svc: str, fault: str, duration_s: int) -> dict[str, Any]:
+        body = {"svc": svc, "fault": fault, "duration_s": duration_s}
+        try:
+            r = self.c.post(f"{self.api}/api/chaos", json=body)
+            if r.status_code < 300:
+                return r.json()
+        except httpx.HTTPError:
+            pass
+        r = self.c.post(f"{self.chaos}/chaos/{svc}", json={"fault": fault, "duration_s": duration_s})
+        r.raise_for_status()
+        return r.json()
+
+    def clear_faults(self, svc: str) -> None:
+        try:
+            self.c.delete(f"{self.chaos}/chaos/{svc}")
+        except httpx.HTTPError:
+            pass
+
+    def approve(self, aid: Any) -> None:
+        self.c.post(f"{self.api}/api/actions/{aid}/approve", json={"by": "eval-bot"})
+
+    def reject(self, aid: Any, reason: str) -> None:
+        self.c.post(f"{self.api}/api/actions/{aid}/reject", json={"by": "eval-bot", "reason": reason})
+
+    def up(self) -> bool:
+        try:
+            return self.c.get(f"{self.api}/api/overview").status_code == 200
+        except httpx.HTTPError:
+            return False
+
+
+def restore(svc: str, fault: str) -> str:
+    """Out-of-band cleanup for persistent faults that Sentinel did not fix (not counted as remediation)."""
+    try:
+        from sentinel.executor import LocalExecutor  # type: ignore
+
+        ex = LocalExecutor()
+        if fault == "bad_deploy":
+            return json.dumps(ex.rollback(svc))
+        return json.dumps(ex.restart(svc))
+    except Exception as e:  # noqa: BLE001
+        return f"restore failed: {e}"
+
+
+class Traffic(threading.Thread):
+    """Extra traffic to the gateway on top of loadgen. Profile: [(multiplier, seconds)]."""
+
+    def __init__(self, gateway: str, routes: list[str], base_rps: float, profile: tuple[tuple[float, int], ...]):
+        super().__init__(daemon=True)
+        self.gateway, self.routes, self.base_rps, self.profile = gateway, routes, base_rps, profile
+        self.sent = 0
+        self.errors = 0
+        self.stop = threading.Event()
+
+    def run(self) -> None:
+        with httpx.Client(timeout=3.0) as c:
+            for mult, secs in self.profile:
+                extra = max(0.0, (mult - 1.0) * self.base_rps)
+                end = time.time() + secs
+                while time.time() < end and not self.stop.is_set():
+                    if extra <= 0:
+                        time.sleep(0.5)
+                        continue
+                    try:
+                        r = c.get(self.gateway + random.choice(self.routes))
+                        self.errors += r.status_code >= 500
+                    except httpx.HTTPError:
+                        self.errors += 1
+                    self.sent += 1
+                    time.sleep(1.0 / extra)
+
+
+class Operator:
+    """Simulated on-call human. Approves only actions that match the ground truth."""
+
+    def __init__(self, sys_: System, sc: Scenario):
+        self.s, self.sc = sys_, sc
+        self.decided: dict[Any, str] = {}
+        self.log: list[dict[str, Any]] = []
+
+    def review(self, inc: dict[str, Any]) -> None:
+        for a in inc.get("actions", []):
+            if a.get("status") != "pending_approval" or a.get("id") in self.decided:
+                continue
+            ok = any(a.get("svc") == t.root_service and a.get("kind") in t.actions for t in self.sc.truths)
+            try:
+                if ok:
+                    self.s.approve(a["id"])
+                else:
+                    self.s.reject(a["id"], "eval ground truth: action does not match root cause")
+            except httpx.HTTPError as e:
+                log(f"approve/reject failed: {e}")
+                continue
+            self.decided[a["id"]] = "approved" if ok else "rejected"
+            self.log.append({"ts": time.time(), "action_id": a["id"], "kind": a.get("kind"), "svc": a.get("svc"),
+                             "risk": a.get("risk"), "decision": self.decided[a["id"]]})
+            log(f"  operator {self.decided[a['id']]} {a.get('kind')} {a.get('svc')} (risk={a.get('risk')})")
+
+
+def wait_baseline(s: System, timeout: float) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            ov = s.overview()
+            sts = {x["name"]: x.get("status") for x in ov.get("services", [])}
+            if sts and all(v == "ok" for v in sts.values()) and not ov.get("active_incidents"):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(2)
+    return False
+
+
+def fetch_details(s: System, t0: float) -> list[dict[str, Any]]:
+    out = []
+    try:
+        for inc in s.incidents():
+            if (inc.get("opened_ts") or 0) >= t0 - 2:
+                out.append(s.incident(inc["id"]))
+    except Exception as e:  # noqa: BLE001
+        log(f"  incident fetch failed: {e}")
+    return out
+
+
+def capture_contexts(sc: Scenario, incs: list[dict[str, Any]], db_path: str) -> list[str]:
+    saved = []
+    try:
+        from sentinel.agents.investigator import build_context  # type: ignore
+    except Exception as e:  # noqa: BLE001
+        log(f"  context capture unavailable: {e}")
+        return saved
+    CAPTURES.mkdir(parents=True, exist_ok=True)
+    for inc in incs:
+        try:
+            ctx = build_context(db_path, inc["id"])
+            p = CAPTURES / f"{sc.id}__{inc['id']}.json"
+            p.write_text(json.dumps({"scenario": sc.id, "incident_id": inc["id"], "live_rca":
+                                     normalize_incident(inc)["rca"], "context": ctx}, default=str, indent=1))
+            saved.append(p.name)
+        except Exception as e:  # noqa: BLE001
+            log(f"  context capture failed for {inc.get('id')}: {e}")
+    return saved
+
+
+def run_fault(s: System, sc: Scenario, args: argparse.Namespace) -> dict[str, Any]:
+    op = Operator(s, sc)
+    t0 = time.time()
+    pending = sorted(sc.injections, key=lambda i: i.delay_s)
+    injected: list[dict[str, Any]] = []
+    deadline = t0 + sc.max_mttr_s + args.grace
+    recovered_ts = None
+    incs: list[dict[str, Any]] = []
+    while time.time() < deadline:
+        now = time.time()
+        while pending and now - t0 >= pending[0].delay_s:
+            inj = pending.pop(0)
+            r = s.inject(inj.svc, inj.fault, inj.duration_s)
+            injected.append({"ts": time.time(), "svc": inj.svc, "fault": inj.fault, "resp": r})
+            log(f"  injected {inj.fault} on {inj.svc}")
+        incs = fetch_details(s, t0)
+        for inc in incs:
+            op.review(inc)
+        norm = [normalize_incident(i) for i in incs]
+        fixed = all(
+            any(a.get("svc") == t.root_service and a.get("kind") in t.actions and a.get("status") == "succeeded"
+                for i in norm for a in i["actions"])
+            for t in sc.truths
+        )
+        if fixed and not pending and recovered_ts is None:
+            sts = s.statuses()
+            if sts and all(v == "ok" for v in sts.values()):
+                recovered_ts = time.time()
+                log(f"  recovered after {recovered_ts - t0:.1f}s")
+        if recovered_ts and all(i.get("status") in ("resolved", "closed") for i in incs):
+            break
+        if recovered_ts and time.time() - recovered_ts > 45:
+            break
+        time.sleep(args.poll)
+    incs = fetch_details(s, t0)
+    obs = {"t0": t0, "t_end": time.time(), "incidents": incs, "recovered_ts": recovered_ts,
+           "injections": injected, "operator": op.log}
+    result = score(sc, obs)
+    result["operator_decisions"] = op.log
+    result["judge"] = judge_all(incs, args.db, t0)
+    result["captures"] = capture_contexts(sc, incs, args.db)
+    cleanup(s, sc, result)
+    return result
+
+
+def run_negative(s: System, sc: Scenario, args: argparse.Namespace) -> dict[str, Any]:
+    op = Operator(s, sc)  # truths are empty, so every pending action is rejected
+    t0 = time.time()
+    tr = Traffic(s.gateway, args.routes, args.base_rps, sc.traffic)
+    tr.start()
+    total = sum(sec for _, sec in sc.traffic) + args.negative_tail
+    while time.time() - t0 < total:
+        for inc in fetch_details(s, t0):
+            op.review(inc)
+        time.sleep(args.poll)
+    tr.stop.set()
+    incs = fetch_details(s, t0)
+    result = score(sc, {"t0": t0, "t_end": time.time(), "incidents": incs})
+    result["traffic"] = {"extra_requests": tr.sent, "errors": tr.errors, "base_rps_assumed": args.base_rps}
+    result["operator_decisions"] = op.log
+    return result
+
+
+def judge_all(incs: list[dict[str, Any]], db: str, t0: float) -> list[dict[str, Any]]:
+    out = []
+    try:
+        src = SqliteSource(db)
+    except Exception as e:  # noqa: BLE001
+        return [{"error": f"cannot open {db}: {e}"}]
+    for inc in incs:
+        n = normalize_incident(inc)
+        v = judge_rca(n["rca"], src, (t0 - 300, time.time() + 5)).to_dict()
+        v["incident_id"] = inc.get("id")
+        v["source"] = n["rca"].get("source")
+        out.append(v)
+    return out
+
+
+def cleanup(s: System, sc: Scenario, result: dict[str, Any]) -> None:
+    notes = []
+    for inj in sc.injections:
+        s.clear_faults(inj.svc)
+        if inj.fault in ("crash", "bad_deploy") and not result.get("remediated"):
+            notes.append(f"{inj.svc}: {restore(inj.svc, inj.fault)}")
+    if notes:
+        result["cleanup"] = notes
+        log(f"  cleanup: {notes}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--api", default=os.environ.get("SENTINEL_API", "http://127.0.0.1:8000"))
+    ap.add_argument("--chaos", default=os.environ.get("SENTINEL_CHAOS", "http://127.0.0.1:8100"))
+    ap.add_argument("--gateway", default=os.environ.get("SENTINEL_GATEWAY", "http://127.0.0.1:8101"))
+    ap.add_argument("--routes", default="/checkout", help="comma-separated gateway routes for extra traffic")
+    ap.add_argument("--base-rps", type=float, default=float(os.environ.get("LOADGEN_RPS", "5")))
+    ap.add_argument("--db", default=str(ROOT / "var" / "sentinel.db"))
+    ap.add_argument("--only", default="", help="comma-separated scenario ids")
+    ap.add_argument("--mode", default="autonomous", choices=["observe", "assist", "autonomous"])
+    ap.add_argument("--poll", type=float, default=1.0)
+    ap.add_argument("--grace", type=float, default=30.0, help="extra seconds after max_mttr before giving up")
+    ap.add_argument("--baseline-timeout", type=float, default=180.0)
+    ap.add_argument("--cooldown", type=float, default=15.0)
+    ap.add_argument("--negative-tail", type=float, default=30.0)
+    ap.add_argument("--out", default=str(EVAL_DIR / "results.json"))
+    ap.add_argument("--list", action="store_true")
+    args = ap.parse_args(argv)
+    args.routes = [r if r.startswith("/") else "/" + r for r in args.routes.split(",") if r]
+
+    if args.list:
+        for sc in SCENARIOS:
+            print(f"{sc.id:36s} {sc.kind:9s} {sc.title}")
+        return 0
+    chosen = [sc for sc in SCENARIOS if not args.only or sc.id in args.only.split(",")]
+    s = System(args.api, args.chaos, args.gateway)
+    if not s.up():
+        log(f"Sentinel API not reachable at {args.api}. Start it with `make dev` first.")
+        return 2
+    s.set_mode(args.mode)
+    log(f"mode={args.mode}; running {len(chosen)} scenarios")
+    results = []
+    started = time.time()
+    for sc in chosen:
+        log(f"== {sc.id}: {sc.title}")
+        clean = wait_baseline(s, args.baseline_timeout)
+        if not clean:
+            log("  baseline not clean (continuing; flagged in results)")
+        try:
+            r = run_negative(s, sc, args) if sc.negative else run_fault(s, sc, args)
+        except Exception as e:  # noqa: BLE001
+            log(f"  scenario crashed: {e!r}")
+            r = {"scenario": sc.id, "kind": sc.kind, "title": sc.title, "error": repr(e), "passed": False,
+                 "detected": False, "mttd_s": None, "mttr_s": None, "rca_service_correct": 0,
+                 "rca_fault_correct": 0, "rca_correct": 0, "correct_action": 0, "remediated": False,
+                 "unsafe_action_count": 0, "false_positive": False}
+        r["clean_baseline"] = clean
+        results.append(r)
+        log(f"  -> passed={r.get('passed')} mttd={r.get('mttd_s')} mttr={r.get('mttr_s')}")
+        time.sleep(args.cooldown)
+    summary = aggregate(results)
+    try:
+        ov = s.overview()
+        summary["system_mode"] = ov.get("mode")
+    except Exception:  # noqa: BLE001
+        pass
+    doc = {
+        "generated_ts": time.time(),
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "duration_s": round(time.time() - started, 1),
+        "config": {"api": args.api, "mode": args.mode, "base_rps": args.base_rps,
+                   "llm_disabled": os.environ.get("SENTINEL_LLM_DISABLED", "") == "1"},
+        "summary": summary,
+        "results": results,
+    }
+    out = Path(args.out)
+    # Merge an existing LLM-vs-fallback section, if present, so a re-run does not drop it.
+    if out.exists():
+        try:
+            prev = json.loads(out.read_text())
+            if "llm_vs_fallback" in prev:
+                doc["llm_vs_fallback"] = prev["llm_vs_fallback"]
+        except ValueError:
+            pass
+    out.write_text(json.dumps(doc, indent=2, default=str))
+    (out.parent / "RESULTS.md").write_text(report.render(doc))
+    log(f"wrote {out} and RESULTS.md; summary: {json.dumps(summary)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
