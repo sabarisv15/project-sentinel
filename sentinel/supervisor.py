@@ -14,7 +14,8 @@ loadgen, api) are always restarted.
 
 Run: python -m sentinel.supervisor
 Env: PORT / SENTINEL_API_PORT (api port, default 8000), SENTINEL_API_HOST (default 127.0.0.1),
-     SENTINEL_SUPERVISOR_PORT (8090), SENTINEL_NO_API=1, SENTINEL_NO_LOADGEN=1.
+     SENTINEL_SUPERVISOR_PORT (8090), SENTINEL_NO_API=1, SENTINEL_NO_LOADGEN=1,
+     SENTINEL_AGENT_BACKEND=arcmate (also run the ArcMate agent backend).
 """
 from __future__ import annotations
 
@@ -51,6 +52,11 @@ def default_specs() -> dict[str, dict[str, Any]]:
     specs["collector"] = {"cmd": [PY, "-m", "sentinel.collector"], "kind": "infra"}
     if os.environ.get("SENTINEL_NO_LOADGEN") != "1":
         specs["loadgen"] = {"cmd": [PY, "-m", "services.loadgen"], "kind": "infra"}
+    if (os.environ.get("SENTINEL_AGENT_BACKEND") == "arcmate"
+            and (REPO / "sentinel" / "agents" / "arcmate_backend.py").exists()):
+        # agent gateway on 127.0.0.1:8010 + supervised `arc-rc1 arcmate serve` on 127.0.0.1:47970
+        specs["arcmate"] = {"cmd": [PY, "-m", "sentinel.agents.arcmate_backend", "serve"], "kind": "infra",
+                            "health": "http://127.0.0.1:47970/health"}
     if os.environ.get("SENTINEL_NO_API") != "1" and (REPO / "sentinel" / "api.py").exists():
         host = os.environ.get("SENTINEL_API_HOST", "127.0.0.1")
         specs["api"] = {"cmd": [PY, "-m", "uvicorn", "sentinel.api:app", "--host", host, "--port", str(api_port()),
@@ -76,6 +82,8 @@ class Proc:
         self.restarts = 0
         self.wanted = True  # False after explicit stop
         self.last_exit: int | None = None
+        self.backoff = 0.5
+        self.next_try: float | None = None
         self.lock = threading.RLock()
 
     @property
@@ -173,8 +181,15 @@ class Supervisor:
                     if p.wanted and p.p is not None and p.p.poll() is not None:
                         p.last_exit = p.p.returncode
                         if p.spec["kind"] == "infra" or self.autorestart_services:
-                            p.restarts += 1
-                            p.start()
+                            now = time.time()
+                            if p.next_try is None:  # exponential backoff for crash loops
+                                quick = p.started_ts is not None and now - p.started_ts < 10
+                                p.backoff = min(60.0, p.backoff * 2) if quick else 1.0
+                                p.next_try = now + p.backoff
+                            if now >= p.next_try:
+                                p.next_try = None
+                                p.restarts += 1
+                                p.start()
 
     def handle(self, method: str, path: str) -> tuple[int, dict[str, Any]]:
         parts = [x for x in path.split("?")[0].split("/") if x]

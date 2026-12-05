@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -f deploy/Dockerfile -t sentinel:ci .
+      - run: mkdir -p vendor && docker build -f deploy/Dockerfile -t sentinel:ci .
       - name: smoke test container
         run: |
           if [ ! -f sentinel/api.py ]; then echo "no api yet; build-only"; exit 0; fi

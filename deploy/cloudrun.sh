@@ -35,6 +35,13 @@ RUNTIME_SA="${RUNTIME_SA:-${PROJECT_NUMBER}-compute@developer.gserviceaccount.co
 gcloud secrets add-iam-policy-binding "$SECRET" --member "serviceAccount:${RUNTIME_SA}" \
   --role roles/secretmanager.secretAccessor --quiet >/dev/null
 
+AGENT_BACKEND="${SENTINEL_AGENT_BACKEND:-arcmate}"
+mkdir -p vendor
+if [ "$AGENT_BACKEND" = "arcmate" ] && [ ! -x vendor/arc/arc-rc1 ]; then
+  echo "==> fetching ArcMate binary into vendor/arc"
+  ./scripts/fetch_arc.sh vendor/arc || { echo "WARN: ArcMate fetch failed; falling back to builtin agents"; AGENT_BACKEND=builtin; }
+fi
+
 echo "==> building ${IMAGE}"
 gcloud builds submit --config deploy/cloudbuild.yaml --substitutions "_IMAGE=${IMAGE}" .
 
@@ -45,8 +52,8 @@ gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" --platform mana
   --allow-unauthenticated --port 8080 --cpu 2 --memory 2Gi --no-cpu-throttling \
   --min-instances 1 --max-instances 1 --concurrency 80 --service-account "$RUNTIME_SA" --timeout 3600 \
   --execution-environment gen2 --cpu-boost \
-  --set-env-vars "SENTINEL_EXECUTOR=${SENTINEL_EXECUTOR:-hybrid},GOOGLE_CLOUD_PROJECT=${PROJECT},SENTINEL_CLOUDRUN_REGION=${REGION},SENTINEL_CLOUDRUN_DEMO_SERVICE=${DEMO_SERVICE:-sentinel-demo-app},SENTINEL_CLOUDRUN_MIRROR=${SENTINEL_CLOUDRUN_MIRROR:-1},SENTINEL_LLM_MODEL=${SENTINEL_LLM_MODEL:-qwen3.8-flash},SENTINEL_LLM_BASE_URL=${SENTINEL_LLM_BASE_URL:-https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic}" \
-  --set-secrets "SENTINEL_LLM_API_KEY=${SECRET}:latest" --quiet
+  --set-env-vars "SENTINEL_AGENT_BACKEND=${AGENT_BACKEND},SENTINEL_EXECUTOR=${SENTINEL_EXECUTOR:-hybrid},GOOGLE_CLOUD_PROJECT=${PROJECT},SENTINEL_CLOUDRUN_REGION=${REGION},SENTINEL_CLOUDRUN_DEMO_SERVICE=${DEMO_SERVICE:-sentinel-demo-app},SENTINEL_CLOUDRUN_MIRROR=${SENTINEL_CLOUDRUN_MIRROR:-1},SENTINEL_LLM_MODEL=${SENTINEL_LLM_MODEL:-qwen3.8-flash},SENTINEL_LLM_BASE_URL=${SENTINEL_LLM_BASE_URL:-https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic}" \
+  --set-secrets "SENTINEL_LLM_API_KEY=${SECRET}:latest,QWEN_API_KEY=${SECRET}:latest" --quiet
 
 URL="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
 echo "==> deployed: ${URL}"

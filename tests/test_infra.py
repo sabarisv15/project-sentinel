@@ -365,3 +365,31 @@ def test_hybrid_routes_demo_app_to_cloudrun_and_mirrors(var):
         time.sleep(0.05)
     assert len(sess.patches) == n + 1 and "annotations" in sess.patches[-1][2]["template"]
     assert hy.scale("orders", 2)["ok"] and common.read_deploy("orders")["replicas"] == 2
+
+
+def test_supervisor_backoff_on_crash_loop(var, monkeypatch):
+    import threading
+
+    from sentinel.supervisor import Supervisor
+
+    monkeypatch.setattr("sentinel.supervisor.VAR", var)
+    sup = Supervisor({"flaky": {"cmd": [sys.executable, "-c", "raise SystemExit(3)"], "kind": "infra"}})
+    sup.start_all()
+    t = threading.Thread(target=sup.watch, daemon=True)
+    t.start()
+    time.sleep(6)
+    sup._stop.set()
+    t.join(3)
+    sup.stop_all()
+    assert 1 <= sup.procs["flaky"].restarts <= 4  # 1s, 2s, 4s ... not every second forever
+    assert sup.procs["flaky"].status()["exit_code"] == 3
+
+
+def test_arcmate_spec_only_when_enabled(monkeypatch):
+    from sentinel import supervisor
+
+    monkeypatch.delenv("SENTINEL_AGENT_BACKEND", raising=False)
+    assert "arcmate" not in supervisor.default_specs()
+    monkeypatch.setenv("SENTINEL_AGENT_BACKEND", "arcmate")
+    has = (supervisor.REPO / "sentinel" / "agents" / "arcmate_backend.py").exists()
+    assert ("arcmate" in supervisor.default_specs()) == has
