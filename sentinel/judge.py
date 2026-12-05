@@ -11,6 +11,7 @@ import uuid
 from typing import Any
 
 from .topology import TOPOLOGY
+from . import plain
 
 SERVICES = ["gateway", "orders", "payments", "inventory", "dbproxy"]
 
@@ -203,7 +204,7 @@ def catalog(fleet) -> dict:
     for s in SERVICES:
         owner, _ = fleet.preview(s, set(), [s]) if fleet else (None, [])
         svcs.append({"id": s, "name": s, "owner_arcmate": owner["slug"] if owner else None,
-                     "owner_name": owner["name"] if owner else None, "owner_id": owner["id"] if owner else None,
+                     "owner_name": plain.display_name(owner["name"]) if owner else None, "owner_id": owner["id"] if owner else None,
                      "deps": TOPOLOGY.deps(s)})
     faults = [{k: v for k, v in f.items() if k != "signals"} | {
         "name": f["label"], "default_duration_s": 300, "signals": f["signals"],
@@ -290,7 +291,7 @@ class Injections:
         it = {"id": f"inj-{uuid.uuid4().hex[:8]}", "service": tgt, "svc": tgt, "requested_svc": req["svc"],
               "fault": req["fault"], "duration_s": req["duration_s"], "custom": req.get("custom"),
               "started_at": now, "expires_at": None if persists else now + req["duration_s"],
-              "owner_arcmate": owner.get("slug"), "owner_name": owner.get("name"), "expected_owner": owner or None,
+              "owner_arcmate": owner.get("slug"), "owner_name": plain.display_name(owner.get("name")) if owner.get("name") else None, "expected_owner": owner or None,
               "expected_consults": exp.get("expected_consults") or [], "expected_fix": exp.get("expected_fix"),
               "ok": bool(res.get("ok", True)), "detail": res.get("detail")}
         it["expires_ts"] = it["expires_at"]

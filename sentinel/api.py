@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import llm
+from . import llm, plain
 from .agents.investigator import _deploy_state, build_context, sanitize
 from .brain_db import BrainDB
 from .bus import BUS, sse_format
@@ -521,7 +521,7 @@ async def chaos_inject(body: dict = Body(...)):
     for r in res:
         o = r["expected_owner"] or {}
         out.append({"id": r["id"], "ok": r["ok"], "service": r["svc"], "fault": r["fault"],
-                    "owner_arcmate": o.get("slug"), "owner_name": o.get("name"), "expires_at": r["expires_ts"],
+                    "owner_arcmate": o.get("slug"), "owner_name": plain.display_name(o.get("name")) or None, "expires_at": r["expires_ts"],
                     "expected_fix": r["expected_fix"], "detail": r["detail"]})
     code = 200 if all(r["ok"] for r in res) else max(r["status_code"] for r in res)
     return JSONResponse(out[0] if "compound" not in body else {"ok": code == 200, "injections": out},
@@ -551,7 +551,7 @@ async def chaos_random():
            "duration_s": first["duration_s"], "label": judge.label_of(items), "ok": ok,
            "compound": len(res) > 1, "custom": first.get("custom"), "cleared_previous": len(prev),
            "owner_arcmate": (first["expected_owner"] or {}).get("slug"),
-           "owner_name": (first["expected_owner"] or {}).get("name"), "injections": res}
+           "owner_name": plain.display_name((first["expected_owner"] or {}).get("name")) or None, "injections": res}
     return JSONResponse(out, status_code=200 if ok else max(r["status_code"] for r in res))
 
 
