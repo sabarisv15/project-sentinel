@@ -9,7 +9,7 @@ evidence. A fixed runbook catalogue and a policy engine decide what can actually
 | Use | Model | Access | Notes |
 |---|---|---|---|
 | Root-cause analysis (Investigator) and ops chat (`POST /api/ask`) | Qwen 3.8 Flash (`qwen3.8-flash`) | Anthropic Messages-compatible endpoint (`SENTINEL_LLM_BASE_URL`, default Alibaba Cloud Model Studio `token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic`) | Fast and low cost. Called once per incident, not per sample |
-| Optional multi-agent investigation (ArcMate) | Qwen 3.8 Flash by default | Through the ArcMate model gateway, which has spend caps | `SENTINEL_AGENT_BACKEND=arcmate`. Off by default |
+| Multi-agent investigation (ArcMate) | Qwen 3.8 Flash by default | Through the ArcMate model gateway, which has spend caps | `SENTINEL_AGENT_BACKEND=arcmate`. On by default in the Cloud Run deploy, off by default locally |
 | Anomaly detection and forecasting | No ML model: EWMA, robust z-score (median/MAD), seasonality baseline, linear trend | Local | Deterministic, explainable and cheap |
 | Fallback RCA | Rule-based, topology-aware scorer | Local | Used when the LLM is disabled, fails, or returns invalid output |
 | Postmortems and KB entries | Template (no model) | Local | Built from the timeline, the RCA and the action results, so postmortems never invent facts |
@@ -95,14 +95,14 @@ inside `<untrusted_log_data>` (capped at 7,000 characters). Log lines that match
 |---|---|
 | Modes | `observe` (never act), `assist` (every action needs approval) and `autonomous` (low and medium risk run automatically) |
 | Risk gating (`sentinel/policy.yaml`, [POLICY.md](POLICY.md)) | Low and medium risk run automatically in autonomous mode: restarting a stateless service, rolling back a deploy, scaling within the cap, flushing a cache, and isolating a dependency. Only critical actions wait for a human: anything on the database, scaling beyond the cap or cost threshold, touching more than one service, after 2 failed recoveries, or when RCA confidence is below 0.6. Each approval records why it is needed |
-| Rate limit | At most 3 actions per service per 10 minutes |
+| Rate limit | At most 6 executed actions per service, and 30 in total, per 10 minutes (stops restart loops; override with `SENTINEL_RATE_PER_SVC`, `SENTINEL_RATE_GLOBAL`, `SENTINEL_RATE_WINDOW_S`) |
 | Blast radius | An action must target a service inside the incident's scope |
 | Dry run and rollback plan | Recorded on the action before it runs |
 | Kill switch | `POST /api/killswitch` blocks all execution at once |
 | Audit trail | Every decision, approval, rejection and result is in the `actions` and `timeline` tables |
 | Prompt-injection defence | Logs are fenced as data, the output is schema-validated, actions come only from the catalogue, and the policy applies whatever the model says. The eval probes this |
 | No hallucinated evidence | The deterministic judge (`eval/judge.py`) checks every cited metric value and log line against the store |
-| ArcMate isolation | It can reach Sentinel only through `sentinelctl`, it can only propose actions (the policy decides), it has spend caps and bounded wall time, and it falls back to the built-in agents |
+| ArcMate isolation | ArcMate runs in a bubblewrap sandbox with no network except a loopback agent gateway (127.0.0.1:8010). The gateway allowlists reads, RCA submit, action propose, verify and timeline notes. Approve, mode, chaos and kill switch return 403, and the gateway forces `source`/`proposed_by` = `arcmate`. ArcMate's environment has no admin token and no cloud credentials. If the sandbox is unavailable (for example on Cloud Run without user namespaces), it runs with deny rules for curl, wget, nc, kill, gcloud, docker, kubectl and sudo, and the admin token still blocks privileged calls. A timeout (240 s) or an invalid RCA falls back to the built-in agents |
 
 ## Evaluation
 

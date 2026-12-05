@@ -55,15 +55,17 @@ flowchart LR
 | Executor | `LocalExecutor` (supervisor) and `CloudRunExecutor` (revisions, max-instances, traffic split) | `sentinel/executor.py` |
 | API | REST and SSE on :8000. It also serves the dashboard | `sentinel/api.py` |
 | Dashboard | Vite, React and TypeScript, with a mock mode when the API is absent | `dashboard/` |
-| ArcMate backend (optional) | `SENTINEL_AGENT_BACKEND=arcmate` opens one ArcMate multi-agent session per incident. It investigates only through `sentinelctl` | `sentinel/agents/arcmate_backend.py`, `sentinel/cli.py`, `arcmate/` |
+| ArcMate backend | `SENTINEL_AGENT_BACKEND=arcmate` (the Cloud Run default) opens one ArcMate multi-agent session per incident. It investigates only through `sentinelctl`, which talks to an allowlisted loopback agent gateway | `sentinel/agents/arcmate_backend.py`, `sentinel/cli.py`, `arcmate/` |
 | Eval | Ground-truth scenarios, scorer, grounding judge and LLM-vs-fallback replay | `eval/` |
 
-## ArcMate investigation backend (optional)
+## ArcMate investigation backend
 
-The built-in agents are the default. With `SENTINEL_AGENT_BACKEND=arcmate`, the Investigator gives the incident
+Locally the built-in agents are the default; the Cloud Run deploy uses ArcMate. With `SENTINEL_AGENT_BACKEND=arcmate`, the Investigator gives the incident
 to ArcMate, a multi-agent coworker built during the event on top of the owner's pre-existing arc-harness
 engine (disclosed in [DISCLOSURE.md](DISCLOSURE.md)). ArcMate can reach Sentinel only through the
-`sentinelctl` CLI, and every action it proposes still goes through Sentinel's policy engine.
+`sentinelctl` CLI and the loopback agent gateway (:8010, allowlisted: reads, RCA submit, action propose,
+verify, timeline note; approve, mode, chaos and kill switch return 403). Every action it proposes still goes
+through Sentinel's policy engine. It runs in a bubblewrap sandbox with no other network access.
 
 ```mermaid
 flowchart LR
@@ -74,7 +76,8 @@ flowchart LR
   ROOT --> H2[metrics analyst]
   ROOT --> H3[dependency / deploy analyst]
   H1 & H2 & H3 -->|sandboxed bash, restricted to| CLI[sentinelctl<br/>context, metrics, logs, topology,<br/>kb search, rca submit, action propose, verify]
-  CLI --> API[Sentinel API]
+  CLI --> GW[agent gateway :8010<br/>allowlist, forces source=arcmate]
+  GW --> API[Sentinel API]
   API --> POL{Policy engine}
   BE -.timeout / error.-> FB[built-in agents + rule fallback]
   AM -->|progress| TL[incident timeline]

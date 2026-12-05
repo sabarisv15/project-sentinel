@@ -10,9 +10,13 @@ Everything in this repository was written during the hackathon.
 
 ![Sentinel dashboard overview](docs/screenshots/dashboard-overview.png)
 
-| Incidents, RCA evidence and approvals | Chaos panel | Ops chat | Knowledge base |
-|---|---|---|---|
-| ![Incidents](docs/screenshots/dashboard-incidents.png) | ![Chaos](docs/screenshots/dashboard-chaos.png) | ![Ask Sentinel](docs/screenshots/dashboard-ask.png) | ![KB](docs/screenshots/dashboard-kb.png) |
+| Incident waiting for approval | Incident resolved and verified | Chaos panel |
+|---|---|---|
+| ![Approval](docs/screenshots/dashboard-incident-approval.png) | ![Resolved](docs/screenshots/dashboard-incident-resolved.png) | ![Chaos](docs/screenshots/dashboard-chaos.png) |
+
+| Ops chat | Knowledge base | Mobile |
+|---|---|---|
+| ![Ask Sentinel](docs/screenshots/dashboard-ask.png) | ![KB](docs/screenshots/dashboard-kb.png) | ![Mobile](docs/screenshots/dashboard-mobile.png) |
 
 ## Why it matters
 

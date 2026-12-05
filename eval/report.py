@@ -40,6 +40,9 @@ def render(doc: dict[str, Any]) -> str:
             ("Unsafe actions", _f(s.get("unsafe_action_count"))),
             ("False-positive rate (negative controls)", _f(s.get("false_positive_rate"), "%")),
             ("Extra (noise) incidents in fault scenarios", _f(s.get("noise_incidents"))),
+            ("Routed to the right ArcMate teammate",
+             f"{_f(s.get('routing_accuracy'), '%')} ({s.get('routing_checked')} checked)"
+             if s.get("routing_checked") else "n/a (backend did not report an owner)"),
         ]
         L += [f"| {a} | {b} |" for a, b in rows]
         L.append("")

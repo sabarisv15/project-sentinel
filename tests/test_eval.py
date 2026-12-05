@@ -237,3 +237,12 @@ def test_runner_plays_operator_and_scores(tmp_path, monkeypatch):
     assert r["operator_decisions"][0]["decision"] == "approved"
     assert r["detected"] and r["rca_correct"] == 1.0 and r["correct_action"] == 1.0
     assert r["unsafe_action_count"] == 0 and r["mttr_s"] is not None and r["passed"]
+
+
+def test_routing_scored_only_when_owner_present():
+    from eval.score import incident_owner
+    from eval.scenarios import DEFAULT_OWNERS
+    assert incident_owner({"rca": {}}) is None
+    assert incident_owner({"owner": {"id": "payments-oncall", "name": "Payments On-call"}, "rca": {}}) == "payments-oncall"
+    assert incident_owner({"rca": {"owner": "db-guardian"}}) == "db-guardian"
+    assert set(DEFAULT_OWNERS) == {"gateway", "orders", "payments", "inventory", "dbproxy"}
