@@ -518,6 +518,49 @@ async def ask(body: dict = Body(...)):
     return await asyncio.to_thread(_ask_sync, q)
 
 
+# ------------------------------------------------------------------------------------------ teammate onboarding
+@app.post("/api/teammates/onboard", dependencies=AUTH)
+def onboard_start(body: dict = Body(...)):
+    from . import onboarding
+    try:
+        return onboarding.start(str(body.get("goal") or ""), name=body.get("name"), db=db())
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.get("/api/teammates/onboard/{sid}")
+def onboard_get(sid: str):
+    from . import onboarding
+    s = onboarding.get(sid)
+    if s is None:
+        raise HTTPException(404, "onboarding session not found")
+    return onboarding.public(s)
+
+
+@app.post("/api/teammates/onboard/{sid}/answer", dependencies=AUTH)
+def onboard_answer(sid: str, body: dict = Body(...)):
+    from . import onboarding
+    try:
+        return onboarding.answer(sid, body.get("question_id"), body.get("answer"))
+    except KeyError:
+        raise HTTPException(404, "onboarding session not found")
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.post("/api/teammates/onboard/{sid}/confirm", dependencies=AUTH)
+def onboard_confirm(sid: str):
+    from . import onboarding
+    try:
+        return onboarding.confirm(sid, engine_fn=engine)
+    except KeyError:
+        raise HTTPException(404, "onboarding session not found")
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
 @app.get("/api/engine")
 def engine_status():
     return engine().status()
