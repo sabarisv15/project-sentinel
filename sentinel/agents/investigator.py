@@ -442,8 +442,27 @@ def hypotheses(ctx: dict, topo=TOPOLOGY) -> list[dict]:
     return hyps
 
 
+def _not_other_root(hyps: list[dict], ctx: dict) -> list[dict]:
+    """Drop hypotheses rooted in a service that another open incident owns (its own independent root signal)."""
+    kept = [h for h in hyps if h["svc"] not in _excluded_roots(ctx)] or hyps
+    own = set((ctx.get("other_incidents") or {}).get("own_roots") or [])
+    if own:  # the incident exists because of its own root signal on these services: explain that first
+        kept = [h for h in kept if h["svc"] in own] + [h for h in kept if h["svc"] not in own]
+    return kept
+
+
+def _excluded_roots(ctx: dict) -> set:
+    """Services this incident must not blame: other incidents' independent roots; and when this incident has its own
+    independent root (e.g. a deploy on it), also the origins of the other open incidents."""
+    oi = ctx.get("other_incidents") or {}
+    out = set(oi.get("roots") or [])
+    if oi.get("own_roots"):
+        out |= set(oi.get("services") or [])
+    return out - set(oi.get("own_roots") or [])
+
+
 def fallback_rca(ctx: dict, reason: str = "rules") -> dict:
-    hyps = hypotheses(ctx)
+    hyps = _not_other_root(hypotheses(ctx), ctx)
     services = ctx.get("incident", {}).get("services") or []
     if not hyps:
         svc = sorted(services, key=lambda s: -TOPOLOGY.depth(s))[0] if services else "gateway"
@@ -590,6 +609,17 @@ def investigate(context: dict, use_llm: bool = True) -> dict:
                 fb["llm_opinion"] = {"svc": out["root_cause_service"], "fault": out["fault"],
                                      "confidence": out["confidence"]}
                 return fb
+            other = _excluded_roots(context)
+            own = set((context.get("other_incidents") or {}).get("own_roots") or [])
+            if (out["root_cause_service"] in other or (own and fb["root_cause_service"] in own
+                                                       and out["root_cause_service"] not in own)) \
+                    and fb["root_cause_service"] not in other:
+                fb["fallback_reason"] = (f"sibling guard: {out['root_cause_service']} is the root of another open "
+                                         "incident (its own independent root signal)")
+                fb["guard"] = "sibling"
+                fb["llm_opinion"] = {"svc": out["root_cause_service"], "fault": out["fault"],
+                                     "confidence": out["confidence"]}
+                return fb
             sig = context.get("signals") or {}
             v = ((sig.get(fb["root_cause_service"]) or {}).get("dependency_verdicts") or {})
             if fb["fault"] == "dependency_timeout" and out["root_cause_service"] in v and \
@@ -623,6 +653,8 @@ def find_causes(out: dict, ctx: dict, max_causes: int = 3) -> list[dict]:
     if not ctx.get("metrics"):
         return causes
     scope = set((ctx.get("incident") or {}).get("services") or []) | {primary["svc"]}
+    other = set((ctx.get("other_incidents") or {}).get("services") or []) | set(
+        (ctx.get("other_incidents") or {}).get("roots") or [])
     try:
         hyps = hypotheses(ctx)
     except Exception:
@@ -631,6 +663,8 @@ def find_causes(out: dict, ctx: dict, max_causes: int = 3) -> list[dict]:
         if len(causes) >= max_causes:
             break
         if h["svc"] in {c["svc"] for c in causes} or h["fault"] not in INTRINSIC or h["confidence"] < 0.8:
+            continue
+        if h["svc"] in other:  # owned by another open incident: remediated there, not twice
             continue
         if scope and h["svc"] not in scope and not any(TOPOLOGY.related(h["svc"], s) for s in scope):
             continue

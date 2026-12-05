@@ -154,7 +154,32 @@ class Engine:
             log.exception("fleet %s failed", method)
             return None
 
+    DEPLOY_HORIZON_S = 300.0
+
+    def _independent_root(self, ad: dict) -> str | None:
+        """A service's own root signal that topology cannot explain: a deploy/version change on it shortly before its
+        errors/outage. Such a service gets its own incident instead of being folded into another as "impacted"."""
+        if ad.get("kind") in ("recovered", "predictive") or ad.get("metric") not in (
+                "error_rate", "up", "health", "log_errors"):
+            return None
+        svc, ts = ad["svc"], ad.get("ts") or time.time()
+        try:
+            for e in self.db.events_between(ts - self.DEPLOY_HORIZON_S, ts + 5):
+                if e["svc"] == svc and e["kind"] == "deploy":
+                    return f"deploy {e['detail']}"
+        except Exception:
+            pass
+        from .agents.investigator import _deploy_state
+        d = _deploy_state(svc)
+        dts = d.get("deployed_ts")
+        if dts and ts - self.DEPLOY_HORIZON_S <= float(dts) <= ts + 5 and d.get("version") != d.get("previous"):
+            return f"deploy {d.get('previous')}->{d.get('version')}"
+        return None
+
     def _correlate(self, ad: dict) -> None:
+        why = self._independent_root(ad)
+        if why:
+            ad = dict(ad, independent_root=why)
         g, new = self.correlator.ingest(ad)
         if g is None:
             if ad["kind"] != "recovered":
@@ -307,9 +332,28 @@ class Engine:
             self.board.post(b.incident_id, "engine", "fallback", f"ArcMate RCA invalid ({e}); builtin")
             return None
 
+    def _other_incidents(self, b: IncidentBoard) -> dict:
+        """Roots/services owned by OTHER open incidents (independent root signals). The investigator must not take
+        them as this incident's root or extra cause; they are diagnosed and remediated by their own incident."""
+        me = self._group(b)
+        mine = set(me.roots) if me else set()
+        roots, svcs = set(), set()
+        for g in self.correlator.open_groups():
+            if me is not None and g.key == me.key:
+                continue
+            roots |= set(g.roots)
+            svcs |= set(g.roots)
+            if g.services:  # its likely origin: the deepest service (symptoms propagate upstream)
+                svcs.add(max(g.services, key=lambda s: self.topo.depth(s)))
+            ob = self.board.get(g.incident_id) if g.incident_id else None
+            if ob is not None and ob.rca and ob.rca.get("root_cause_service"):
+                svcs.add(ob.rca["root_cause_service"])
+        return {"roots": sorted(roots - mine), "services": sorted(svcs - mine), "own_roots": sorted(mine)}
+
     def _job_investigate(self, b: IncidentBoard) -> None:
         g = self._group(b)
         ctx = build_context(self.db, b.incident_id, anomalies=g.anomalies if g else [])
+        ctx["other_incidents"] = self._other_incidents(b)
         b.context = ctx
         rca = self._arcmate_rca(b, ctx)
         if rca is None:
@@ -495,6 +539,7 @@ class Engine:
         g = self._group(b)
         try:
             ctx = build_context(self.db, b.incident_id, anomalies=g.anomalies if g else [])
+            ctx["other_incidents"] = self._other_incidents(b)
             ctx["failed_attempts"] = failed
             ctx["signals"] = signals(ctx, self.topo)
             ctx["previous_rca"] = {k: prev.get(k) for k in ("root_cause_service", "fault", "confidence")}
