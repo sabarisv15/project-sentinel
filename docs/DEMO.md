@@ -24,6 +24,8 @@ export SENTINEL_LLM_API_KEY=<your key>
 
 ```bash
 make dev
+# with an auth-injecting proxy around the only process that calls the LLM:
+# make dev LLM_WRAP="<wrapper command> --"
 ```
 
 This starts the supervisor, which runs dbproxy (:8105), inventory (:8104), payments (:8103), orders
@@ -115,8 +117,10 @@ cat eval/RESULTS.md
 
 ## One-command demo
 
-`make demo` runs Scenario A from a script and prints the timeline as Sentinel detects, diagnoses, fixes and
-verifies.
+`make demo FAULT=crash` (or any fault, with an optional `SVC=<service>`) injects a fault and prints service
+health and the incident timeline as Sentinel detects, diagnoses, fixes and verifies. With no arguments it
+runs `db_pool_exhaustion` on dbproxy, which is high risk, so approve the restart in the dashboard when it
+asks. `DURATION` and `WATCH_S` control the fault length and how long to watch.
 
 ## Cloud
 

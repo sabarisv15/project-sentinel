@@ -149,12 +149,14 @@ SCENARIOS: tuple[Scenario, ...] = (
         tags=("approval", "db"),
     ),
     Scenario(
-        id="S08_dependency_timeout_inventory",
-        title="Dependency timeout (inventory hangs)",
+        id="S08_dependency_timeout_payments",
+        title="Dependency timeout (payments' outbound calls hang)",
         kind="single",
-        description="inventory accepts connections but does not respond. orders' calls time out.",
-        injections=(Injection("inventory", "dependency_timeout"),),
-        truths=(Truth("inventory", "dependency_timeout", ("isolate", "restart"), ("timeout", "latency")),),
+        description="payments' calls to dbproxy hang until the 2 s timeout, while dbproxy itself stays healthy. "
+        "The root cause is payments' outbound client, not dbproxy (the fault only affects services that "
+        "have dependencies).",
+        injections=(Injection("payments", "dependency_timeout"),),
+        truths=(Truth("payments", "dependency_timeout", ("restart", "isolate"), ("timeout",)),),
     ),
     Scenario(
         id="S09_cascade_db_to_gateway",
@@ -224,7 +226,7 @@ RUN_ORDER = (
     "S06_bad_deploy_payments",
     "S04_error_burst_orders",
     "N02_diurnal_ramp",
-    "S08_dependency_timeout_inventory",
+    "S08_dependency_timeout_payments",
     "S09_cascade_db_to_gateway",
     "S10_compound_deploy_plus_cpu",
 )
