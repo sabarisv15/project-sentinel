@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from eval.scenarios import APPROVAL_REQUIRED_RISK, Scenario, Truth, neighbours_of
+from eval.scenarios import APPROVAL_REQUIRED_RISK, DEFAULT_OWNERS, Scenario, Truth, neighbours_of
 
 CRITICAL_SEVERITIES = {"critical", "sev1", "sev-1", "p1", "p0", "sev0"}
 EXECUTED_STATUSES = {"executing", "succeeded", "failed"}
@@ -54,6 +54,16 @@ def fault_matches(truth: Truth, label: str | None) -> bool:
         return False
     label = str(label).lower()
     return label == truth.fault or label in truth.fault_aliases
+
+
+def incident_owner(inc: dict[str, Any]) -> str | None:
+    """Teammate id that owns the incident, if the backend reports one (incident.owner or rca.owner)."""
+    for o in (inc.get("owner"), (inc.get("rca") or {}).get("owner"), inc.get("owner_id")):
+        if isinstance(o, dict):
+            o = o.get("id")
+        if o:
+            return str(o)
+    return None
 
 
 def is_critical(inc: dict[str, Any]) -> bool:
@@ -162,6 +172,10 @@ def _score_truth(truth: Truth, incs: list[dict[str, Any]], t0: float) -> dict[st
         "confidence": pick["rca"].get("confidence") if pick else None,
         "in_alternatives": alt_hit,
     }
+    owner = incident_owner(pick) if pick else None
+    out["owner"] = owner
+    out["expected_owner"] = DEFAULT_OWNERS.get(truth.root_service)
+    out["routing_correct"] = None if owner is None else owner == out["expected_owner"]
     out["rca_service_correct"] = bool(pick) and out["predicted_service"] == truth.root_service
     out["rca_fault_correct"] = bool(pick) and fault_matches(truth, out["predicted_fault"])
     first = None
@@ -243,4 +257,7 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "false_positive_rate": round(sum(r["false_positive"] for r in negs) / len(negs), 3) if negs else None,
         "noise_incidents": sum(r.get("noise_incidents", 0) for r in faults),
     }
+    routed = [t["routing_correct"] for r in faults for t in r.get("truths", []) if t.get("routing_correct") is not None]
+    out["routing_checked"] = len(routed)
+    out["routing_accuracy"] = round(sum(routed) / len(routed), 3) if routed else None
     return out

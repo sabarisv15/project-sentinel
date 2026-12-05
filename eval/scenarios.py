@@ -36,6 +36,17 @@ def neighbours_of(svc: str) -> set[str]:
             out.add(a)
     return out
 
+# Default ArcMate teammate that should own an incident whose root cause is on a service
+# (dashboard/src/api/teammates.ts default fleet). Release Guard and Cost & Capacity have scope "*" and
+# are consulted, not owners.
+DEFAULT_OWNERS = {
+    "payments": "payments-oncall",
+    "gateway": "edge-orders",
+    "orders": "edge-orders",
+    "inventory": "edge-orders",
+    "dbproxy": "db-guardian",
+}
+
 # Actions are equivalent if they are in the same family. For example, "scale" is an acceptable
 # answer for a CPU spike, but "rollback" is not.
 ACTION_KINDS = ("restart", "scale", "rollback", "isolate", "unisolate", "clear_cache")
