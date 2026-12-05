@@ -57,8 +57,8 @@ def test_helper_noise_collapses_and_order_is_kept(tmp_path, monkeypatch):
         m._send(tid, ev)
     mine = [e for e in sent if e.get("incident_id") == f"INC-{iid}"]
     titles = [e["title"] for e in mine]
-    inv = [e for e in mine if "investigating" in e["title"]]
-    assert len(inv) == 1 and inv[0]["title"] == f"INC-{iid}: investigating with 3 helpers"
+    inv = [e for e in mine if e["title"] == "Looking into it"]
+    assert len(inv) == 1 and all("INC-" not in e["title"] for e in mine)
     assert inv[0]["body"].endswith("I'm checking with 3 helpers.") and "INC-" not in inv[0]["body"]
     assert not any("Helper" in x or "helper finished" in e["body"] for x, e in zip(titles, mine))
     assert "session tm-1" not in " ".join(e["body"] for e in mine)

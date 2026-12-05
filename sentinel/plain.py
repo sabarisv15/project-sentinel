@@ -257,3 +257,96 @@ def details(db, iid: int, step: str | None = None) -> str:
     else:
         out.append("It isn't fixed yet. I'll post here as soon as it is.")
     return " ".join(out[:5])
+
+
+# ------------------------------------------------------------------ plain one-liners for system timeline steps
+NOISE = re.compile(r"^\s*(Delivered to [^:]+:|\[interrupted\]|interrupted\s*$|Incident report pending|"
+                   r"Noted, I'll take that into account|[\w ]+analyst:\s*\[interrupted\])|Right now: thinking", re.I)
+
+
+def is_noise(text: str | None) -> bool:
+    return bool(NOISE.search(text or ""))
+
+
+def _past(kind: str | None, svc: str | None) -> str:
+    return ACTION_PLAIN.get(str(kind or ""), "ran a fix on {svc}").format(svc=svc_name(svc))
+
+
+def _ks(text: str) -> tuple[str | None, str | None]:
+    """'clear_cache inventory proposed …' / 'Executing clear_cache on inventory' -> (kind, svc)."""
+    for k, svc in re.findall(r"\b([a-z]+(?:_[a-z]+)*) (?:on )?([a-z][\w-]*)\b", text or ""):
+        if k in ACTION_PLAIN:
+            return k, svc
+    return None, None
+
+
+def step_line(kind: str, text: str, actor: str = "", inc: dict | None = None) -> str | None:
+    """One plain sentence for a Sentinel timeline step, or None when the step is internal bookkeeping."""
+    inc = inc or {}
+    text = str(text or "")
+    actor = str(actor or "")
+    if is_noise(text):
+        return None
+    if kind == "detected":
+        return f"Monitoring noticed a problem: {incident_line(inc)[0].lower() + incident_line(inc)[1:]}."
+    if kind == "assigned":
+        m = re.match(r"assigned to (.+?)(?: \(|$)", text)
+        return f"{display_name(m.group(1)) if m else 'An ArcMate'} took ownership of the problem."
+    if kind == "rca":
+        rca = inc.get("rca") or {}
+        f = FAULT_PLAIN.get(str(rca.get("fault") or fault_key(text)), "")
+        svc = rca.get("root_cause_service")
+        return f"Found the cause: {f} in {svc_name(svc)}." if f and svc else "Found the cause."
+    if kind == "action_proposed":
+        k, s = _ks(text)
+        if not k:
+            return "Suggested a fix."
+        auto = "approved" in text and ("autonomous" in text or "auto-approved" in text)
+        blocked = "blocked" in text or "denied" in text
+        tail = (" It was safe, so it went ahead automatically." if auto else
+                " ArcNave's safety rules did not allow it." if blocked else
+                " It needed a person's OK." if "approval" in text or "pending" in text else "")
+        return f"Suggested a fix: {action_text(k, s)}.{tail}"
+    if kind == "action_executed":
+        k, s = _ks(text)
+        return f"Done: {_past(k, s)}." if k else "The fix was applied."
+    if kind == "action_failed":
+        k, s = _ks(text)
+        return f"The fix did not work ({action_text(k, s)})." if k else "The fix did not work."
+    if kind == "verified":
+        return "Checked again: everything is healthy."
+    if kind == "verification_failed":
+        return "Checked again: it was still not healthy."
+    if kind == "approval_timeout":
+        return "No one approved the fix in time."
+    if kind == "auto_revert":
+        return "The fix was undone automatically because it did not help."
+    if kind in ("resolved", "reporting"):
+        return "The problem was marked as fixed."
+    if kind == "consult":
+        m = re.match(r"consulting (.+)$", text)
+        return f"Asked {display_name(m.group(1)) if m else 'another ArcMate'} for a second opinion."
+    if kind == "consult_reply":
+        m = re.match(r"teammate:(.+)$", actor)
+        return f"{display_name(m.group(1)) if m else 'Another ArcMate'} shared their view."
+    if kind == "fallback":
+        return "The AI investigation got stuck, so ArcNave's built-in checks took over."
+    if kind == "escalation":
+        return "Started a deeper investigation with helpers."
+    if kind == "replanned":
+        return "Picked a different fix."
+    if kind in ("next_cause", "rediagnosed"):
+        return "Took another look at the cause."
+    if actor.startswith("human"):
+        return "A person stepped in: " + " ".join(text.split())[:200]
+    return None
+
+
+METRIC_PLAIN = {"rss_mb": "memory use (MB)", "cpu": "CPU use", "rps": "requests per second",
+                "latency_p95_ms": "response time (ms)", "error_rate": "error rate", "pool_in_use": "connections in use",
+                "pool_wait_ms": "wait for a connection (ms)", "queue_depth": "work waiting"}
+
+
+def metric_name(name: str | None) -> str:
+    n = str(name or "")
+    return METRIC_PLAIN.get(n, n.replace("_", " "))

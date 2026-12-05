@@ -104,7 +104,7 @@ def test_mirror_routes_steps_consults_and_approvals(tmp_path, monkeypatch, var):
     ap = next(e for e in owner if e["kind"] == "approval")
     assert ap["approval"]["approve_url"].startswith("/api/actions/") and ap["approval"]["decline_url"].endswith(
         "/reject") and ap["severity"] == "critical"
-    assert any(e["title"].startswith("Consult request") for e in by["4"])
+    assert any(e["title"] == "Asked for my view" for e in by["4"])
     assert any("My reply" in e["title"] for e in by["4"]) and any("replied" in e["title"] for e in owner)
     assert all("Teammate" not in e["title"] for evs in by.values() for e in evs)  # user-facing naming: ArcMates
 

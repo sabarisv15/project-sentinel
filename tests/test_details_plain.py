@@ -49,3 +49,46 @@ def test_details_plain_resolved(tmp_path, monkeypatch):
     d = plain.details(db, iid, "resolved")
     _clean(d)
     assert "fixed now" in d and "5 min" in d
+
+
+def test_system_steps_are_plain_and_late_findings_hidden(tmp_path, monkeypatch):
+    db, iid = _setup(tmp_path, monkeypatch)
+    sent = []
+    m = arcnave.Mirror(db, post_fn=lambda aid, ev: sent.append(ev) or (201, {}))
+    evs = [("engine", "executing", "Executing clear_cache on inventory (approved by policy:autonomous)"),
+           ("executor", "action_executed", "clear_cache inventory: ok - inventory: cleared 9 cache entries"),
+           ("verifier", "verified", "Recovery verified after clear_cache inventory: all checks healthy"),
+           ("arcmate:/root", "update", "Noted, I'll take that into account. Right now: thinking (model call), 0s"),
+           ("arcmate:/root/deps_analyst", "finding", "Deps analyst: [interrupted]")]
+    for n, (actor, k, txt) in enumerate(evs):
+        for tid, ev in m.translate({"incident_id": iid, "actor": actor, "kind": k, "text": txt, "ts": 1.0 + n}):
+            m._send(tid, ev)
+    shown = " ".join(e["title"] + " " + e["body"] for e in sent)
+    for bad in ("clear_cache", "policy:", "Executing", "[interrupted]", "Right now", "INC-", "cache entries"):
+        assert bad not in shown, bad
+    assert "Done: cleared inventory's cache." in shown or "Done: cleared" in shown
+    assert all("severity" not in e["data"] and "link" not in e for e in sent)
+    # after the fix, late helper findings only go to the report notes
+    db.update_incident(iid, status="resolved", closed_ts=db.get_incident(iid)["opened_ts"] + 60)
+    sent.clear()
+    for tid, ev in m.translate({"incident_id": iid, "actor": "arcmate:/root/logs_analyst", "kind": "finding",
+                                "text": "I found that inventory holds memory", "ts": 9.0}):
+        m._send(tid, ev)
+    assert not [e for e in sent if e["data"].get("step") == "finding"]
+
+
+def test_report_is_plain(tmp_path, monkeypatch):
+    from sentinel.agents.reporter import Reporter
+    db, iid = _setup(tmp_path, monkeypatch)
+    for actor, k, txt in [("monitor", "detected", "Anomaly detected: payments rss_mb trending"),
+                          ("fleet", "assigned", "assigned to Payments On-call (scope)"),
+                          ("arcmate", "escalation", "escalated to ArcMate (session work-tm-1, model qwen): started"),
+                          ("engine", "executing", "Executing restart on payments (approved by policy:autonomous)"),
+                          ("arcmate:/root/deps_analyst", "finding", "Deps analyst: [interrupted]"),
+                          ("reporter", "report", "Incident report written; knowledge base entry #1 recorded")]:
+        db.add_timeline(iid, actor, k, txt)
+    md = Reporter(db).report(iid)
+    tl = md.split("## Timeline")[1].split("## Root cause")[0]
+    for bad in ("session", "model", "policy:", "rss_mb", "[interrupted]", "knowledge base", "`"):
+        assert bad not in tl, bad
+    assert "Payments Buddy took ownership" in tl and "[interrupted]" not in md
