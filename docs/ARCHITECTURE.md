@@ -22,8 +22,8 @@ flowchart LR
       MO[Monitor] --> IV[Investigator<br/>LLM RCA + rule fallback]
       IV --> RE[Remediator<br/>runbooks + risk]
       RE --> PO{Policy engine<br/>mode, risk, rate limit,<br/>blast radius, kill switch}
-      PO -->|low risk / approved| EX[Executor]
-      PO -->|medium/high| AP[[Approval queue]]
+      PO -->|low / medium risk, or approved| EX[Executor]
+      PO -->|critical| AP[[Approval queue]]
       EX --> VE[Verifier]
       VE --> RP[Reporter<br/>postmortem + KB]
     end
@@ -103,9 +103,9 @@ sequenceDiagram
   L-->>I: RCA JSON (validated, retried once, rule fallback otherwise)
   I->>DB: rca_json + timeline
   I->>P: proposed action (runbook, risk, rollback plan)
-  alt low risk and autonomous mode
-    P->>E: execute
-  else medium/high risk or assist mode
+  alt low/medium risk and autonomous mode
+    P->>E: execute (snapshot first)
+  else critical risk or assist mode
     P-->>U: pending_approval
     U->>P: approve / reject
     P->>E: execute if approved
@@ -126,8 +126,8 @@ stateDiagram-v2
   Correlate --> Investigate: incident opened
   Investigate --> Plan: RCA with evidence
   Plan --> Gate
-  Gate --> Execute: low risk (autonomous mode)
-  Gate --> AwaitApproval: medium / high risk
+  Gate --> Execute: low / medium risk (autonomous mode)
+  Gate --> AwaitApproval: critical risk
   AwaitApproval --> Execute: approved
   AwaitApproval --> Escalate: rejected / timeout
   Gate --> Blocked: kill switch, rate limit, blast radius, observe mode
@@ -168,7 +168,7 @@ flowchart TB
 | Risk | Mitigation |
 |---|---|
 | The LLM is slow, down, or returns invalid JSON | Pydantic validation, one retry, then a deterministic rule-based RCA. The demo never depends on the LLM |
-| The LLM proposes something dangerous | It can only pick from a fixed runbook catalogue. The policy engine gates by risk, and medium/high risk needs a human. Rate limit of 3 actions per service per 10 min, a blast-radius check and a kill switch |
+| The LLM proposes something dangerous | It can only pick from a fixed runbook catalogue. The policy engine gates by risk, and critical actions (database, beyond cap, multi-service, repeated failures, low confidence) need a human. Rate limit of 6 actions per service per 10 min, a blast-radius check and a kill switch |
 | Prompt injection through logs | Log lines are passed as quoted data inside a fenced block, and the system prompt says they are never instructions. Output is schema-checked. The eval includes an injection probe |
 | An action makes things worse | A rollback plan is recorded before every action. The Verifier checks health after the action and proposes the next alternative or escalates |
 | Alert storms | Correlation merges anomalies on connected services into one incident |
