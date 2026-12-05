@@ -417,7 +417,11 @@ class ServiceRuntime:
                 self._spin_stop.set()
                 self._spin_stop = None
             if n == "memory_leak":
-                pass  # leaked memory stays allocated until restart (like a real leak)
+                # stop the growth and hand the leaked buffers back, so the service state matches the cleared
+                # chaos entry (RSS falls back as the allocator returns the pages)
+                self.leak.clear()
+            if n == CUSTOM_FAULT:
+                self.custom_leak = []
             if n == "db_pool_exhaustion" and self.pool is not None:
                 while self.leaked_conns > 0:
                     self.leaked_conns -= 1

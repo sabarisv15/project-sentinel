@@ -393,3 +393,21 @@ def test_arcmate_spec_only_when_enabled(monkeypatch):
     monkeypatch.setenv("SENTINEL_AGENT_BACKEND", "arcmate")
     has = (supervisor.REPO / "sentinel" / "agents" / "arcmate_backend.py").exists()
     assert ("arcmate" in supervisor.default_specs()) == has
+
+
+def test_clearing_memory_leak_stops_growth_and_frees(var):
+    """Resolve-clear (DELETE /_chaos) must really stop an in-process leak, not just the chaos entry."""
+    from services.apps import build
+
+    app = build("inventory")
+    rt = app.state.rt
+    with TestClient(app) as c:
+        assert c.post("/_chaos", json={"fault": "memory_leak", "duration_s": 60}).json()["ok"]
+        deadline = time.time() + 5
+        while time.time() < deadline and not rt.leak:
+            time.sleep(0.1)
+        assert rt.leak  # the leak is really growing in the process
+        c.delete("/_chaos")
+        assert c.get("/_chaos").json()["faults"] == [] and rt.leak == []
+        time.sleep(1.2)
+        assert rt.leak == []  # no further growth after the clear

@@ -51,6 +51,7 @@ DURATIONS = [60, 300, 900]
 CUSTOM_LIMITS = {"error_rate": (0.0, 1.0), "latency_ms": (0.0, 5000.0), "rss_growth_mb_s": (0.0, 20.0)}
 MAX_DURATION_S = 900.0
 MAX_COMPOUND = 5
+MAX_RANDOM_LIVE = int(os.environ.get("SENTINEL_CHAOS_RANDOM_LIVE", "2"))  # concurrent random breaks
 
 
 # ------------------------------------------------------------------------------------------ auth
