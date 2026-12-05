@@ -91,6 +91,17 @@ class Remediator:
             params["replicas"] = int(state.get("replicas") or 1) + int(params.pop("delta", 1))
         params.pop("delta", None)
         decision = self.safe.evaluate(kind, svc, params, incident_services=inc["services"], state=state)
+        try:  # the owning ArcMate teammate's autonomy can only make the policy stricter
+            from .. import teammates
+            aut = teammates.autonomy_for(incident_id)
+        except Exception:
+            aut = None
+        if aut == "observe" and decision.verdict in ("execute", "needs_approval"):
+            decision.verdict = "recommend"
+            decision.reasons.append("owning teammate is observe-only: recommendation")
+        elif aut == "propose" and decision.verdict == "execute":
+            decision.verdict = "needs_approval"
+            decision.reasons.append("owning teammate autonomy=propose: needs approval")
         dry = self.safe.dry_run(kind, svc, params, state) if self.safe.policy.get("dry_run_first", True) else None
         if dry is not None and not dry["ok"] and decision.verdict in ("execute", "needs_approval"):
             decision.verdict = "blocked"

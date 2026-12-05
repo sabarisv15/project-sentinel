@@ -82,6 +82,11 @@ class Engine:
         if self._thread and self._thread.is_alive():
             return
         self.close_orphans()
+        try:
+            from . import teammates
+            teammates.attach(self)
+        except Exception as e:  # teammates are an add-on: never block the engine
+            log.warning("teammates unavailable: %s", e)
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="sentinel-engine", daemon=True)
         self._thread.start()
@@ -220,11 +225,22 @@ class Engine:
         ctx = build_context(self.db, b.incident_id, anomalies=g.anomalies if g else [])
         b.context = ctx
         rca = None
+        hub = None
+        try:
+            from . import teammates
+            hub = teammates.get_hub()
+        except Exception:
+            hub = None
         if agent_backend() == "arcmate":
             self.board.post(b.incident_id, "engine", "delegated", "Delegating investigation to ArcMate agents")
             try:
                 from .agents import arcmate_backend  # type: ignore
-                rca = arcmate_backend.investigate_incident(b.incident_id, ctx, timeout_s=240)
+                if hub is not None:  # routed to the owning teammate's ArcMate session (+ consults)
+                    rca, asg = hub.investigate(b.incident_id, ctx)
+                    if asg is None:
+                        rca = arcmate_backend.investigate_incident(b.incident_id, ctx, timeout_s=240)
+                else:
+                    rca = arcmate_backend.investigate_incident(b.incident_id, ctx, timeout_s=240)
             except Exception as e:
                 self.board.post(b.incident_id, "engine", "fallback", f"ArcMate unavailable ({type(e).__name__}: "
                                                                      f"{str(e)[:120]}); using builtin agents")
@@ -235,6 +251,11 @@ class Engine:
                 except Exception as e:
                     self.board.post(b.incident_id, "engine", "fallback", f"ArcMate RCA invalid ({e}); builtin")
                     rca = None
+        elif hub is not None:
+            try:
+                hub.assign(b.incident_id, ctx)  # builtin agents investigate on the owning teammate's behalf
+            except Exception:
+                pass
         if rca is None:
             rca = investigate(ctx, use_llm=True)
         self._store_rca(b, rca)
@@ -407,6 +428,12 @@ class Engine:
         except Exception as e:
             self.board.post(b.incident_id, "reporter", "error", f"report failed: {e}")
         b.set_phase("done")
+        try:
+            from . import teammates
+            if teammates.get_hub() is not None:
+                teammates.get_hub().on_resolved(b.incident_id, outcome)
+        except Exception:
+            pass
         self.bus.publish("incident", (self.db.get_incident(b.incident_id) or {}) | {"phase": "done"})
 
     # ------------------------------------------------------------------ human controls

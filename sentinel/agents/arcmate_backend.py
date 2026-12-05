@@ -111,7 +111,9 @@ def _force(key: str, value: str) -> Callable[[dict], dict]:
     def f(b: dict) -> dict:
         b = dict(b or {})
         cur = str(b.get(key) or "")
-        b[key] = cur if cur.startswith(value) else value + (f":{cur}" if cur else "")
+        # teammates identify themselves ("teammate:<id>", see sentinel/teammates.py); anything else gets the prefix
+        ok = cur.startswith(value) or re.fullmatch(r"teammate:[a-z0-9][a-z0-9-]{0,47}", cur)
+        b[key] = cur if ok else value + (f":{cur}" if cur else "")
         return b
     return f
 
@@ -356,7 +358,8 @@ def _incident_rca(incident_id: str) -> dict | None:
     return rca if isinstance(rca, dict) and rca.get("source") == "arcmate" else None
 
 
-def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Callable[[dict], None] | None) -> dict:
+def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Callable[[dict], None] | None,
+            actor_base: str = "arcmate") -> dict:
     """Follow an ArcMate session until it is quiet (final reply and no busy agents) or timeout. Returns a summary."""
     after, seen_agents, seen_mail, final, tr = 0, {}, 0, None, None
     end = time.time() + timeout_s
@@ -379,18 +382,18 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
                 continue
             if m.get("kind") == "final":
                 final = m.get("text") or ""
-                emit(final, "arcmate:/root", "report")
+                emit(final, f"{actor_base}:/root", "report")
             else:
-                emit(m.get("text") or "", "arcmate:/root", "update")
+                emit(m.get("text") or "", f"{actor_base}:/root", "update")
         agents = _agents(sid)
         for a in agents:
             p, st = a.get("path"), str(a.get("status") or "")
             if p == "/root":
                 continue
             if p not in seen_agents:
-                emit(f"spawned helper {p}: {str(a.get('task') or '')[:160]}", "arcmate:/root", "spawn")
+                emit(f"spawned helper {p}: {str(a.get('task') or '')[:160]}", f"{actor_base}:/root", "spawn")
             elif seen_agents[p] in BUSY and st not in BUSY:
-                emit(f"helper {p} finished ({a.get('tool_calls', 0)} tool calls)", f"arcmate:{p}", "helper_done")
+                emit(f"helper {p} finished ({a.get('tool_calls', 0)} tool calls)", f"{actor_base}:{p}", "helper_done")
             seen_agents[p] = st
         code, tr = _am("GET", f"/v1/sessions/{sid}/trace")
         mail = (tr.get("mail") or []) if code == 200 and isinstance(tr, dict) else []
@@ -401,7 +404,7 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
             except (IndexError, TypeError):
                 continue
             if frm and frm.startswith("/root/") and to == "/root":
-                emit(f"{frm} reports: {str(text)[:600]}", f"arcmate:{frm}", "finding")
+                emit(f"{frm} reports: {str(text)[:600]}", f"{actor_base}:{frm}", "finding")
         seen_mail = len(mail)
         busy = any(str(a.get("status") or "") in BUSY for a in agents)
         if final is not None and not busy:
@@ -423,7 +426,8 @@ def _incident_actions(incident_id: str, since: float = 0.0) -> list[dict]:
 
 
 def investigate_incident(incident_id, context: dict | None = None, timeout_s: float | None = None,
-                         on_event: Callable[[dict], None] | None = None) -> dict | None:
+                         on_event: Callable[[dict], None] | None = None, teammate: dict | None = None,
+                         on_done: Callable[[dict], None] | None = None) -> dict | None:
     """Blocking. Run a multi-agent ArcMate investigation; return ArcMate's RCA dict (already submitted to Sentinel)
     or None so the caller falls back to the builtin agents.
 
@@ -437,13 +441,19 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
         if not ensure_running():
             timeline(incident_id, "ArcMate unavailable; falling back to builtin agents", kind="fallback")
             return None
-        sid = f"inc-{re.sub(r'[^A-Za-z0-9_-]', '-', incident_id)}-{int(t0)}"
+        tid = (teammate or {}).get("id")
+        actor_base = f"teammate:{tid}" if tid else "arcmate"
+        sid = (f"tm-{tid}-" if tid else "") + f"inc-{re.sub(r'[^A-Za-z0-9_-]', '-', incident_id)}-{int(t0)}"
         code, r = _am("POST", "/v1/sessions", {"id": sid, "model": MODEL})
         if code not in (200, 201):
             raise RuntimeError(f"open session: {code} {r}")
-        timeline(incident_id, f"escalated to ArcMate (session {sid}, model {MODEL}): multi-agent investigation started",
-                 kind="escalation")
-        code, r = _am("POST", f"/v1/sessions/{sid}/messages", {"text": _brief(incident_id, context)})
+        who = f"ArcMate teammate {teammate.get('name')}" if teammate else "ArcMate"
+        timeline(incident_id, f"escalated to {who} (session {sid}, model {MODEL}): multi-agent investigation started",
+                 actor=actor_base, kind="escalation")
+        brief = _brief(incident_id, context)
+        if teammate and teammate.get("persona"):
+            brief = teammate["persona"] + "\n\n" + brief
+        code, r = _am("POST", f"/v1/sessions/{sid}/messages", {"text": brief})
         if code not in (200, 202):
             raise RuntimeError(f"send brief: {code} {r}")
         res: dict = {}
@@ -451,10 +461,15 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
         def follow():
             try:
                 # the stream may outlive the caller's timeout a little (final report, verification)
-                res.update(_stream(sid, incident_id, timeout_s + 120, on_event))
+                res.update(_stream(sid, incident_id, timeout_s + 120, on_event, actor_base))
             except Exception as e:
                 log(f"stream {sid}: {e}")
                 res.setdefault("timed_out", True)
+            if on_done:
+                try:
+                    on_done({**res, "session": sid, "usage": session_usage(sid) or res.get("usage")})
+                except Exception as e:
+                    log(f"on_done {sid}: {e}")
         th = threading.Thread(target=follow, name=f"arcmate-{sid}", daemon=True)
         th.start()
         rca, rca_ts = None, None
@@ -475,15 +490,15 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
                     if a.get("path") != "/root":
                         _am("POST", f"/v1/sessions/{sid}/interrupt", {"agent": a.get("path"), "close": True})
                 timeline(incident_id, f"ArcMate gave no RCA within {int(time.time() - t0)}s; falling back to builtin agents",
-                         kind="fallback")
+                         actor=actor_base, kind="fallback")
             else:
                 timeline(incident_id, "ArcMate finished without submitting an RCA; falling back to builtin agents",
-                         kind="fallback")
+                         actor=actor_base, kind="fallback")
             return None
         acts = _incident_actions(incident_id, t0)
         timeline(incident_id, f"ArcMate RCA ready after {time.time() - t0:.0f}s: {rca.get('fault')} on "
                               f"{rca.get('root_cause_service')} (confidence {rca.get('confidence')}); "
-                              f"{len(acts)} action(s) proposed through policy", kind="handoff")
+                              f"{len(acts)} action(s) proposed through policy", actor=actor_base, kind="handoff")
         return {**rca, "arcmate": {"session": sid, "elapsed_s": round(time.time() - t0, 1),
                                    "actions_proposed": [a.get("id") for a in acts]}}
     except Exception as e:
@@ -494,7 +509,44 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
 
 
 # --------------------------------------------------------------------------------------------- ops chat
-def ask(question: str, session_hint: str | None = None, timeout_s: float = 60.0) -> dict | None:
+def session_usage(sid: str) -> dict | None:
+    code, s = _am("GET", f"/v1/sessions/{sid}")
+    return s.get("usage") if code == 200 and isinstance(s, dict) else None
+
+
+def consult(teammate: dict, incident_id, text: str, timeout_s: float = 150.0,
+            on_event: Callable[[dict], None] | None = None, on_done: Callable[[dict], None] | None = None) -> bool:
+    """Non-blocking: ask a teammate (in its own persistent session) to review an incident from its scope."""
+    try:
+        if not ensure_running():
+            return False
+        sid = f"tm-{teammate['id']}"
+        _am("POST", "/v1/sessions", {"id": sid, "model": MODEL})
+        if any(str(a.get("status") or "") in BUSY for a in _agents(sid)):
+            _am("POST", f"/v1/sessions/{sid}/interrupt", {"agent": "/root", "close": False})
+        code, r = _am("POST", f"/v1/sessions/{sid}/messages", {"text": (teammate.get("persona") or "") + "\n\n" + text})
+        if code not in (200, 202):
+            return False
+
+        def follow():
+            res: dict = {}
+            try:
+                res = _stream(sid, None, timeout_s, on_event, f"teammate:{teammate['id']}")
+            except Exception as e:
+                res = {"error": str(e), "timed_out": True}
+            if on_done:
+                try:
+                    on_done({**res, "session": sid, "usage": session_usage(sid)})
+                except Exception as e:
+                    log(f"consult on_done: {e}")
+        threading.Thread(target=follow, name=f"consult-{sid}", daemon=True).start()
+        return True
+    except Exception as e:
+        log(f"consult failed: {e}")
+        return False
+
+
+def ask(question: str, session_hint: str | None = None, timeout_s: float = 60.0, preamble: str | None = None) -> dict | None:
     """Ops chat ("Ask Sentinel"). One persistent ArcMate session, so follow-ups keep context. A new question interrupts
     a still-running previous one. Returns {answer, evidence, source, pending} or None (caller uses builtin)."""
     try:
@@ -505,7 +557,7 @@ def ask(question: str, session_hint: str | None = None, timeout_s: float = 60.0)
         with _chat_lock:
             if any(str(a.get("status") or "") in BUSY for a in _agents(sid)):
                 _am("POST", f"/v1/sessions/{sid}/interrupt", {"agent": "/root", "close": False})
-            text = ("Ops chat question from the Sentinel dashboard. Use the `sentinel-oncall` skill's sentinelctl commands "
+            text = ((preamble + "\n\n") if preamble else "") + ("Ops chat question from the Sentinel dashboard. Use the `sentinel-oncall` skill's sentinelctl commands "
                     "to look at live state (read-only unless the operator explicitly asks you to propose an action). "
                     "Answer in a few sentences and cite the metric values / log lines you used.\n\nQuestion: " + question)
             code, r = _am("POST", f"/v1/sessions/{sid}/messages", {"text": text, "wait": True, "timeout_s": timeout_s},
@@ -518,7 +570,8 @@ def ask(question: str, session_hint: str | None = None, timeout_s: float = 60.0)
         if not answer:
             return None
         return {"answer": answer, "evidence": [m["text"] for m in replies if m.get("kind") != "final"][-5:],
-                "source": "arcmate", "pending": not r.get("done", False), "session": sid}
+                "source": "arcmate", "pending": not r.get("done", False), "session": sid,
+                "usage": session_usage(sid)}
     except Exception as e:
         log(f"ask failed: {e}")
         return None

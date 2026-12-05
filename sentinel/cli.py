@@ -23,6 +23,7 @@ Env: SENTINEL_API_URL (default http://127.0.0.1:8000), SENTINEL_API_TOKEN (optio
 from __future__ import annotations
 
 import argparse
+import re
 import json
 import os
 import sys
@@ -122,6 +123,8 @@ def _summarize_series(pts: list) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="sentinelctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--as", dest="as_teammate", default=None,
+                   help="teammate id to act as (writes are attributed to teammate:<id>)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("overview", help="services, status, active incidents, mode")
@@ -171,6 +174,10 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--kind", default="note")
 
     a = p.parse_args(argv)
+    if a.as_teammate:
+        tm = re.sub(r"[^a-z0-9-]", "", str(a.as_teammate).lower())[:48]
+        if tm:
+            os.environ["SENTINEL_ACTOR"] = f"teammate:{tm}"
 
     if a.cmd == "overview":
         _out(_req("GET", "/overview"))
