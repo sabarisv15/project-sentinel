@@ -525,7 +525,7 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
         if not owned():
             return
         if kind == "report" and is_interrupted(text):
-            text = (f"Postmortem pending: my report on INC-{incident_id} was interrupted; "
+            text = (f"Incident report pending… my report on INC-{incident_id} was interrupted; "
                     "I will finish it once the current work is done.")
             kind = "update"
         if incident_id:
@@ -613,8 +613,8 @@ def _retry_reports(sid: str, on_event=None) -> None:
             continue
         r = _stream(sid, iid, 180, on_event, after)
         if r.get("final") is None or is_interrupted(r.get("final")):
-            timeline(iid, f"Postmortem pending: ArcMate's final report on INC-{iid} could not be completed; "
-                          "Sentinel's own postmortem stands.", "arcmate", "update")
+            timeline(iid, f"Incident report pending: ArcMate's final report on INC-{iid} could not be completed; "
+                          "Sentinel's own incident report stands.", "arcmate", "update")
         PENDING_REPORT[sid] = [x for x in PENDING_REPORT.get(sid, []) if x != iid]  # retried once only
 
 
@@ -644,7 +644,7 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
         baseline_rca = _incident_rca(incident_id) if require_new else None
         start_after = 0
         if session_id:
-            # let the previous incident's work (final report / postmortem) finish before taking the session over
+            # let the previous incident's work (final report) finish before taking the session over
             wait_end = time.time() + BUSY_WAIT_S
             while time.time() < wait_end and any(str(a.get("status") or "") in BUSY for a in _agents(sid)):
                 time.sleep(2)

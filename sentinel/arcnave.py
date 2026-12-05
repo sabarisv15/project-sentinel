@@ -239,7 +239,7 @@ STEP = {  # timeline kind -> (step, title template); None = not mirrored
     "verification_failed": ("failed", "Verification failed"),
     "approval_timeout": ("failed", "Approval timed out"),
     "fallback": ("investigating", "Fallback to builtin agents"),
-    "report": ("resolved", "Postmortem"),
+    "report": ("resolved", "Incident report"),
     "reporting": ("resolved", "Incident closed"),
     "consult": ("consult", "Consult requested"),
     "consult_reply": ("consult", "Consult reply"),
@@ -340,7 +340,7 @@ class Mirror:
             self.seen.clear()
         step, title = STEP[kind]
         if kind == "report" and text.strip().lower() in {"[interrupted]", "interrupted", "[cancelled]", "[canceled]", ""}:
-            text = "Postmortem pending."  # a cut-off ArcMate reply is never shown raw
+            text = "Incident report pending…"  # a cut-off ArcMate reply is never shown raw
         inc = self._incident(int(iid))
         owner, consults = self._assign(int(iid))
         base = {"incident_id": int(iid), "step": step, "severity": inc.get("severity"),

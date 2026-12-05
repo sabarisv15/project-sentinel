@@ -54,7 +54,7 @@ def test_interrupted_final_becomes_pending_and_is_retried_once(monkeypatch):
     ab._RETRIED.clear()
     ab._stream("tm-3", "1", 30, None)
     assert all("[interrupted]" not in t for _, _, t in posted)
-    assert any("Postmortem pending" in t for _, _, t in posted) and ab.PENDING_REPORT["tm-3"] == ["1"]
+    assert any("Incident report pending" in t for _, _, t in posted) and ab.PENDING_REPORT["tm-3"] == ["1"]
     ab._retry_reports("tm-3")
     assert len(sent) == 1 and "INC-1" in sent[0]
     assert any(k == "report" and "rolled back" in t for _, k, t in posted)
@@ -62,7 +62,7 @@ def test_interrupted_final_becomes_pending_and_is_retried_once(monkeypatch):
     assert not ab.PENDING_REPORT.get("tm-3")
 
 
-def test_mirror_retitle_and_interrupted_postmortem(tmp_path, monkeypatch):
+def test_mirror_retitle_and_interrupted_report(tmp_path, monkeypatch):
     monkeypatch.setenv("SENTINEL_VAR", str(tmp_path))
     from sentinel import arcnave
     from sentinel.brain_db import BrainDB
@@ -84,5 +84,5 @@ def test_mirror_retitle_and_interrupted_postmortem(tmp_path, monkeypatch):
     assert all(e["incident_id"] == f"INC-{iid}" for e in evs)
     assert any(e["title"].endswith("retitled") and "payments: memory growth" in e["body"] for e in evs)
     pm = [e for e in evs if e["kind"] == "resolved"]
-    assert pm and all("[interrupted]" not in e["body"] for e in evs) and "Postmortem pending" in pm[-1]["body"]
+    assert pm and all("[interrupted]" not in e["body"] for e in evs) and "Incident report pending" in pm[-1]["body"]
     assert pm[-1]["data"]["incident_title"] == "payments: memory growth"
