@@ -1,0 +1,8 @@
+fastapi==0.165.1
+uvicorn==0.55.0
+httpx==0.28.1
+pydantic==2.14.3
+PyYAML==6.0.4
+pytest==9.2.0
+google-auth==2.63.3
+requests==2.34.2
