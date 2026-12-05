@@ -115,6 +115,11 @@ class Engine:
     def _correlate(self, ad: dict) -> None:
         g, new = self.correlator.ingest(ad)
         if g is None:
+            if ad["kind"] != "recovered":
+                # suppressed (post-resolution cooldown): forget the onset so it re-fires if it persists
+                st = self.detector.states.get((ad["svc"], ad["metric"]))
+                if st is not None:
+                    st.active, st.streak, st.predicted = False, 0, False
             return
         sev = severity(g.anomalies)
         pr = priority(sev, g.services, g.anomalies, self.topo)
@@ -133,7 +138,10 @@ class Engine:
             return
         changed = set(g.services) != set(b.services) or sev != b.severity
         b.services, b.severity = list(g.services), sev
-        if ad["kind"] != "recovered":
+        seen = b.notes.setdefault("seen", set())
+        key = (ad["svc"], ad["metric"], ad["kind"])
+        if ad["kind"] != "recovered" and key not in seen:
+            seen.add(key)
             self.board.post(b.incident_id, "monitor", "correlated", f"Correlated: {ad['message']}", [ad])
         if changed:
             fields = {"services": b.services, "severity": sev, "priority_score": pr}
@@ -251,6 +259,15 @@ class Engine:
     def _store_rca(self, b: IncidentBoard, rca: dict, actor: str | None = None) -> None:
         b.rca = rca
         fields = {"rca": rca}
+        root = rca.get("root_cause_service")
+        if root and root not in b.services and any(self.topo.related(root, s) for s in b.services):
+            # RCA found the origin downstream of the symptomatic services: extend the incident scope to it
+            b.services.append(root)
+            g = self._group(b)
+            if g is not None and root not in g.services:
+                g.services.append(root)
+            fields["services"] = b.services
+            self.board.post(b.incident_id, "investigator", "scope", f"Incident scope extended to {root} (root cause)")
         if rca.get("fault") and rca["fault"] != "unknown":
             n = len(set(b.services) - {rca["root_cause_service"]})
             fields["title"] = (f"{rca['root_cause_service']}: {rca['fault'].replace('_', ' ')}"

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -48,6 +48,20 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Sentinel", version="1.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+def require_token(request: Request) -> None:
+    """Mutating endpoints require X-Sentinel-Token (or ?token=) when SENTINEL_ADMIN_TOKEN is set."""
+    want = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
+    if not want:
+        return
+    got = request.headers.get("x-sentinel-token") or request.query_params.get("token") or ""
+    import hmac
+    if not hmac.compare_digest(got.encode(), want.encode()):
+        raise HTTPException(401, "admin token required (X-Sentinel-Token header)")
+
+
+AUTH = [Depends(require_token)]
 
 
 def db() -> BrainDB:
@@ -210,7 +224,7 @@ def incident_context(iid: int):
         raise HTTPException(404, "incident not found")
 
 
-@app.post("/api/incidents/{iid}/rca")
+@app.post("/api/incidents/{iid}/rca", dependencies=AUTH)
 def incident_rca(iid: int, rca: dict = Body(...)):
     try:
         return engine().attach_rca(iid, rca)
@@ -232,7 +246,7 @@ def incident_verify(iid: int, body: dict = Body(default={})):
                                    since=time.time() - window)
 
 
-@app.post("/api/incidents/{iid}/timeline")
+@app.post("/api/incidents/{iid}/timeline", dependencies=AUTH)
 def incident_timeline(iid: int, body: dict = Body(...)):
     if db().get_incident(iid) is None:
         raise HTTPException(404, "incident not found")
@@ -256,7 +270,7 @@ def action(aid: int):
     return a
 
 
-@app.post("/api/actions/propose")
+@app.post("/api/actions/propose", dependencies=AUTH)
 def propose(body: dict = Body(...)):
     try:
         res = engine().propose(int(body["incident_id"]), body["kind"], body["svc"], body.get("params") or {},
@@ -270,7 +284,7 @@ def propose(body: dict = Body(...)):
     return res
 
 
-@app.post("/api/actions/{aid}/approve")
+@app.post("/api/actions/{aid}/approve", dependencies=AUTH)
 def approve(aid: int, body: dict = Body(default={})):
     try:
         return engine().approve(aid, str(body.get("by") or "operator")[:80])
@@ -282,7 +296,7 @@ def approve(aid: int, body: dict = Body(default={})):
         raise HTTPException(409, str(e))
 
 
-@app.post("/api/actions/{aid}/reject")
+@app.post("/api/actions/{aid}/reject", dependencies=AUTH)
 def reject(aid: int, body: dict = Body(default={})):
     try:
         return engine().reject(aid, str(body.get("by") or "operator")[:80], str(body.get("reason") or "")[:500])
@@ -292,7 +306,7 @@ def reject(aid: int, body: dict = Body(default={})):
         raise HTTPException(409, str(e))
 
 
-@app.post("/api/chaos")
+@app.post("/api/chaos", dependencies=AUTH)
 async def chaos(body: dict = Body(...)):
     svc, fault = body.get("svc"), body.get("fault")
     if svc not in TOPOLOGY.nodes:
@@ -314,10 +328,11 @@ async def chaos(body: dict = Body(...)):
 
 @app.get("/api/mode")
 def get_mode():
-    return {"mode": engine().safe.mode, "killswitch": engine().safe.killswitch}
+    return {"mode": engine().safe.mode, "killswitch": engine().safe.killswitch,
+            "auth_required": bool(os.environ.get("SENTINEL_ADMIN_TOKEN"))}
 
 
-@app.post("/api/mode")
+@app.post("/api/mode", dependencies=AUTH)
 def set_mode(body: dict = Body(...)):
     try:
         engine().safe.set_mode(str(body.get("mode")), str(body.get("by") or "api"))
@@ -327,7 +342,7 @@ def set_mode(body: dict = Body(...)):
     return {"mode": engine().safe.mode, "killswitch": engine().safe.killswitch}
 
 
-@app.post("/api/killswitch")
+@app.post("/api/killswitch", dependencies=AUTH)
 def killswitch(body: dict = Body(default={})):
     eng = engine()
     if "engaged" in body or "enabled" in body:
