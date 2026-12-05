@@ -180,6 +180,9 @@ def build_context(db: BrainDB | str, incident_id: int, now: float | None = None,
 
 
 # --------------------------------------------------------------------------------------------- features
+ABS_LATENCY_ALLOWANCE_MS = 250.0
+
+
 def _m(ctx: dict, svc: str, name: str) -> dict:
     return ctx.get("metrics", {}).get(svc, {}).get(name) or {}
 
@@ -199,11 +202,24 @@ def _recent_deploys(ctx: dict, svc: str, horizon_s: float = 180) -> list[str]:
     for e in evs:
         if e["svc"] != svc or e["kind"] != "deploy" or e["ts"] < opened - horizon_s:
             continue
-        undone = any(x["svc"] == svc and x["ts"] >= e["ts"] - 5 and "rollback" in x["detail"].lower()
+        undone = any(x["svc"] == svc and x["ts"] >= e["ts"] - 5 and re.search(r"roll(ed)?[ _-]?back", x["detail"].lower())
                      and x["kind"] in ("action", "audit") for x in evs)
-        if not undone:
+        # a deploy that reverts to the version the previous deploy replaced is itself a rollback
+        reverts = any(p["svc"] == svc and p["kind"] == "deploy" and p["ts"] < e["ts"] and _is_revert(p["detail"], e["detail"])
+                      for p in evs)
+        if not undone and not reverts:
             out.append(e["detail"])
     return out
+
+
+def _versions(detail: str) -> tuple[str, str] | None:
+    m = re.match(r"\s*([\w.]+(?:-(?!>|\u203a)[\w.]+)*)\s*(?:->|-\u203a|\u2192|\u203a|>)\s*([\w.\-]+)", detail or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _is_revert(prev: str, cur: str) -> bool:
+    a, b = _versions(prev), _versions(cur)
+    return bool(a and b and a[1] == b[0] and a[0] == b[1])
 
 
 def signals(ctx: dict, topo=TOPOLOGY) -> dict:
@@ -216,6 +232,11 @@ def signals(ctx: dict, topo=TOPOLOGY) -> dict:
         err_x = _excess(ctx, s, "error_rate")
         dep_lat = max([_excess(ctx, d, "latency_p95_ms") for d in deps] or [0.0])
         dep_err = max([_excess(ctx, d, "error_rate") for d in deps] or [0.0])
+        # absolute view (robust when the whole window is already faulty, i.e. baseline is polluted):
+        # how much slower is this service than the slowest thing it calls, beyond a healthy allowance
+        lat_now = _m(ctx, s, "latency_p95_ms").get("now", 0.0) or 0.0
+        dep_now = max([(_m(ctx, d, "latency_p95_ms").get("now", 0.0) or 0.0) for d in deps] or [0.0])
+        abs_own = max(0.0, lat_now - dep_now - ABS_LATENCY_ALLOWANCE_MS)
         own_logs = [lg for lg in logs if lg["svc"] == s]
         timeouts = {}
         upstream_err = {}
@@ -231,7 +252,7 @@ def signals(ctx: dict, topo=TOPOLOGY) -> dict:
         up = _m(ctx, s, "up")
         out[s] = {
             "down": bool(up and up.get("min", 1) < 0.5) or any(lg["level"] == "FATAL" for lg in own_logs),
-            "own_latency_excess_ms": round(max(0.0, lat_x - dep_lat), 1),
+            "own_latency_excess_ms": round(max(0.0, lat_x - dep_lat, abs_own), 1),
             "latency_excess_ms": round(lat_x, 1),
             "own_error_excess": round(max(0.0, err_x - dep_err), 4),
             "error_excess": round(err_x, 4),
@@ -294,7 +315,8 @@ def hypotheses(ctx: dict, topo=TOPOLOGY) -> list[dict]:
         if f["down"]:
             add(s, "crash", 0.95, f"{s} stopped responding (up=0) / FATAL log",
                 [_ev_metric(ctx, s, "up")] + _ev_logs(ctx, s, lambda lg: lg["level"] == "FATAL", 1))
-        if f["deploy_events"] and (f["error_excess"] >= 0.05 or f["stack_traces"] or f["error_log_lines"]):
+        own_err_logs = f["error_log_lines"] - sum(f["upstream_errors_from"].values()) - sum(f["timeouts_calling"].values())
+        if f["deploy_events"] and (f["own_error_excess"] >= 0.05 or f["stack_traces"] or own_err_logs > 0):
             add(s, "bad_deploy", 0.9 + min(0.05, f["error_excess"] / 10),
                 f"{s} errors started after deploy {f['deploy_events'][-1]}",
                 [_ev_metric(ctx, s, "error_rate")] + [{"type": "event", "svc": s, "name": "deploy",
