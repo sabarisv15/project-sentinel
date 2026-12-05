@@ -4,6 +4,11 @@ import type {
   Action, AskResponse, Fault, Health, Incident, IncidentDetail, KBEntry, Mode, Overview,
   Point, RCA, Risk, SentinelEvent, Service, Severity, TimelineEntry, Topology,
 } from "./types";
+import {
+  fmtEvery, initials, inScope, scheduleLabel, scopeLabel, summarize,
+  type Autonomy, type ChatReply, type CurrentTask, type FleetSummary, type Teammate, type TeammateActivity,
+  type TeammateDetail, type TeammateDraft, type TeammateIncident, type TeammateStats, type TeammateStatus,
+} from "./teammates";
 
 const TOPO: Record<string, string[]> = {
   gateway: ["orders"],
@@ -42,7 +47,7 @@ let seq = 100;
 const id = (p: string) => `${p}-${++seq}`;
 
 export class MockBackend {
-  mode: Mode = "assist";
+  mode: Mode = "autonomous";
   killswitch = false;
   versions: Record<string, string> = Object.fromEntries(SVCS.map((s) => [s, BASE[s].ver]));
   replicas: Record<string, number> = Object.fromEntries(SVCS.map((s) => [s, 1]));
@@ -52,10 +57,13 @@ export class MockBackend {
   incidents: IncidentDetail[] = [];
   kb: KBEntry[] = [];
   mttrSamples: number[] = [312, 188, 241];
+  fleet: Teammate[] = [];
+  activity: Record<string, TeammateActivity[]> = {};
   private listeners = new Set<(e: SentinelEvent) => void>();
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: { seed?: boolean; autostart?: boolean } = {}) {
+    this.seedFleet();
     const t0 = now() - 15 * 60;
     for (let t = t0; t <= now(); t += 5) this.sample(t, false);
     this.seedKB();
@@ -161,6 +169,9 @@ export class MockBackend {
     const e: TimelineEntry = { ts, actor, kind, text, evidence };
     inc.timeline.push(e);
     this.emit("timeline", { incident_id: inc.id, ...e });
+    if (inc.owner && ["rca", "action_proposed", "approval_required", "approved", "rejected"].includes(kind)) {
+      this.act(inc.owner.id, kind === "approval_required" ? "waiting_approval" : kind, text, inc.id, ts);
+    }
   }
 
   private openIncident(f: ActiveFault, ts = now()) {
@@ -179,11 +190,20 @@ export class MockBackend {
       actions: [],
       timeline: [],
       verification: null,
+      ...this.assignOwners(f.svc, f.fault, impacted),
     };
     f.incidentId = inc.id;
     (inc as any)._fault = f.fault;
     (inc as any)._svc = f.svc;
     this.incidents.unshift(inc);
+    if (inc.owner) {
+      const o = inc.owner;
+      this.act(o.id, "assigned", `Took ownership of ${inc.id}: ${inc.title}`, inc.id, ts);
+      inc.consulted.forEach((c) => {
+        this.act(o.id, "consult", `Asked ${c.name} for a second opinion`, inc.id, ts + 0.5);
+        this.act(c.id, "consult", `Consulted by ${o.name} on ${inc.id}`, inc.id, ts + 1);
+      });
+    }
     this.tl(inc, "monitor", "anomaly", `Anomalies detected on ${impacted.join(", ")} (robust z > 4 vs EWMA baseline)`, undefined, ts);
     this.tl(inc, "correlator", "incident", `Grouped ${impacted.length + 1} alerts across the dependency path into one incident`, undefined, ts + 0.5);
     this.emit("incident", inc);
@@ -259,8 +279,8 @@ export class MockBackend {
     this.emit("action", action);
     if (this.killswitch) {
       this.tl(inc, "policy", "blocked", "Kill switch engaged: autonomous execution halted, awaiting human");
-    } else if (this.mode === "autonomous" && risk === "low") {
-      this.tl(inc, "policy", "auto_approved", "Low-risk action auto-approved by policy (mode=autonomous)");
+    } else if (this.mode === "autonomous" && risk !== "high") {
+      this.tl(inc, "policy", "auto_approved", `${risk === "low" ? "Low" : "Medium"}-risk action auto-approved by policy (mode=autonomous)`);
       this.execute(inc, action, "policy");
     } else if (this.mode === "observe") {
       action.status = "proposed";
@@ -298,6 +318,8 @@ export class MockBackend {
         this.tl(inc, "reporter", "report", "Postmortem generated and added to the knowledge base");
         this.mttrSamples.push(inc.closed_ts - inc.opened_ts);
         this.addKB(inc);
+        if (by === "policy") this.autoHealed(inc, action, inc.closed_ts);
+        else if (inc.owner) this.act(inc.owner.id, "resolved", `Resolved ${inc.id} after your approval; recovery verified`, inc.id, inc.closed_ts);
         this.emit("incident", inc);
       }, 6000);
     }, 2000);
@@ -323,31 +345,231 @@ export class MockBackend {
     ];
   }
 
+  /** A resolved incident from earlier today that an ArcMate auto-healed and verified. */
+  private seedResolved(svc: string, fault: Fault, ago: number, evidence: string, verify: string) {
+    const t = now();
+    const rb = RUNBOOK[fault];
+    const f: ActiveFault = { svc, fault, start: t - ago, until: t - ago + 300 };
+    const inc = this.openIncident(f, t - ago);
+    inc.rca = this.buildRCA(svc, fault);
+    inc.rca.evidence[0].text = evidence;
+    const act: Action = { id: id("ACT"), incident_id: inc.id, ts: t - ago + 20, kind: rb.kind, svc, params: { rollback_plan: rb.kind === "rollback" ? "redeploy previous version" : "none needed (idempotent)" }, status: "succeeded", approved_by: "policy", result: { ok: true, detail: `${rb.kind} ${svc} completed` }, risk: rb.risk };
+    inc.actions.push(act);
+    this.tl(inc, "investigator", "rca", `Root cause: ${inc.rca.root_cause} (confidence ${(inc.rca.confidence * 100).toFixed(0)}%)`, undefined, t - ago + 10);
+    this.tl(inc, "policy", "auto_approved", `${rb.risk === "low" ? "Low" : "Medium"}-risk action auto-approved by policy (mode=autonomous)`, undefined, t - ago + 19);
+    this.tl(inc, "executor", "action_done", `${rb.kind} ${svc}: ok`, undefined, t - ago + 22);
+    this.tl(inc, "verifier", "verification_success", verify, undefined, t - ago + 60);
+    inc.status = "resolved";
+    inc.closed_ts = t - ago + 60 + Math.round(Math.random() * 60);
+    inc.verification = { status: "success", detail: verify, ts: inc.closed_ts };
+    this.autoHealed(inc, act, inc.closed_ts);
+    this.faults = this.faults.filter((x) => x !== f);
+  }
+
+  private autoHealed(inc: IncidentDetail, a: Action, ts: number) {
+    if (!inc.owner) return;
+    const mttr = Math.round(ts - inc.opened_ts);
+    this.act(inc.owner.id, "auto_healed", `Auto-healed ${inc.id}: ${a.kind} ${a.svc}, recovery verified`, inc.id, ts, { action_id: a.id, kind: a.kind, svc: a.svc, verified: true, mttr_s: mttr });
+    this.act(inc.owner.id, "resolved", `Resolved ${inc.id} in ${Math.floor(mttr / 60)}m ${mttr % 60}s`, inc.id, ts + 0.5);
+  }
+
   private seed() {
     const t = now();
-    // a resolved incident from earlier
-    const f0: ActiveFault = { svc: "orders", fault: "memory_leak", start: t - 2400, until: t - 2100 };
-    const old = this.openIncident(f0, t - 2400);
-    old.rca = this.buildRCA("orders", "memory_leak");
-    old.rca.evidence[0].text = "orders rss_mb = 402MB (baseline 132MB)";
-    old.actions.push({ id: id("ACT"), incident_id: old.id, ts: t - 2380, kind: "restart", svc: "orders", params: { rollback_plan: "none needed (idempotent)" }, status: "succeeded", approved_by: "policy", result: { ok: true, detail: "restart orders completed" }, risk: "low" });
-    this.tl(old, "investigator", "rca", `Root cause: ${old.rca.root_cause} (confidence 91%)`, undefined, t - 2390);
-    this.tl(old, "policy", "auto_approved", "Low-risk action auto-approved by policy (mode=autonomous)", undefined, t - 2381);
-    this.tl(old, "executor", "action_done", "restart orders: ok", undefined, t - 2378);
-    this.tl(old, "verifier", "verification_success", "orders healthy: RSS 129MB, p95 within baseline for 30s", undefined, t - 2340);
-    old.status = "resolved";
-    old.closed_ts = t - 2340;
-    old.verification = { status: "success", detail: "orders healthy: RSS 129MB, p95 within baseline for 30s", ts: t - 2340 };
-    this.faults = [];
-    // an active incident awaiting approval: bad deploy on payments
+    this.seedResolved("orders", "memory_leak", 5 * 3600, "orders rss_mb = 402MB (baseline 132MB)", "orders healthy: RSS 129MB, p95 within baseline for 30s");
+    this.seedResolved("inventory", "crash", 3 * 3600, "inventory up = 0 (exit code 137)", "inventory healthy: up, error rate 0.2%, p95 within baseline for 30s");
     this.versions.payments = "1.4.3";
-    const f1: ActiveFault = { svc: "payments", fault: "bad_deploy", start: t - 140, until: t + 3600 };
+    this.seedResolved("payments", "bad_deploy", 2 * 3600, "payments error_rate = 18% right after 1.4.2 -> 1.4.3", "payments healthy on 1.4.2: error rate 0.3%, p95 within baseline for 30s");
+    this.versions.payments = BASE.payments.ver;
+    this.seedResolved("gateway", "cpu_spike", 50 * 60, "gateway cpu = 94% (baseline 22%)", "gateway healthy: cpu 25%, p95 within baseline for 30s");
+    // the only thing that needs a human: a critical action on the database tier
+    const f1: ActiveFault = { svc: "dbproxy", fault: "db_pool_exhaustion", start: t - 140, until: t + 3600 };
     this.faults.push(f1);
     for (const p of Object.keys(this.hist)) this.hist[p] = this.hist[p].filter((x) => x.ts < t - 140);
     for (let ts = t - 140; ts <= t; ts += 5) this.sample(ts, false);
     const inc = this.openIncident(f1, t - 120);
     this.diagnose(inc);
     inc.timeline.forEach((e, i) => { if (e.ts > t - 100) e.ts = t - 100 + i * 3; });
+    for (const list of Object.values(this.activity)) list.forEach((a) => { if (a.incident_id === inc.id && a.ts > t - 100) a.ts = t - 100; });
+  }
+
+  // ---------- ArcMate fleet (mirrors docs/TEAMMATES_API.md) ----------
+  private seedFleet() {
+    const t = now();
+    const mk = (id: string, name: string, role: string, color: string, scope: string[], signals: string[], autonomy: Autonomy, jobs: [string, number][], instructions: string, stats: Partial<TeammateStats>): Teammate => ({
+      id, name, role, avatar: { color, letters: initials(name) }, scope, signals, handles_incidents: true,
+      status: "idle", current_task: null, waiting_reason: null, pending_action_ids: [], autonomy,
+      schedule: jobs.map(([job, every_s]) => ({ job, every_s, last_run: t - every_s / 2, next_run: t + every_s / 2 })),
+      instructions, enabled: true, paused: false, created_ts: t - 86400 * 6,
+      stats: { incidents_handled: 0, consults: 0, open_incidents: 0, mttr_s: null, success_rate: null, insights: 0, spend_usd: 0, tokens: 0, estimated: true, ...stats },
+    });
+    this.fleet = [
+      mk("payments-oncall", "Payments On-call", "On-call for payments", "#7c3aed", ["payments"], ["latency", "errors", "resources", "availability", "logs"], "auto-low-risk", [["health", 30], ["predictive", 60]],
+        "Keep payments healthy. Auto-heal low-risk issues and verify. Bring me in only for critical actions.", { incidents_handled: 9, consults: 4, mttr_s: 148, success_rate: 0.94, insights: 6, spend_usd: 2.41, tokens: 182000 }),
+      mk("edge-orders", "Edge & Orders Guardian", "On-call for gateway, orders, inventory", "#0ea5e9", ["gateway", "orders", "inventory"], ["latency", "errors", "availability", "resources"], "auto-low-risk", [["health", 30], ["predictive", 60]],
+        "Own the edge and order path. Restart wedged workers, scale under load, verify recovery.", { incidents_handled: 12, consults: 3, mttr_s: 121, success_rate: 0.92, insights: 9, spend_usd: 3.07, tokens: 236000 }),
+      mk("db-guardian", "Database Guardian", "Database Guardian", "#f59e0b", ["dbproxy"], ["pool", "latency", "errors", "availability"], "propose", [["health", 30], ["predictive", 60]],
+        "Protect the database tier. Every action on dbproxy is critical and needs approval. Forecast pool exhaustion.", { incidents_handled: 3, consults: 7, mttr_s: 302, success_rate: 1, insights: 4, spend_usd: 1.12, tokens: 84000 }),
+      mk("release-guard", "Release Guard", "Release Guard", "#ef4444", ["*"], ["deploys", "errors", "latency"], "auto-low-risk", [["health", 30]],
+        "Watch every deploy for 15 minutes; roll back regressions with evidence.", { incidents_handled: 5, consults: 2, mttr_s: 96, success_rate: 1, insights: 5, spend_usd: 1.38, tokens: 101000 }),
+      mk("cost-analyst", "Cost & Capacity Analyst", "Cost Analyst", "#10b981", ["*"], ["cost", "capacity", "resources"], "observe", [["cost", 3600], ["digest", 86400]],
+        "Suggest right-sizing with estimated savings. Observe only.", { insights: 11, spend_usd: 0.41, tokens: 31000 }),
+    ];
+    for (const tm of this.fleet) {
+      this.act(tm.id, "created", `${tm.name} joined the workspace (${tm.autonomy})`, undefined, tm.created_ts);
+      this.act(tm.id, "reply", `Hi, I'm ${tm.name}. I watch ${scopeLabel(tm.scope).join(", ")} for ${tm.signals.join(", ")}. ${tm.instructions}`, undefined, tm.created_ts + 1);
+    }
+    this.act("cost-analyst", "insight", "Daily digest: fleet is right-sized; inventory could run 1 replica off-peak (est. -12%)", undefined, t - 3600 * 3);
+    this.act("db-guardian", "insight", "Pool utilisation forecast nominal (max 34% next hour)", undefined, t - 1800);
+  }
+
+  act(tid: string, kind: string, text: string, incident_id?: string, ts = now(), data?: any) {
+    const a: TeammateActivity = { id: id("ACTV"), teammate_id: tid, ts, kind, text, incident_id, data };
+    (this.activity[tid] ??= []).push(a);
+    this.emit("teammate", { teammate_id: tid, activity: a });
+  }
+
+  private assignOwners(svc: string, fault: string, impacted: string[]) {
+    const ok = this.fleet.filter((t) => t.enabled && !t.paused && t.handles_incidents);
+    let owner = fault === "bad_deploy" ? ok.find((t) => t.id === "release-guard") : undefined;
+    owner ??= ok.find((t) => !t.scope.includes("*") && t.scope.includes(svc)) ?? ok.find((t) => inScope(t, svc));
+    const consulted = ok.filter((t) => t !== owner && !t.scope.includes("*") && impacted.some((s) => t.scope.includes(s)) && t.id !== "cost-analyst");
+    const r = (t: Teammate) => ({ id: t.id, name: t.name, color: t.avatar.color, letters: t.avatar.letters });
+    return { owner: owner ? r(owner) : null, consulted: consulted.slice(0, 2).map(r) };
+  }
+
+  private fleetStatus(tm: Teammate): Teammate {
+    const mine = this.incidents.filter((i) => i.owner?.id === tm.id && i.status !== "resolved");
+    const pendingActs = mine.flatMap((i) => i.actions.filter((a) => a.status === "pending_approval"));
+    const helping = this.incidents.find((i) => i.status !== "resolved" && i.consulted.some((c) => c.id === tm.id));
+    let status: TeammateStatus = !tm.enabled ? "disabled" : tm.paused ? "paused" : pendingActs.length ? "waiting" : mine.length || helping ? "investigating" : "idle";
+    const cur = mine[0];
+    const pa = pendingActs[0];
+    const current_task: CurrentTask | null = status === "paused" || status === "disabled" ? null
+      : cur ? { kind: "investigating", incident_id: cur.id, text: pa ? `Critical action needs approval on ${cur.id}` : `${cur.status === "verifying" ? "Verifying recovery on" : "Investigating"} ${cur.id}: ${cur.title}`, since: cur.opened_ts }
+      : helping ? { kind: "consulting", incident_id: helping.id, text: `Consulting on ${helping.id}: ${helping.title}`, since: helping.opened_ts }
+      : (tm as any)._sweeping ? { kind: "job", text: "First baseline sweep over its scope", since: tm.created_ts }
+      : null;
+    const resolved = this.incidents.filter((i) => i.owner?.id === tm.id && i.status === "resolved");
+    if (status === "investigating" && !cur && !helping) status = "idle";
+    return {
+      ...tm, status, current_task,
+      waiting_reason: pa ? `${pa.risk === "high" ? "High-risk" : "Critical"} ${pa.kind} on ${pa.svc}${pa.svc.includes("db") ? " (database tier)" : ""} needs your approval` : null,
+      pending_action_ids: pendingActs.map((a) => a.id),
+      stats: { ...tm.stats, incidents_handled: tm.stats.incidents_handled + resolved.length, open_incidents: mine.length },
+    };
+  }
+
+  listTeammates(): Teammate[] { return this.fleet.map((t) => this.fleetStatus(t)); }
+  fleetSummary(): FleetSummary {
+    const f = this.listTeammates();
+    const day = now() - 86400;
+    const today = this.incidents.filter((i) => i.status === "resolved" && (i.closed_ts ?? 0) > day);
+    return {
+      ...summarize(f),
+      resolved_today: today.length,
+      auto_resolved_today: today.filter((i) => i.actions.some((a) => a.approved_by === "policy")).length,
+    };
+  }
+  getTeammate(tid: string): TeammateDetail | null {
+    const t = this.fleet.find((x) => x.id === tid);
+    if (!t) return null;
+    const incs: TeammateIncident[] = this.incidents
+      .filter((i) => i.owner?.id === tid || i.consulted.some((c) => c.id === tid))
+      .map((i) => ({ incident_id: i.id, role: i.owner?.id === tid ? "owner" : "consult", title: i.title, status: i.status, severity: i.severity, opened_ts: i.opened_ts, closed_ts: i.closed_ts }));
+    return { ...this.fleetStatus(t), activity: this.teammateActivity(tid), incidents: incs, insights: [] };
+  }
+  createTeammate(d: TeammateDraft): Teammate {
+    let tid = d.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "arcmate";
+    while (this.fleet.some((t) => t.id === tid)) tid += "-2";
+    const t = now();
+    const tm: Teammate = {
+      id: tid, name: d.name, role: d.role, avatar: { color: d.color, letters: (d.avatar || initials(d.name)).slice(0, 2).toUpperCase() },
+      scope: d.scope.services.length ? d.scope.services : ["*"], signals: d.scope.signals, handles_incidents: d.scope.incidents,
+      status: "idle", current_task: null, waiting_reason: null, pending_action_ids: [], autonomy: d.autonomy,
+      schedule: d.schedule.map((j) => ({ ...j, last_run: null, next_run: t + j.every_s })), instructions: d.instructions,
+      enabled: true, paused: false, created_ts: t,
+      stats: { incidents_handled: 0, consults: 0, open_incidents: 0, mttr_s: null, success_rate: null, insights: 0, spend_usd: 0, tokens: 0, estimated: true },
+    };
+    this.fleet.push(tm);
+    this.act(tid, "created", `${tm.name} joined the workspace (${tm.autonomy})`);
+    this.firstSweep(tm);
+    this.act(tid, "reply", `Hi, I'm ${tm.name}. I'm on duty as ${tm.role || "an ArcMate"}, watching ${scopeLabel(tm.scope).join(", ")}${tm.signals.length ? ` for ${tm.signals.join(", ")}` : ""} (${scheduleLabel(tm.schedule)}). Tell me anything else I should know.`, undefined, t + 0.5);
+    return this.fleetStatus(tm);
+  }
+  /** New ArcMates start working immediately: a baseline sweep over their scope, then their schedule. */
+  private firstSweep(tm: Teammate) {
+    const svcs = this.overview().services.filter((s) => inScope(tm, s.name));
+    (tm as any)._sweeping = true;
+    this.act(tm.id, "sweep", `On duty. Starting first baseline sweep over ${svcs.map((s) => s.name).join(", ")}`, undefined, now() + 0.2);
+    svcs.forEach((s, i) => setTimeout(() => {
+      this.act(tm.id, "finding", `Baseline ${s.name}: p95 ${s.latency_p95_ms.toFixed(0)}ms, errors ${(s.error_rate * 100).toFixed(2)}%, cpu ${s.cpu.toFixed(0)}%, ${s.replicas} replica(s), ${s.status === "ok" ? "healthy" : s.status}`);
+    }, 900 * (i + 1)));
+    setTimeout(() => {
+      (tm as any)._sweeping = false;
+      const bad = this.overview().services.filter((s) => inScope(tm, s.name) && s.status !== "ok");
+      this.act(tm.id, "insight", bad.length ? `Baseline sweep done: ${bad.map((s) => s.name).join(", ")} need attention; watching closely` : `Baseline sweep done: all ${svcs.length} services healthy. Thresholds armed; next check in ${tm.schedule[0] ? fmtEvery(tm.schedule[0].every_s) : "30s"}`);
+      tm.stats.insights += 1;
+    }, 900 * (svcs.length + 1) + 300);
+  }
+
+  updateTeammate(tid: string, d: Partial<TeammateDraft>): Teammate | null {
+    const t = this.fleet.find((x) => x.id === tid);
+    if (!t) return null;
+    if (d.name != null) t.name = d.name;
+    if (d.role != null) t.role = d.role;
+    if (d.color != null) t.avatar = { ...t.avatar, color: d.color };
+    if (d.avatar != null) t.avatar = { ...t.avatar, letters: d.avatar.slice(0, 2).toUpperCase() };
+    if (d.scope) { t.scope = d.scope.services.length ? d.scope.services : ["*"]; t.signals = d.scope.signals; t.handles_incidents = d.scope.incidents; }
+    if (d.autonomy) t.autonomy = d.autonomy;
+    if (d.schedule) t.schedule = d.schedule.map((j) => ({ ...j, last_run: null, next_run: now() + j.every_s }));
+    if (d.instructions != null) t.instructions = d.instructions;
+    this.act(tid, "updated", "Settings updated by operator");
+    return this.fleetStatus(t);
+  }
+  deleteTeammate(tid: string) {
+    this.fleet = this.fleet.filter((t) => t.id !== tid);
+    return { deleted: tid };
+  }
+  setPaused(tid: string, paused: boolean): Teammate | null {
+    const t = this.fleet.find((x) => x.id === tid);
+    if (!t) return null;
+    t.paused = paused;
+    this.act(tid, paused ? "paused" : "resumed", paused ? "Paused by operator: no new work will be picked up" : "Resumed by operator: back on duty");
+    return this.fleetStatus(t);
+  }
+  teammateActivity(tid: string): TeammateActivity[] { return (this.activity[tid] ?? []).slice().reverse().sort((a, b) => b.ts - a.ts); }
+  sendMessage(tid: string, text: string): ChatReply {
+    const tm = this.getTeammate(tid);
+    this.act(tid, "message", text);
+    if (!tm) return { reply: "Unknown ArcMate.", evidence: [], source: "builtin", ts: now() };
+    const ql = text.toLowerCase();
+    const mine = this.incidents.filter((i) => (i.owner?.id === tid || i.consulted.some((c) => c.id === tid)) && i.status !== "resolved");
+    let reply: string;
+    let evidence: string[] = [];
+    if (tm.paused) {
+      reply = "I'm paused, so I'm not picking up new work. Resume me when you want me back on duty.";
+    } else if (mine.length && /status|what|why|wrong|update|doing|incident|happen/.test(ql)) {
+      const i = mine[0];
+      const pend = i.actions.find((a) => a.status === "pending_approval");
+      reply = `I'm on ${i.id} (${i.title}). ${i.rca ? `Root cause: ${i.rca.root_cause} (confidence ${(i.rca.confidence * 100).toFixed(0)}%).` : "Still collecting evidence."} ${pend ? `This one is critical: ${pend.kind} on ${pend.svc} is ${pend.risk} risk, so I need your approval before I run it. Use the approval card on the right.` : "Nothing needs you; I'll verify recovery and report back."}`;
+      evidence = (i.rca?.evidence ?? []).slice(0, 3).map((e) => e.text);
+    } else if (/focus|watch|from now|always|never|ignore|prefer/.test(ql)) {
+      const t = this.fleet.find((x) => x.id === tid)!;
+      t.instructions = `${t.instructions}\n- ${text}`.trim();
+      this.act(tid, "updated", "Standing brief updated from chat");
+      reply = `Got it. I've added that to my standing brief and will apply it from the next check.`;
+    } else {
+      const svcs = this.overview().services.filter((s) => inScope(tm, s.name));
+      reply = `${svcs.every((s) => s.status === "ok") ? "All quiet in my scope." : "Heads up, not everything is healthy."} ${svcs.map((s) => `${s.name}: ${s.status === "ok" ? "healthy" : s.status}, p95 ${s.latency_p95_ms.toFixed(0)}ms, errors ${(s.error_rate * 100).toFixed(1)}%`).join("; ")}.`;
+      evidence = svcs.map((s) => `overview.services[${s.name}]`);
+    }
+    const ts = now() + 0.5;
+    this.act(tid, "reply", reply, mine[0]?.id, ts, { evidence });
+    return { reply, evidence, source: "builtin", ts };
+  }
+  assignment(iid: string) {
+    const i = this.incidents.find((x) => x.id === iid);
+    return i ? { owner: i.owner, consulted: i.consulted } : null;
   }
 
   // ---------- API surface ----------

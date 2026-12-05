@@ -50,6 +50,7 @@ export function normSeverity(v: unknown): Severity {
 
 export function normRisk(v: unknown): Risk {
   const s = str(v).toLowerCase();
+  if (s === "critical" || s === "crit") return "critical";
   if (s === "high") return "high";
   if (s === "medium" || s === "med") return "medium";
   return "low";
@@ -168,6 +169,7 @@ export function normIncident(i: Any): Incident {
     priority_score: num(i.priority_score ?? i.priority),
     rca: normRCA(i.rca ?? i.rca_json),
     phase: i.phase ? str(i.phase).toLowerCase() : undefined,
+    ...incidentOwners(i),
   };
 }
 
@@ -183,6 +185,8 @@ export function normAction(a: Any): Action {
     approved_by: a.approved_by ?? null,
     result: parseJSON(a.result ?? a.result_json, null),
     risk: normRisk(a.risk),
+    approval_required: a.approval_required == null ? undefined : Boolean(a.approval_required),
+    approval_reason: a.approval_reason ?? null,
   };
 }
 
@@ -249,3 +253,21 @@ export function normAsk(r: Any): AskResponse {
 
 export const isActive = (status: string) => !["resolved", "closed"].includes(status);
 export const needsApproval = (a: Action) => ["pending_approval", "proposed", "awaiting_approval", "pending"].includes(a.status);
+
+export interface TeammateRef { id: string; name: string; color?: string; letters?: string }
+const ref = (x: unknown): TeammateRef | null => {
+  if (x == null || x === "") return null;
+  if (typeof x !== "object") return { id: String(x), name: String(x) };
+  const o = x as Any;
+  const id = str(o.id ?? o.teammate_id ?? o.name);
+  if (!id) return null;
+  return { id, name: str(o.name, id), color: o.color, letters: typeof o.avatar === "string" ? o.avatar : undefined };
+};
+/** Incident ownership fields, in whatever shape the backend sends (incident fields or /assignment). */
+export function incidentOwners(i: Any): { owner: TeammateRef | null; consulted: TeammateRef[] } {
+  if (i.assignment && typeof i.assignment === "object" && !i.owner_teammate && !i.owner) i = { ...i.assignment, ...i, assignment: undefined };
+  const owner = ref(i.owner_teammate ?? i.owner ?? i.owner_id ?? i.teammate_id ?? null);
+  const c = i.consulted_teammates ?? i.consulted ?? i.consults ?? [];
+  const consulted = (Array.isArray(c) ? c : []).map(ref).filter((x): x is TeammateRef => !!x && x.id !== owner?.id);
+  return { owner, consulted };
+}

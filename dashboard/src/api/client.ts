@@ -2,8 +2,12 @@
 // back to the in-browser MockBackend. Components never know the difference.
 import { MockBackend } from "./mock";
 import {
-  normAction, normAsk, normIncident, normIncidentDetail, normKB, normMode, normOverview, normPoints, normTopology,
+  incidentOwners, normAction, normAsk, normIncident, normIncidentDetail, normKB, normMode, normOverview, normPoints, normTopology,
 } from "./normalize";
+import {
+  normActivity, normInsight, normTeammate, normTeammateDetail, summarize,
+  type ChatReply, type FleetSummary, type Insight, type Teammate, type TeammateActivity, type TeammateDetail, type TeammateDraft,
+} from "./teammates";
 import type {
   Action, AskResponse, Fault, Incident, IncidentDetail, KBEntry, Mode, Overview, Point, SentinelEvent, Topology,
 } from "./types";
@@ -105,7 +109,8 @@ async function run<T>(live: () => Promise<T>, fallback: (m: MockBackend) => T | 
   }
 }
 
-const post = (path: string, body: unknown) => http<any>(path, { method: "POST", body: JSON.stringify(body ?? {}) });
+const post = (path: string, body: unknown, timeoutMs = 4000) => http<any>(path, { method: "POST", body: JSON.stringify(body ?? {}) }, timeoutMs);
+const tpath = (id: string) => `/api/teammates/${encodeURIComponent(id)}`;
 
 export const api = {
   overview: (): Promise<Overview> => run(async () => normOverview(await http("/api/overview")), (m) => m.overview()),
@@ -149,6 +154,44 @@ export const api = {
       const r: any = await http(`/api/report/${encodeURIComponent(id)}`);
       return typeof r === "string" ? r : r?.markdown ?? r?.report ?? JSON.stringify(r, null, 2);
     }, (m) => m.report(id)),
+  // ---------- ArcMate fleet ----------
+  teammates: (): Promise<{ teammates: Teammate[]; summary: FleetSummary }> =>
+    run(async () => {
+      const r: any = await http("/api/teammates");
+      const list = (Array.isArray(r) ? r : r?.teammates ?? []).map(normTeammate);
+      const sum = r?.summary ?? (await http<any>("/api/fleet/summary").catch(() => null));
+      return { teammates: list, summary: summarize(list, sum) };
+    }, (m) => ({ teammates: m.listTeammates(), summary: m.fleetSummary() })),
+  teammate: (id: string, activity = 40): Promise<TeammateDetail | null> =>
+    run(async () => normTeammateDetail(await http(`${tpath(id)}?activity=${activity}`)), (m) => m.getTeammate(id)),
+  createTeammate: (d: TeammateDraft): Promise<Teammate> =>
+    run(async () => normTeammate(await post("/api/teammates", d)), (m) => m.createTeammate(d)),
+  patchTeammate: (id: string, d: Partial<TeammateDraft>): Promise<Teammate> =>
+    run(async () => normTeammate(await http(tpath(id), { method: "PATCH", body: JSON.stringify(d) })), (m) => m.updateTeammate(id, d)!),
+  deleteTeammate: (id: string) =>
+    run(() => http<any>(tpath(id), { method: "DELETE" }), (m) => m.deleteTeammate(id)),
+  pauseTeammate: (id: string, paused: boolean): Promise<Teammate> =>
+    run(async () => normTeammate(await post(`${tpath(id)}/${paused ? "pause" : "resume"}`, {})), (m) => m.setPaused(id, paused)!),
+  messageTeammate: (id: string, text: string): Promise<ChatReply> =>
+    run(async () => {
+      const r: any = await post(`${tpath(id)}/message`, { text }, 65000);
+      return { reply: String(r?.reply ?? r?.answer ?? ""), evidence: (r?.evidence ?? []).map((e: any) => (typeof e === "string" ? e : e?.text ?? JSON.stringify(e))), source: String(r?.source ?? "arcmate"), ts: Number(r?.ts ?? Date.now() / 1000) };
+    }, (m) => m.sendMessage(id, text)),
+  teammateActivity: (id: string, limit = 50): Promise<TeammateActivity[]> =>
+    run(async () => {
+      const r: any = await http(`${tpath(id)}/activity?limit=${limit}`);
+      return (Array.isArray(r) ? r : r?.activity ?? []).map(normActivity).sort((a: TeammateActivity, b: TeammateActivity) => b.ts - a.ts);
+    }, (m) => m.teammateActivity(id)),
+  insights: (teammate?: string): Promise<Insight[]> =>
+    run(async () => {
+      const r: any = await http(`/api/insights?limit=50${teammate ? `&teammate=${encodeURIComponent(teammate)}` : ""}`);
+      return (Array.isArray(r) ? r : r?.insights ?? []).map(normInsight);
+    }, () => []),
+  assignment: (iid: string): Promise<{ owner: Incident["owner"]; consulted: Incident["consulted"] } | null> =>
+    run(async () => {
+      try { return incidentOwners(await http(`/api/incidents/${encodeURIComponent(iid)}/assignment`)); }
+      catch (e) { if (e instanceof ApiError && e.status === 404) return null; throw e; }
+    }, (m) => m.assignment(iid)),
   ask: (question: string): Promise<AskResponse> =>
     run(async () => normAsk(await http("/api/ask", { method: "POST", body: JSON.stringify({ question }) }, 45000)), (m) => m.ask(question)),
 };
@@ -175,7 +218,7 @@ export function subscribeEvents(fn: (e: SentinelEvent) => void): () => void {
       } catch { /* ignore keepalives */ }
     };
     es.onmessage = handle();
-    for (const t of ["anomaly", "incident", "action", "timeline", "metric"]) es.addEventListener(t, handle(t) as EventListener);
+    for (const t of ["anomaly", "incident", "action", "timeline", "metric", "teammate", "insight", "activity"]) es.addEventListener(t, handle(t) as EventListener);
     es.onopen = () => { if (unsubMock) { unsubMock(); unsubMock = null; } };
     es.onerror = () => {
       es?.close();

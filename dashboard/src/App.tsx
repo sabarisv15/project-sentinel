@@ -5,9 +5,12 @@ import { IncidentDetail } from "./components/IncidentDetail";
 import { IncidentList, sortIncidents } from "./components/IncidentList";
 import { KnowledgeBase } from "./components/KnowledgeBase";
 import { useHashRoute } from "./lib/hooks";
-import { NewArcMatePage } from "./pages/NewArcMate";
 import { OverviewPage } from "./pages/Overview";
 import { AppProvider, useApp } from "./state";
+import { FleetProvider } from "./components/Fleet";
+import { TeammatesPage } from "./pages/Teammates";
+import { TeammatePage } from "./pages/TeammatePage";
+import { NewArcMatePage } from "./pages/NewArcMate";
 
 function IncidentsPage({ id }: { id?: string }) {
   const { incidents } = useApp();
@@ -49,7 +52,7 @@ function Routes() {
       <a href="#main" className="sr-only">Skip to content</a>
       <Header page={page} />
       <main id="main">
-        {page === "teammates" && arg === "new" ? <NewArcMatePage />
+        {page === "teammates" ? (arg === "new" ? <NewArcMatePage /> : arg ? <TeammatePage key={arg} id={arg} /> : <TeammatesPage />)
           : page === "incidents" ? <IncidentsPage id={arg} />
           : page === "kb" ? <KnowledgeBase />
           : page === "ask" ? <AskSentinel />
@@ -61,5 +64,5 @@ function Routes() {
 }
 
 export default function App() {
-  return <AppProvider><Routes /></AppProvider>;
+  return <AppProvider><FleetProvider><Routes /></FleetProvider></AppProvider>;
 }
