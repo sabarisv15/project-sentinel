@@ -1,0 +1,207 @@
+# Sentinel architecture
+
+## Components
+
+```mermaid
+flowchart LR
+  subgraph Demo["Demo system (services/)"]
+    GW[gateway :8101] --> OR[orders :8102]
+    OR --> PA[payments :8103]
+    OR --> IN[inventory :8104]
+    PA --> DB[(dbproxy :8105<br/>connection pool)]
+    LG[loadgen] --> GW
+    CH[chaos :8100] -. faults .-> GW & OR & PA & IN & DB
+  end
+
+  subgraph Sentinel["Sentinel (sentinel/)"]
+    CO[collector<br/>2 s scrape + log tail] --> ST[(SQLite store<br/>var/sentinel.db, WAL)]
+    ST --> DE[detect<br/>EWMA, MAD z, seasonality, trend forecast]
+    DE --> CR[correlate<br/>time window + topology]
+    CR --> AG
+    subgraph AG[Agents]
+      MO[Monitor] --> IV[Investigator<br/>LLM RCA + rule fallback]
+      IV --> RE[Remediator<br/>runbooks + risk]
+      RE --> PO{Policy engine<br/>mode, risk, rate limit,<br/>blast radius, kill switch}
+      PO -->|low risk / approved| EX[Executor]
+      PO -->|medium/high| AP[[Approval queue]]
+      EX --> VE[Verifier]
+      VE --> RP[Reporter<br/>postmortem + KB]
+    end
+    LLM[(LLM endpoint<br/>Anthropic Messages API)] <-.-> IV
+    API[FastAPI :8000<br/>REST + SSE] --- ST
+  end
+
+  Demo -- /health /metrics logs --> CO
+  EX -- restart / scale / rollback / isolate --> SUP[supervisor :8090<br/>or Cloud Run API]
+  SUP --> Demo
+  UI[React dashboard] <-- REST + SSE --> API
+  AP <-- approve / reject --> UI
+```
+
+| Component | Responsibility | File |
+|---|---|---|
+| Demo services | A realistic 5-service call graph with Prometheus metrics, JSON logs and versioned deploy configs | `services/` |
+| Chaos injector | 8 fault types. Timed faults expire on their own; `crash` and `bad_deploy` persist until they are remediated | `services/chaos.py` |
+| Supervisor | Starts and stops local processes, and provides the restart, scale, rollback and isolate primitives | `sentinel/supervisor.py` |
+| Collector | Scrapes health and metrics every 2 s and follows the logs | `sentinel/collector.py` |
+| Store | SQLite in WAL mode (tables: metrics, logs, events, incidents, actions, timeline, kb) | `sentinel/store.py` |
+| Detector | Statistical anomaly detection and predictive time-to-threshold | `sentinel/detect.py` |
+| Correlator | Groups anomalies into incidents using the dependency graph, and scores severity and priority | `sentinel/correlate.py` |
+| Agents | Monitor, Investigator, Remediator, Verifier and Reporter | `sentinel/agents/` |
+| Policy | Modes, risk gates, rate limits, blast radius, dry run and kill switch | `sentinel/policy.yaml` |
+| Executor | `LocalExecutor` (supervisor) and `CloudRunExecutor` (revisions, max-instances, traffic split) | `sentinel/executor.py` |
+| API | REST and SSE on :8000. It also serves the dashboard | `sentinel/api.py` |
+| Dashboard | Vite, React and TypeScript, with a mock mode when the API is absent | `dashboard/` |
+| ArcMate backend (optional) | `SENTINEL_AGENT_BACKEND=arcmate` opens one ArcMate multi-agent session per incident. It investigates only through `sentinelctl` | `sentinel/agents/arcmate_backend.py`, `sentinel/cli.py`, `arcmate/` |
+| Eval | Ground-truth scenarios, scorer, grounding judge and LLM-vs-fallback replay | `eval/` |
+
+## ArcMate investigation backend (optional)
+
+The built-in agents are the default. With `SENTINEL_AGENT_BACKEND=arcmate`, the Investigator gives the incident
+to ArcMate, a multi-agent coworker built during the event on top of the owner's pre-existing arc-harness
+engine (disclosed in [DISCLOSURE.md](DISCLOSURE.md)). ArcMate can reach Sentinel only through the
+`sentinelctl` CLI, and every action it proposes still goes through Sentinel's policy engine.
+
+```mermaid
+flowchart LR
+  INC[Incident opened] --> BE[arcmate_backend.py]
+  BE -->|HTTP: one session per incident<br/>brief + sentinel-oncall skill| AM[ArcMate serve]
+  AM --> ROOT[root agent]
+  ROOT --> H1[logs analyst]
+  ROOT --> H2[metrics analyst]
+  ROOT --> H3[dependency / deploy analyst]
+  H1 & H2 & H3 -->|sandboxed bash, restricted to| CLI[sentinelctl<br/>context, metrics, logs, topology,<br/>kb search, rca submit, action propose, verify]
+  CLI --> API[Sentinel API]
+  API --> POL{Policy engine}
+  BE -.timeout / error.-> FB[built-in agents + rule fallback]
+  AM -->|progress| TL[incident timeline]
+```
+
+## Data flow
+
+```mermaid
+sequenceDiagram
+  participant S as Services
+  participant C as Collector
+  participant DB as SQLite
+  participant D as Detector/Correlator
+  participant I as Investigator
+  participant L as LLM
+  participant P as Policy
+  participant E as Executor
+  participant V as Verifier
+  participant U as Dashboard/human
+  loop every 2 s
+    C->>S: GET /health, /metrics; tail logs
+    C->>DB: metrics, logs, events
+  end
+  D->>DB: read recent windows
+  D->>DB: incident (severity, priority)
+  D-->>U: SSE incident
+  I->>DB: build context (anomalies, metric excerpts, top log lines, deploy events, topology, similar KB entries)
+  I->>L: strict-JSON RCA request (logs fenced as data)
+  L-->>I: RCA JSON (validated, retried once, rule fallback otherwise)
+  I->>DB: rca_json + timeline
+  I->>P: proposed action (runbook, risk, rollback plan)
+  alt low risk and autonomous mode
+    P->>E: execute
+  else medium/high risk or assist mode
+    P-->>U: pending_approval
+    U->>P: approve / reject
+    P->>E: execute if approved
+  end
+  E->>S: restart / rollback / scale / isolate
+  V->>DB: watch health for N s
+  V->>DB: succeeded or failed (+ alternative)
+  V-->>U: SSE action/timeline
+```
+
+## Self-healing loop
+
+```mermaid
+stateDiagram-v2
+  [*] --> Observe
+  Observe --> Detect: anomaly score above threshold, or forecast breach
+  Detect --> Correlate
+  Correlate --> Investigate: incident opened
+  Investigate --> Plan: RCA with evidence
+  Plan --> Gate
+  Gate --> Execute: low risk (autonomous mode)
+  Gate --> AwaitApproval: medium / high risk
+  AwaitApproval --> Execute: approved
+  AwaitApproval --> Escalate: rejected / timeout
+  Gate --> Blocked: kill switch, rate limit, blast radius, observe mode
+  Execute --> Verify
+  Verify --> Resolve: healthy for N s
+  Verify --> Plan: still failing (next runbook alternative)
+  Resolve --> Learn: postmortem + KB entry
+  Learn --> Observe
+  Escalate --> Observe
+  Blocked --> Escalate
+```
+
+## Cloud deployment
+
+```mermaid
+flowchart TB
+  dev[git push main] --> build[Cloud Build / docker build<br/>deploy/Dockerfile]
+  build --> ar[(Artifact Registry)]
+  ar --> cr[Cloud Run service: sentinel<br/>all-in-one container]
+  subgraph cr_inner[Container]
+    sup[supervisor] --> svcs[5 demo services + chaos + loadgen]
+    sup --> sen[collector + agents + API :8080]
+  end
+  cr --- cr_inner
+  user[Judge / operator browser] -->|HTTPS| cr
+  sen -->|Anthropic Messages API| llm[(LLM endpoint)]
+  sen -->|CloudRunExecutor: revisions, traffic, max-instances| crapi[Cloud Run Admin API]
+  sen --> logs[Cloud Logging stdout]
+```
+
+- One all-in-one container (`deploy/Dockerfile`) runs everything under the supervisor, so the demo works the
+  same in the cloud and on a laptop. `deploy/deploy.sh` builds it and deploys it to Cloud Run.
+- In the cloud, Sentinel can manage real Cloud Run services through `CloudRunExecutor`. Rollback moves traffic
+  to the previous revision, scale changes max-instances, and restart deploys a new revision.
+
+## Reliability
+
+| Risk | Mitigation |
+|---|---|
+| The LLM is slow, down, or returns invalid JSON | Pydantic validation, one retry, then a deterministic rule-based RCA. The demo never depends on the LLM |
+| The LLM proposes something dangerous | It can only pick from a fixed runbook catalogue. The policy engine gates by risk, and medium/high risk needs a human. Rate limit of 3 actions per service per 10 min, a blast-radius check and a kill switch |
+| Prompt injection through logs | Log lines are passed as quoted data inside a fenced block, and the system prompt says they are never instructions. Output is schema-checked. The eval includes an injection probe |
+| An action makes things worse | A rollback plan is recorded before every action. The Verifier checks health after the action and proposes the next alternative or escalates |
+| Alert storms | Correlation merges anomalies on connected services into one incident |
+| A Sentinel process crashes | The supervisor restarts its own components. State lives in SQLite (WAL), so it survives restarts |
+| Collector lag | Scraping is pull-based with timeouts. A missed scrape is recorded as an availability signal, not as a gap |
+
+## Scalability
+
+- The collector, detector and agents are separate loops that only talk through the store, so each can be
+  scaled or sharded by service on its own.
+- SQLite is right for a single-node demo. The store interface (`sentinel/store.py`) is small enough to move to
+  Postgres or Cloud SQL, with metrics in Prometheus or Cloud Monitoring, for a fleet.
+- Detection costs O(1) per sample (EWMA and rolling MAD). The LLM is called only once per incident, not per
+  sample, so model cost grows with the number of incidents, not with the volume of traffic.
+- Cloud Run scales the HTTP front end. Agent work is driven by incidents and is small.
+
+## Cost decisions
+
+| Decision | Why |
+|---|---|
+| Statistical detection, not an LLM, on the hot path | Near-zero cost, and it runs within milliseconds every 2 s |
+| LLM only for RCA and reports, once per incident | A few thousand tokens per incident. A fast, low-cost model (Qwen 3.8 Flash) is enough |
+| Bounded context (top-N log lines, summarised metric windows) | Caps the number of tokens per call and keeps latency predictable |
+| Rule-based fallback | No hard dependency on a paid API, and free when the LLM is disabled |
+| Single Cloud Run container, min-instances 0 to 1 | Pay per use for a demo. Set min-instances to 1 for always-on monitoring |
+| SQLite | Zero ops cost. Move to a managed database only when needed |
+
+## Failure handling inside Sentinel
+
+- Every external call (scrape, LLM, executor) has a timeout and returns a structured `{ok, detail}`. Failures
+  are logged to the timeline instead of crashing a loop.
+- Executor calls are idempotent, so retrying is safe.
+- In `observe` mode Sentinel never acts. In `assist` mode every action needs approval. The kill switch blocks
+  all execution immediately, and blocked actions are recorded with the reason.
+- Escalation: if verification fails and no alternative remains, the incident stays open, an `escalated`
+  timeline entry is written, and the dashboard highlights it.
