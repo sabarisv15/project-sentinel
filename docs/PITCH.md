@@ -26,7 +26,9 @@ ask it to write a postmortem, or hire a new ArcMate in about 20 seconds.
    chaos), a kill switch, and a prompt-injection defence. Add the grounding judge numbers.
 6. Results: the table from eval/RESULTS.md (MTTD, MTTR, RCA accuracy, correct actions, 0 unsafe actions,
    false-positive rate, routing accuracy, LLM vs fallback), and the ArcMate vs built-in comparison from
-   docs/AI.md. Read the failures out loud.
+   docs/AI.md. Read the failures out loud. Final local run: 11/14 passed, MTTD 5.7 s, MTTR 27.0 s, RCA 92%,
+   routing 100%, 0 unsafe actions; false positives on 1 of 2 negative controls (fixed after the run in PR #39).
+   Cloud Run (ArcMate): db_pool healed in 86 s, bad_deploy/orders in 112 s, a new ArcMate on duty in 20 s.
 7. Cloud and scale: the Cloud Run all-in-one container running the ArcMate backend, CloudRunExecutor (real
    revision rollback on `sentinel-demo-app`), and the cost decisions (statistics on the hot path, the LLM
    once per incident for the built-in agents, spend caps for ArcMate).

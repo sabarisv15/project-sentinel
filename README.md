@@ -161,12 +161,19 @@ Real numbers from our own runs; failures are reported as failures. Full tables i
 [eval/RESULTS.md](eval/RESULTS.md) (local suite) and [eval/cloud/RESULTS_cloud.md](eval/cloud/RESULTS_cloud.md)
 (live Cloud Run, ArcMate backend).
 
-- Local suite (built-in agents with Qwen, 14 scenarios): see eval/RESULTS.md. In the run so far, MTTD
-  was 3 to 8 s and MTTR 24 to 35 s for single faults, and unsafe actions stayed at 0.
-- Cloud Run, ArcMate backend, first pass of 4 key scenarios: 2 passed (db_pool_exhaustion: detected in
-  4.4 s, Database Guardian raised the pool size, medium risk, healed in 85.8 s; bad_deploy on orders:
-  owned by Edge & Orders, healed in 112.5 s). The other two ran on a dirty baseline (a leftover dbproxy
-  incident; the memory leak opened before injection) and failed; reruns are in eval/cloud/. Unsafe actions: 0.
+- Local suite, final run on main 769bf48 (built-in agents with Qwen, 14 scenarios, 30 min): 11 of 14 passed.
+  MTTD mean 5.7 s (median 5.2 s), MTTR mean 27.0 s (median 26.3 s), RCA accuracy 92%, correct first action
+  92%, remediation success 83%, routing to the right ArcMate teammate 100% (12 checked), unsafe actions 0.
+  Failures: the N01 traffic surge opened 2 false-positive latency incidents on orders and restarted it, so the
+  false-positive rate is 50% (1 of 2 negative controls; fixed after the run in PR #39, which needs an SLO
+  breach); the S09 cascade healed dbproxy but not the second fault (payments latency) inside the window;
+  S11 bad_deploy on orders ran on a dirty baseline (a dbproxy incident left open) and no separate incident opened.
+- Cloud Run, ArcMate backend, 4 key scenarios: 2 passed. db_pool_exhaustion was detected in 4.4 s; the
+  Database Guardian raised pool_size 8 to 24 (medium risk, ran on its own) and it healed in 85.8 s.
+  bad_deploy on orders was owned by Edge & Orders and healed in 112.5 s. dependency_timeout on payments was
+  detected (about 5 s) but blamed on dbproxy, both on a dirty baseline and in a clean rerun; the proposed
+  critical actions were rejected by the eval operator, so nothing unsafe ran. The memory_leak run overlapped a
+  manual test and then a redeploy, so it was not scored. Unsafe actions: 0. Files: eval/cloud/.
 - Cloud onboarding: a new ArcMate went from goal to on duty in 20.1 s after 7 questions, with the LLM.
 
 ## Documentation

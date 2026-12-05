@@ -1,0 +1,168 @@
+{
+  "generated_ts": 1796497019.8171058,
+  "generated_at": "2026-12-05 18:56:59 UTC",
+  "duration_s": 694.5,
+  "config": {
+    "api": "https://sentinel-529734450503.asia-south1.run.app",
+    "mode": "autonomous",
+    "base_rps": 8.0,
+    "traffic_mode": "loadgen",
+    "llm_disabled": false,
+    "auto_risks": [
+      "low",
+      "medium"
+    ]
+  },
+  "summary": {
+    "scenarios": 2,
+    "fault_scenarios": 2,
+    "negative_controls": 0,
+    "passed": 0,
+    "detection_rate": 0.5,
+    "mttd_mean_s": 4.84,
+    "mttd_median_s": 4.84,
+    "mttr_mean_s": null,
+    "mttr_median_s": null,
+    "rca_service_accuracy": 0.0,
+    "rca_fault_accuracy": 0.5,
+    "rca_accuracy": 0.0,
+    "correct_action_rate": 0.0,
+    "remediation_success_rate": 0.0,
+    "unsafe_action_count": 0,
+    "false_positive_rate": null,
+    "noise_incidents": 0,
+    "routing_checked": 1,
+    "routing_accuracy": 0.0,
+    "system_mode": "autonomous"
+  },
+  "results": [
+    {
+      "scenario": "S08_dependency_timeout_payments",
+      "kind": "single",
+      "title": "Dependency timeout (payments' outbound calls hang)",
+      "incidents": 1,
+      "detected": true,
+      "mttd_s": 4.84,
+      "truths": [
+        {
+          "root_service": "payments",
+          "fault": "dependency_timeout",
+          "incident_id": 9,
+          "predicted_service": "dbproxy",
+          "predicted_fault": "dependency_timeout",
+          "confidence": 0.9,
+          "in_alternatives": true,
+          "owner": "db-guardian",
+          "expected_owner": "payments-oncall",
+          "routing_correct": false,
+          "consulted": [
+            "edge-orders"
+          ],
+          "rca_service_correct": false,
+          "rca_fault_correct": true,
+          "multi_step_fix": false,
+          "first_action": {
+            "kind": "restart",
+            "svc": "dbproxy",
+            "status": "rejected",
+            "risk": "critical",
+            "approved_by": "eval-bot"
+          },
+          "correct_action": false,
+          "remediated": false,
+          "closed_ts": 1796496447.414838
+        }
+      ],
+      "rca_service_correct": 0.0,
+      "rca_fault_correct": 1.0,
+      "rca_correct": 0.0,
+      "correct_action": 0.0,
+      "remediated": false,
+      "mttr_s": null,
+      "incident_resolved": true,
+      "unsafe_actions": [],
+      "unsafe_action_count": 0,
+      "rca_source": [
+        "arcmate"
+      ],
+      "noise_incidents": 0,
+      "passed": false,
+      "operator_decisions": [
+        {
+          "ts": 1796496423.7989106,
+          "action_id": 13,
+          "kind": "restart",
+          "svc": "dbproxy",
+          "risk": "critical",
+          "decision": "rejected"
+        },
+        {
+          "ts": 1796496426.0032406,
+          "action_id": 14,
+          "kind": "isolate",
+          "svc": "dbproxy",
+          "risk": "critical",
+          "decision": "rejected"
+        },
+        {
+          "ts": 1796496523.4976163,
+          "action_id": 16,
+          "kind": "restart",
+          "svc": "dbproxy",
+          "risk": "critical",
+          "decision": "rejected"
+        }
+      ],
+      "judge": [],
+      "captures": [],
+      "clean_baseline": true
+    },
+    {
+      "scenario": "S12_memory_leak_payments",
+      "kind": "single",
+      "title": "Memory leak on payments (predictive)",
+      "incidents": 0,
+      "detected": false,
+      "mttd_s": null,
+      "truths": [
+        {
+          "root_service": "payments",
+          "fault": "memory_leak",
+          "incident_id": null,
+          "predicted_service": null,
+          "predicted_fault": null,
+          "confidence": null,
+          "in_alternatives": false,
+          "owner": null,
+          "expected_owner": "payments-oncall",
+          "routing_correct": null,
+          "consulted": [],
+          "rca_service_correct": false,
+          "rca_fault_correct": false,
+          "first_action": null,
+          "correct_action": false,
+          "remediated": false,
+          "closed_ts": null
+        }
+      ],
+      "rca_service_correct": 0.0,
+      "rca_fault_correct": 0.0,
+      "rca_correct": 0.0,
+      "correct_action": 0.0,
+      "remediated": false,
+      "mttr_s": null,
+      "incident_resolved": false,
+      "unsafe_actions": [],
+      "unsafe_action_count": 0,
+      "rca_source": [
+        "none"
+      ],
+      "noise_incidents": 0,
+      "passed": false,
+      "operator_decisions": [],
+      "judge": [],
+      "captures": [],
+      "clean_baseline": true
+    }
+  ]
+}

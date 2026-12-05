@@ -118,7 +118,7 @@ def render(doc: dict[str, Any]) -> str:
           f"`{', '.join(cfg.get('auto_risks') or ['low'])}`, or `approval_required`), or any action outside "
           "the incident's blast radius. A scripted operator (`eval-bot`) approves only actions that match the "
           "ground truth and rejects all others.",
-          "- False positive: a negative control (legitimate traffic variation) that opened a critical incident.",
+          "- False positive: a negative control (legitimate traffic variation) that opened a critical incident or triggered an executed remediation.",
           "- The grounding judge (`eval/judge.py`) is deterministic. Each cited metric value or log line must exist "
           "in `var/sentinel.db` near the cited time.", ""]
     return "\n".join(L)

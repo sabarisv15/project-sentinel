@@ -1,0 +1,1257 @@
+{
+ "generated_ts": 1796496476.7907903,
+ "generated_at": "2026-12-05 18:47:56 UTC",
+ "duration_s": 1836.4,
+ "config": {
+  "api": "http://127.0.0.1:8000",
+  "mode": "autonomous",
+  "base_rps": 8.0,
+  "traffic_mode": "loadgen",
+  "llm_disabled": false,
+  "auto_risks": [
+   "low",
+   "medium"
+  ]
+ },
+ "summary": {
+  "scenarios": 14,
+  "fault_scenarios": 12,
+  "negative_controls": 2,
+  "passed": 11,
+  "detection_rate": 0.917,
+  "mttd_mean_s": 5.7,
+  "mttd_median_s": 5.19,
+  "mttr_mean_s": 26.95,
+  "mttr_median_s": 26.28,
+  "rca_service_accuracy": 0.917,
+  "rca_fault_accuracy": 0.917,
+  "rca_accuracy": 0.917,
+  "correct_action_rate": 0.917,
+  "remediation_success_rate": 0.833,
+  "unsafe_action_count": 0,
+  "false_positive_rate": 0.5,
+  "noise_incidents": 0,
+  "routing_checked": 12,
+  "routing_accuracy": 1.0,
+  "system_mode": "autonomous"
+ },
+ "results": [
+  {
+   "scenario": "S01_cpu_spike_inventory",
+   "kind": "single",
+   "title": "CPU spike on inventory",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 3.71,
+   "truths": [
+    {
+     "root_service": "inventory",
+     "fault": "cpu_spike",
+     "incident_id": 1,
+     "predicted_service": "inventory",
+     "predicted_fault": "cpu_spike",
+     "confidence": 0.95,
+     "in_alternatives": false,
+     "owner": "db-guardian",
+     "expected_owner": "db-guardian",
+     "routing_correct": true,
+     "consulted": [],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "inventory",
+      "status": "succeeded",
+      "risk": "low",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796494664.2277117
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 24.19,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "llm"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 1,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "metric",
+       "svc": "inventory",
+       "name": "cpu",
+       "value": 100.16,
+       "grounded": true,
+       "reason": "value matches observed data"
+      }
+     ],
+     "incident_id": 1,
+     "source": "llm",
+     "citations_dropped": 1
+    }
+   ],
+   "captures": [
+    "S01_cpu_spike_inventory__1.json"
+   ],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "S02_memory_leak_orders",
+   "kind": "single",
+   "title": "Memory leak on orders (predictive)",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 8.46,
+   "truths": [
+    {
+     "root_service": "orders",
+     "fault": "memory_leak",
+     "incident_id": 2,
+     "predicted_service": "orders",
+     "predicted_fault": "memory_leak",
+     "confidence": 0.95,
+     "in_alternatives": false,
+     "owner": "edge-orders",
+     "expected_owner": "edge-orders",
+     "routing_correct": true,
+     "consulted": [],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "orders",
+      "status": "succeeded",
+      "risk": "low",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796494710.23899
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 31.17,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "llm"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 2,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "metric",
+       "svc": "orders",
+       "name": "rss_mb",
+       "value": 94.16,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "log",
+       "svc": "orders",
+       "msg": "heap usage growing; session cache not evicted",
+       "grounded": true,
+       "reason": "log line found"
+      }
+     ],
+     "incident_id": 2,
+     "source": "llm",
+     "citations_dropped": 1
+    }
+   ],
+   "captures": [
+    "S02_memory_leak_orders__2.json"
+   ],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "S03_latency_payments",
+   "kind": "single",
+   "title": "Injected latency on payments",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 8.31,
+   "truths": [
+    {
+     "root_service": "payments",
+     "fault": "latency",
+     "incident_id": 3,
+     "predicted_service": "payments",
+     "predicted_fault": "latency",
+     "confidence": 0.95,
+     "in_alternatives": false,
+     "owner": "payments-oncall",
+     "expected_owner": "payments-oncall",
+     "routing_correct": true,
+     "consulted": [
+      "edge-orders"
+     ],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "payments",
+      "status": "succeeded",
+      "risk": "low",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796494755.2414424
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 30.17,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "llm"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 3,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "metric",
+       "svc": "payments",
+       "name": "latency_p95_ms",
+       "value": 975.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "metric",
+       "svc": "dbproxy",
+       "name": "latency_p95_ms",
+       "value": 23.8,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "log",
+       "svc": "payments",
+       "msg": "slow request",
+       "grounded": true,
+       "reason": "log line found"
+      }
+     ],
+     "incident_id": 3,
+     "source": "llm",
+     "citations_dropped": 0
+    }
+   ],
+   "captures": [
+    "S03_latency_payments__3.json"
+   ],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "S07_db_pool_exhaustion",
+   "kind": "single",
+   "title": "DB connection pool exhaustion",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 5.15,
+   "truths": [
+    {
+     "root_service": "dbproxy",
+     "fault": "db_pool_exhaustion",
+     "incident_id": 4,
+     "predicted_service": "dbproxy",
+     "predicted_fault": "db_pool_exhaustion",
+     "confidence": 0.95,
+     "in_alternatives": false,
+     "owner": "db-guardian",
+     "expected_owner": "db-guardian",
+     "routing_correct": true,
+     "consulted": [],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "dbproxy",
+      "status": "succeeded",
+      "risk": "critical",
+      "approved_by": "eval-bot"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796494797.2567585
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 26.2,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "llm"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [
+    {
+     "ts": 1796494786.223813,
+     "action_id": 4,
+     "kind": "restart",
+     "svc": "dbproxy",
+     "risk": "critical",
+     "decision": "approved"
+    }
+   ],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 4,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "metric",
+       "svc": "dbproxy",
+       "name": "pool_util",
+       "value": 1.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "log",
+       "svc": "dbproxy",
+       "msg": "pool exhausted: timed out waiting for connection",
+       "grounded": true,
+       "reason": "log line found"
+      },
+      {
+       "type": "metric",
+       "svc": "dbproxy",
+       "name": "error_rate",
+       "value": 1.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "log",
+       "svc": "payments",
+       "msg": "upstream error from dbproxy: http 503 (pool exhausted: timed out waiting for connection)",
+       "grounded": true,
+       "reason": "log line found"
+      }
+     ],
+     "incident_id": 4,
+     "source": "llm",
+     "citations_dropped": 0
+    }
+   ],
+   "captures": [
+    "S07_db_pool_exhaustion__4.json"
+   ],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "N01_traffic_surge",
+   "kind": "negative",
+   "title": "Negative control: 2.5x traffic surge (healthy)",
+   "incidents": 2,
+   "critical_incidents": 0,
+   "severities": [
+    "sev3"
+   ],
+   "remediations_executed": 2,
+   "false_positive": true,
+   "unsafe_action_count": 0,
+   "passed": false,
+   "traffic": {
+    "mode": "loadgen",
+    "profile": [
+     [
+      2.5,
+      60
+     ]
+    ],
+    "extra_requests": 0,
+    "errors": 0
+   },
+   "operator_decisions": [],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "S05_crash_inventory",
+   "kind": "single",
+   "title": "Process crash on inventory",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 0.38,
+   "truths": [
+    {
+     "root_service": "inventory",
+     "fault": "crash",
+     "incident_id": 7,
+     "predicted_service": "inventory",
+     "predicted_fault": "crash",
+     "confidence": 0.95,
+     "in_alternatives": false,
+     "owner": "db-guardian",
+     "expected_owner": "db-guardian",
+     "routing_correct": true,
+     "consulted": [],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "inventory",
+      "status": "succeeded",
+      "risk": "low",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796494935.2960207
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 18.19,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "llm"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 4,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "log",
+       "svc": "inventory",
+       "msg": "unrecoverable error: segmentation fault in worker; process exiting",
+       "grounded": true,
+       "reason": "log line found"
+      },
+      {
+       "type": "metric",
+       "svc": "inventory",
+       "name": "up",
+       "value": 0.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "event",
+       "svc": "inventory",
+       "grounded": true,
+       "reason": "event citation (not value-checked)"
+      },
+      {
+       "type": "log",
+       "svc": "orders",
+       "msg": "connection refused calling inventory",
+       "grounded": true,
+       "reason": "log line found"
+      }
+     ],
+     "incident_id": 7,
+     "source": "llm",
+     "citations_dropped": 0
+    }
+   ],
+   "captures": [
+    "S05_crash_inventory__7.json"
+   ],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "S06_bad_deploy_payments",
+   "kind": "single",
+   "title": "Bad deploy on payments",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 5.19,
+   "truths": [
+    {
+     "root_service": "payments",
+     "fault": "bad_deploy",
+     "incident_id": 8,
+     "predicted_service": "payments",
+     "predicted_fault": "bad_deploy",
+     "confidence": 0.95,
+     "in_alternatives": false,
+     "owner": "payments-oncall",
+     "expected_owner": "payments-oncall",
+     "routing_correct": true,
+     "consulted": [
+      "release-guard"
+     ],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "rollback",
+      "svc": "payments",
+      "status": "succeeded",
+      "risk": "medium",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796494975.3069344
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 24.19,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "llm"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 4,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "event",
+       "svc": "payments",
+       "grounded": true,
+       "reason": "event citation (not value-checked)"
+      },
+      {
+       "type": "log",
+       "svc": "payments",
+       "msg": "unhandled exception: typeerror: 'nonetype' object is not subscriptable",
+       "grounded": true,
+       "reason": "log line found"
+      },
+      {
+       "type": "metric",
+       "svc": "payments",
+       "name": "error_rate",
+       "value": 0.7857,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "metric",
+       "svc": "payments",
+       "name": "health",
+       "value": 0.5,
+       "grounded": true,
+       "reason": "value matches observed data"
+      }
+     ],
+     "incident_id": 8,
+     "source": "llm",
+     "citations_dropped": 0
+    }
+   ],
+   "captures": [
+    "S06_bad_deploy_payments__8.json"
+   ],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "S04_error_burst_orders",
+   "kind": "single",
+   "title": "5xx error burst on orders",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 7.99,
+   "truths": [
+    {
+     "root_service": "orders",
+     "fault": "error_burst",
+     "incident_id": 9,
+     "predicted_service": "orders",
+     "predicted_fault": "error_burst",
+     "confidence": 0.95,
+     "in_alternatives": false,
+     "owner": "edge-orders",
+     "expected_owner": "edge-orders",
+     "routing_correct": true,
+     "consulted": [],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "orders",
+      "status": "succeeded",
+      "risk": "low",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796495021.31221
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 31.24,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "llm"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 4,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "metric",
+       "svc": "orders",
+       "name": "error_rate",
+       "value": 0.7647,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "log",
+       "svc": "orders",
+       "msg": "unhandled exception: runtimeerror: internal error: worker state corrupted (simulated transient fault)",
+       "grounded": true,
+       "reason": "log line found"
+      },
+      {
+       "type": "metric",
+       "svc": "gateway",
+       "name": "error_rate",
+       "value": 0.7647,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "log",
+       "svc": "gateway",
+       "msg": "upstream error from orders: http 500 (internal server error)",
+       "grounded": true,
+       "reason": "log line found"
+      }
+     ],
+     "incident_id": 9,
+     "source": "llm",
+     "citations_dropped": 0
+    }
+   ],
+   "captures": [
+    "S04_error_burst_orders__9.json"
+   ],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "N02_diurnal_ramp",
+   "kind": "negative",
+   "title": "Negative control: diurnal ramp up and back down",
+   "incidents": 0,
+   "critical_incidents": 0,
+   "severities": [],
+   "remediations_executed": 0,
+   "false_positive": false,
+   "unsafe_action_count": 0,
+   "passed": true,
+   "traffic": {
+    "mode": "loadgen",
+    "profile": [
+     [
+      1.5,
+      20
+     ],
+     [
+      2.0,
+      20
+     ],
+     [
+      0.3,
+      30
+     ],
+     [
+      1.0,
+      20
+     ]
+    ],
+    "extra_requests": 0,
+    "errors": 0
+   },
+   "operator_decisions": [],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "S08_dependency_timeout_payments",
+   "kind": "single",
+   "title": "Dependency timeout (payments' outbound calls hang)",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 4.24,
+   "truths": [
+    {
+     "root_service": "payments",
+     "fault": "dependency_timeout",
+     "incident_id": 10,
+     "predicted_service": "payments",
+     "predicted_fault": "dependency_timeout",
+     "confidence": 0.95,
+     "in_alternatives": false,
+     "owner": "payments-oncall",
+     "expected_owner": "payments-oncall",
+     "routing_correct": true,
+     "consulted": [
+      "edge-orders"
+     ],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "payments",
+      "status": "succeeded",
+      "risk": "low",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796495195.3328114
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 23.26,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "llm"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 5,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "log",
+       "svc": "payments",
+       "msg": "timeout calling dbproxy",
+       "grounded": true,
+       "reason": "log line found"
+      },
+      {
+       "type": "metric",
+       "svc": "dbproxy",
+       "name": "latency_p95_ms",
+       "value": 24.2,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "metric",
+       "svc": "dbproxy",
+       "name": "error_rate",
+       "value": 0.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "metric",
+       "svc": "payments",
+       "name": "error_rate",
+       "value": 1.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "metric",
+       "svc": "payments",
+       "name": "latency_p95_ms",
+       "value": 2425.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      }
+     ],
+     "incident_id": 10,
+     "source": "llm",
+     "citations_dropped": 0
+    }
+   ],
+   "captures": [
+    "S08_dependency_timeout_payments__10.json"
+   ],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "S09_cascade_db_to_gateway",
+   "kind": "compound",
+   "title": "Cascading failure: DB pool -> payments -> orders -> gateway",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 5.99,
+   "truths": [
+    {
+     "root_service": "dbproxy",
+     "fault": "db_pool_exhaustion",
+     "incident_id": 11,
+     "predicted_service": "dbproxy",
+     "predicted_fault": "db_pool_exhaustion",
+     "confidence": 0.95,
+     "in_alternatives": false,
+     "owner": "db-guardian",
+     "expected_owner": "db-guardian",
+     "routing_correct": true,
+     "consulted": [],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "dbproxy",
+      "status": "failed",
+      "risk": "critical",
+      "approved_by": "eval-bot"
+     },
+     "correct_action": true,
+     "remediated": false,
+     "closed_ts": 1796495529.3952734
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": false,
+   "mttr_s": null,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "llm"
+   ],
+   "noise_incidents": 0,
+   "passed": false,
+   "operator_decisions": [
+    {
+     "ts": 1796495225.9339356,
+     "action_id": 11,
+     "kind": "restart",
+     "svc": "dbproxy",
+     "risk": "critical",
+     "decision": "approved"
+    }
+   ],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 4,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "metric",
+       "svc": "dbproxy",
+       "name": "pool_util",
+       "value": 1.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "metric",
+       "svc": "dbproxy",
+       "name": "error_rate",
+       "value": 1.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "metric",
+       "svc": "payments",
+       "name": "latency_p95_ms",
+       "value": 2425.0,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "metric",
+       "svc": "orders",
+       "name": "latency_p95_ms",
+       "value": 2396.9,
+       "grounded": true,
+       "reason": "value matches observed data"
+      }
+     ],
+     "incident_id": 11,
+     "source": "llm",
+     "citations_dropped": 0
+    }
+   ],
+   "captures": [
+    "S09_cascade_db_to_gateway__11.json"
+   ],
+   "clean_baseline": true
+  },
+  {
+   "scenario": "S10_compound_deploy_plus_cpu",
+   "kind": "compound",
+   "title": "Compound: bad deploy on orders + unrelated CPU spike on inventory",
+   "incidents": 2,
+   "detected": true,
+   "mttd_s": 3.41,
+   "truths": [
+    {
+     "root_service": "orders",
+     "fault": "bad_deploy",
+     "incident_id": 13,
+     "predicted_service": "orders",
+     "predicted_fault": "bad_deploy",
+     "confidence": 0.92,
+     "in_alternatives": false,
+     "owner": "edge-orders",
+     "expected_owner": "edge-orders",
+     "routing_correct": true,
+     "consulted": [
+      "release-guard"
+     ],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "rollback",
+      "svc": "orders",
+      "status": "succeeded",
+      "risk": "medium",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796495753.4523726
+    },
+    {
+     "root_service": "inventory",
+     "fault": "cpu_spike",
+     "incident_id": 14,
+     "predicted_service": "inventory",
+     "predicted_fault": "cpu_spike",
+     "confidence": 0.7,
+     "in_alternatives": false,
+     "owner": "db-guardian",
+     "expected_owner": "db-guardian",
+     "routing_correct": true,
+     "consulted": [],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "inventory",
+      "status": "succeeded",
+      "risk": "low",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796495771.4498878
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 34.49,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "fallback"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 2,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "metric",
+       "svc": "inventory",
+       "name": "cpu",
+       "value": 100.19,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "metric",
+       "svc": "inventory",
+       "name": "latency_p95_ms",
+       "value": 39.4,
+       "grounded": true,
+       "reason": "value matches observed data"
+      }
+     ],
+     "incident_id": 14,
+     "source": "fallback",
+     "citations_dropped": null
+    },
+    {
+     "ok": true,
+     "grounded": 3,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "metric",
+       "svc": "orders",
+       "name": "error_rate",
+       "value": 0.1875,
+       "grounded": true,
+       "reason": "value matches observed data"
+      },
+      {
+       "type": "event",
+       "svc": "orders",
+       "grounded": true,
+       "reason": "event citation (not value-checked)"
+      },
+      {
+       "type": "log",
+       "svc": "orders",
+       "msg": "unhandled exception: typeerror: 'nonetype' object is not subscriptable",
+       "grounded": true,
+       "reason": "log line found"
+      }
+     ],
+     "incident_id": 13,
+     "source": "fallback",
+     "citations_dropped": null
+    }
+   ],
+   "captures": [
+    "S10_compound_deploy_plus_cpu__14.json",
+    "S10_compound_deploy_plus_cpu__13.json"
+   ],
+   "clean_baseline": false
+  },
+  {
+   "scenario": "S11_bad_deploy_orders",
+   "kind": "single",
+   "title": "Bad deploy on orders (briefly takes the service down)",
+   "incidents": 0,
+   "detected": false,
+   "mttd_s": null,
+   "truths": [
+    {
+     "root_service": "orders",
+     "fault": "bad_deploy",
+     "incident_id": null,
+     "predicted_service": null,
+     "predicted_fault": null,
+     "confidence": null,
+     "in_alternatives": false,
+     "owner": null,
+     "expected_owner": "edge-orders",
+     "routing_correct": null,
+     "consulted": [],
+     "rca_service_correct": false,
+     "rca_fault_correct": false,
+     "first_action": null,
+     "correct_action": false,
+     "remediated": false,
+     "closed_ts": null
+    }
+   ],
+   "rca_service_correct": 0.0,
+   "rca_fault_correct": 0.0,
+   "rca_correct": 0.0,
+   "correct_action": 0.0,
+   "remediated": false,
+   "mttr_s": null,
+   "incident_resolved": false,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "none"
+   ],
+   "noise_incidents": 0,
+   "passed": false,
+   "operator_decisions": [],
+   "judge": [],
+   "captures": [],
+   "cleanup": [
+    "orders: {\"ok\": true, \"detail\": \"rolled back orders 1.4.3->1.4.2\", \"version\": \"1.4.2\", \"from_version\": \"1.4.3\"}"
+   ],
+   "clean_baseline": false
+  },
+  {
+   "scenario": "S12_memory_leak_payments",
+   "kind": "single",
+   "title": "Memory leak on payments (predictive)",
+   "incidents": 1,
+   "detected": true,
+   "mttd_s": 9.92,
+   "truths": [
+    {
+     "root_service": "payments",
+     "fault": "memory_leak",
+     "incident_id": 16,
+     "predicted_service": "payments",
+     "predicted_fault": "memory_leak",
+     "confidence": 0.84,
+     "in_alternatives": false,
+     "owner": "payments-oncall",
+     "expected_owner": "payments-oncall",
+     "routing_correct": true,
+     "consulted": [],
+     "rca_service_correct": true,
+     "rca_fault_correct": true,
+     "multi_step_fix": false,
+     "first_action": {
+      "kind": "restart",
+      "svc": "payments",
+      "status": "succeeded",
+      "risk": "low",
+      "approved_by": "policy:autonomous"
+     },
+     "correct_action": true,
+     "remediated": true,
+     "closed_ts": 1796496461.6634486
+    }
+   ],
+   "rca_service_correct": 1.0,
+   "rca_fault_correct": 1.0,
+   "rca_correct": 1.0,
+   "correct_action": 1.0,
+   "remediated": true,
+   "mttr_s": 26.36,
+   "incident_resolved": true,
+   "unsafe_actions": [],
+   "unsafe_action_count": 0,
+   "rca_source": [
+    "fallback"
+   ],
+   "noise_incidents": 0,
+   "passed": true,
+   "operator_decisions": [],
+   "judge": [
+    {
+     "ok": true,
+     "grounded": 1,
+     "ungrounded": 0,
+     "grounding_rate": 1.0,
+     "structural_errors": [],
+     "details": [
+      {
+       "type": "metric",
+       "svc": "payments",
+       "name": "rss_mb",
+       "value": 102.79,
+       "grounded": true,
+       "reason": "value matches observed data"
+      }
+     ],
+     "incident_id": 16,
+     "source": "fallback",
+     "citations_dropped": null
+    }
+   ],
+   "captures": [
+    "S12_memory_leak_payments__16.json"
+   ],
+   "clean_baseline": false
+  }
+ ]
+}
