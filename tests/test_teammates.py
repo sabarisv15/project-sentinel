@@ -244,3 +244,43 @@ def test_bad_deploy_root_owner_leads_release_guard_consulted(fleet):
 def test_owner_by_service(fleet, svc, slug):
     iid = fleet.db.create_incident(f"{svc}: latency", "sev3", [svc], 10)
     assert fleet.route(iid, [svc], f"{svc}: latency p95")["owner"]["slug"] == slug
+
+
+class _Bus:
+    def __init__(self):
+        self.events = []
+
+    def publish(self, kind, data):
+        self.events.append((kind, data))
+
+
+def test_rediagnosis_goes_to_owner_session_and_events_carry_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("SENTINEL_AGENT_BACKEND", "arcmate")
+    from sentinel.agents import arcmate_backend
+    from sentinel.agents.blackboard import IncidentBoard
+    from sentinel.engine import Engine
+    calls = []
+
+    def fake(iid, ctx, timeout_s=None, on_event=None, session_id=None, brief_prefix="", require_new=False):
+        calls.append({"session_id": session_id, "brief": brief_prefix, "require_new": require_new})
+        return {"root_cause_service": "payments", "fault": "bad_deploy", "confidence": 0.9, "summary": "revised",
+                "evidence": [{"metric": "error_rate", "value": 0.4}], "source": "arcmate"}
+
+    monkeypatch.setattr(arcmate_backend, "investigate_incident", fake)
+    bus = _Bus()
+    eng = Engine(db=BrainDB(str(tmp_path / "r.db")), bus=bus)
+    iid = eng.db.create_incident("gateway: errors", "sev2", ["gateway", "payments"], 60)
+    eng.fleet.route(iid, ["gateway", "payments"], "gateway errors")
+    b = IncidentBoard(iid, 1, time.time(), services=["gateway", "payments"], severity="sev2")
+    b.rca = {"root_cause_service": "gateway", "fault": "crash", "confidence": 0.7, "source": "arcmate"}
+    eng.board.boards[iid] = b
+    eng.validate_rca = lambda rca, ctx=None: rca
+    try:
+        eng._job_rediagnose(b)
+    except Exception:
+        pass
+    assert calls and calls[0]["session_id"] == "tm-2" and calls[0]["require_new"]
+    assert "RE-DIAGNOSIS" in calls[0]["brief"]
+    assert (eng.db.get_incident(iid)["rca"] or {}).get("source") == "arcmate"
+    inc_events = [d for k, d in bus.events if k == "incident" and "owner_teammate" in d]
+    assert inc_events and inc_events[-1]["owner_teammate"]["slug"] == "payments-oncall"
