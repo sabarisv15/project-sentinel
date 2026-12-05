@@ -1,0 +1,6 @@
+var/
+__pycache__/
+*.pyc
+node_modules/
+dashboard/dist/
+.venv/
