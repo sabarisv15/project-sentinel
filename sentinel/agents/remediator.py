@@ -1,0 +1,152 @@
+"""Remediator agent: turns an RCA into runbook options, proposes actions through the safeguards layer and
+executes approved ones via the infra Executor. Every action records dry-run results + a rollback plan first."""
+from __future__ import annotations
+
+import logging
+import time
+
+from ..kb import KnowledgeBase
+from ..runbooks import RB, options_for
+from ..safeguards import Safeguards
+
+log = logging.getLogger("sentinel.remediator")
+KINDS = ("restart", "scale", "rollback", "isolate", "unisolate", "clear_cache")
+
+
+class NullExecutor:
+    """Used when the infra executor is unavailable (tests / UI-only runs). Never changes anything."""
+
+    def _ok(self, what: str) -> dict:
+        return {"ok": True, "detail": f"[null executor] {what}"}
+
+    def restart(self, svc): return self._ok(f"restart {svc}")
+    def scale(self, svc, replicas): return self._ok(f"scale {svc} -> {replicas}")
+    def rollback(self, svc): return self._ok(f"rollback {svc}")
+    def isolate(self, svc): return self._ok(f"isolate {svc}")
+    def unisolate(self, svc): return self._ok(f"unisolate {svc}")
+    def clear_cache(self, svc): return self._ok(f"clear_cache {svc}")
+    def status(self, svc): return {"ok": True, "detail": "null executor"}
+
+
+def get_executor():
+    try:
+        from ..executor import get_executor as infra_get  # type: ignore
+        return infra_get()
+    except Exception as e:  # pragma: no cover - depends on infra module
+        log.warning("executor unavailable (%s); using NullExecutor", e)
+        return NullExecutor()
+
+
+class Remediator:
+    name = "remediator"
+
+    def __init__(self, db, bus, safeguards: Safeguards, executor=None, kb: KnowledgeBase | None = None):
+        self.db = db
+        self.bus = bus
+        self.safe = safeguards
+        self._executor = executor
+        self.kb = kb or KnowledgeBase(db)
+
+    @property
+    def executor(self):
+        if self._executor is None:
+            self._executor = get_executor()
+        return self._executor
+
+    # ---- planning ----------------------------------------------------------
+    def plan(self, rca: dict) -> list[dict]:
+        svc, fault = rca["root_cause_service"], rca.get("fault", "unknown")
+        rbs = options_for(fault)
+        kinds = [r.kind for r in rbs]
+        ranked = self.kb.rank_runbooks(fault, kinds)
+        rbs = sorted(rbs, key=lambda r: ranked.index(r.kind))
+        out = []
+        for r in rbs:
+            out.append({"kind": r.kind, "svc": svc, "params": dict(r.params), "runbook": r.id,
+                        "rationale": f"{r.title}: {r.description} (fault={fault})"})
+        return out
+
+    def _state(self, svc: str) -> dict:
+        from .investigator import _deploy_state
+        st = _deploy_state(svc)
+        try:
+            s = self.executor.status(svc)
+            if isinstance(s, dict):
+                st = {**s, **st}
+        except Exception as e:
+            st["status_error"] = str(e)
+        return st
+
+    # ---- proposing (shared by builtin agents and external agents via /api/actions/propose) ---------------
+    def propose(self, incident_id: int, kind: str, svc: str, params: dict | None = None, rationale: str = "",
+                evidence=None, proposer: str = "remediator", runbook: str | None = None) -> dict:
+        params = dict(params or {})
+        if kind not in KINDS:
+            raise ValueError(f"kind must be one of {KINDS}")
+        inc = self.db.get_incident(incident_id)
+        if inc is None:
+            raise KeyError(f"incident {incident_id} not found")
+        state = self._state(svc)
+        if kind == "scale" and "replicas" not in params:
+            params["replicas"] = int(state.get("replicas") or 1) + int(params.pop("delta", 1))
+        params.pop("delta", None)
+        decision = self.safe.evaluate(kind, svc, params, incident_services=inc["services"], state=state)
+        dry = self.safe.dry_run(kind, svc, params, state) if self.safe.policy.get("dry_run_first", True) else None
+        if dry is not None and not dry["ok"] and decision.verdict in ("execute", "needs_approval"):
+            decision.verdict = "blocked"
+            decision.reasons.append("dry-run pre-checks failed")
+        status = {"execute": "approved", "needs_approval": "pending_approval", "blocked": "blocked",
+                  "recommend": "proposed"}[decision.verdict]
+        full = {**params, "dry_run": dry, "rollback_plan": decision.rollback_plan, "rationale": rationale[:500],
+                "proposer": proposer, "runbook": runbook, "reasons": decision.reasons,
+                "blast_radius": decision.blast_radius, "evidence": evidence,
+                "pre_state": {k: state.get(k) for k in ("version", "previous", "replicas")}}
+        aid = self.db.create_action(incident_id, kind, svc, full, status, decision.risk)
+        if status == "approved":
+            self.db.update_action(aid, approved_by=f"policy:{self.safe.mode}")
+        act = self.db.get_action(aid)
+        self.bus.publish("action", act)
+        self.db.add_timeline(incident_id, proposer, "action_proposed",
+                             f"{kind} {svc} proposed (risk={decision.risk}) -> {status}: {'; '.join(decision.reasons)}",
+                             {"action_id": aid, "rollback_plan": decision.rollback_plan, "dry_run": dry})
+        self.bus.publish("timeline", {"incident_id": incident_id, "kind": "action_proposed", "action_id": aid})
+        self.safe.record("propose", proposer, f"#{aid} {kind} {svc} risk={decision.risk} -> {status}", svc=svc,
+                         action_id=aid, incident_id=incident_id)
+        return {"action_id": aid, "status": status, "risk": decision.risk, "reasons": decision.reasons,
+                "rollback_plan": decision.rollback_plan, "dry_run": dry}
+
+    # ---- execution ---------------------------------------------------------
+    def execute(self, action_id: int, actor: str = "remediator") -> dict:
+        act = self.db.get_action(action_id)
+        if act is None:
+            raise KeyError(action_id)
+        if act["status"] != "approved":
+            return {"ok": False, "detail": f"action status is {act['status']}, not approved"}
+        if self.safe.killswitch:
+            self.db.update_action(action_id, status="blocked", result={"ok": False, "detail": "kill switch engaged"})
+            self.bus.publish("action", self.db.get_action(action_id))
+            return {"ok": False, "detail": "kill switch engaged"}
+        if act["risk"] != "low" and not act.get("approved_by"):
+            # defence in depth: medium/high never executes without a recorded approver
+            self.db.update_action(action_id, status="blocked", result={"ok": False, "detail": "missing approval"})
+            return {"ok": False, "detail": "missing approval"}
+        self.db.update_action(action_id, status="executing")
+        self.bus.publish("action", self.db.get_action(action_id))
+        kind, svc, p = act["kind"], act["svc"], act["params"]
+        t0 = time.time()
+        try:
+            fn = getattr(self.executor, kind)
+            res = fn(svc, int(p.get("replicas", 1))) if kind == "scale" else fn(svc)
+            if not isinstance(res, dict):
+                res = {"ok": bool(res), "detail": str(res)}
+        except Exception as e:
+            res = {"ok": False, "detail": f"{type(e).__name__}: {e}"}
+        res["duration_s"] = round(time.time() - t0, 2)
+        self.db.update_action(action_id, status="executing" if res.get("ok") else "failed", result=res)
+        self.db.add_timeline(act["incident_id"], actor, "action_executed",
+                             f"{kind} {svc}: {'ok' if res.get('ok') else 'FAILED'} - {res.get('detail', '')}",
+                             {"action_id": action_id, "result": res})
+        self.safe.record("execute", actor, f"#{action_id} {kind} {svc} ok={res.get('ok')}", svc=svc,
+                         action_id=action_id)
+        self.bus.publish("action", self.db.get_action(action_id))
+        return res

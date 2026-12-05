@@ -1,0 +1,474 @@
+"""Sentinel engine: the self-healing control loop.
+
+    telemetry -> Monitor (detect) -> Correlator (incident) -> Investigator (RCA) -> Remediator (policy-gated
+    action) -> Verifier (recovery check; on failure try the next runbook) -> Reporter (postmortem + KB)
+
+Each incident has a blackboard record shared by the agents. Slow work (LLM, executor calls) runs in a worker
+pool so the loop keeps detecting while an incident is being handled.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from . import llm
+from .agents.blackboard import Blackboard, IncidentBoard
+from .agents.investigator import RCAOut, build_context, finalize, investigate
+from .agents.monitor import Monitor
+from .agents.remediator import Remediator
+from .agents.reporter import Reporter
+from .agents.verifier import Verifier
+from .brain_db import BrainDB
+from .bus import BUS, Bus
+from .correlate import Correlator, priority, severity, title_for
+from .detect import Detector
+from .kb import KnowledgeBase
+from .safeguards import Safeguards, load_policy
+from .topology import TOPOLOGY
+
+log = logging.getLogger("sentinel.engine")
+
+
+def agent_backend() -> str:
+    return os.environ.get("SENTINEL_AGENT_BACKEND", "builtin").lower()
+
+
+class Engine:
+    def __init__(self, db: BrainDB | None = None, bus: Bus = BUS, executor=None, policy: dict | None = None,
+                 tick_s: float = 1.0, settle_s: float | None = None):
+        self.db = db or BrainDB()
+        self.bus = bus
+        self.topo = TOPOLOGY
+        self.policy = policy or load_policy()
+        self.safe = Safeguards(self.policy, self.topo, self.db)
+        self.kb = KnowledgeBase(self.db)
+        self.detector = Detector()
+        self.correlator = Correlator(self.topo)
+        self.monitor = Monitor(self.db, bus, self.detector, self.correlator, self.topo)
+        self.remediator = Remediator(self.db, bus, self.safe, executor, self.kb)
+        self.verifier = Verifier(self.db, self.detector)
+        self.reporter = Reporter(self.db, self.kb)
+        self.board = Blackboard(self.db, bus)
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sentinel-agent")
+        self.tick_s = tick_s
+        self.settle_s = float(os.environ.get("SENTINEL_SETTLE_S", settle_s if settle_s is not None else 4.0))
+        vp = self.policy.get("verification", {})
+        self.verify_grace = float(vp.get("grace_s", 4))
+        self.verify_window = float(vp.get("window_s", 40))
+        self.verify_n = int(vp.get("healthy_samples", 3))
+        self.max_attempts = int(vp.get("max_attempts", 3))
+        self.approval_timeout = float(self.policy.get("approval", {}).get("timeout_s", 900))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.last_tick: float | None = None
+        self.tick_errors = 0
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------------ lifecycle
+    def close_orphans(self) -> int:
+        """Incidents left open by a previous engine process have no blackboard: close them."""
+        n = 0
+        for inc in self.db.list_incidents(status="open,mitigating"):
+            if inc["id"] not in self.board.boards:
+                self.db.update_incident(inc["id"], status="closed", closed_ts=time.time())
+                self.db.add_timeline(inc["id"], "engine", "closed", "Closed on engine restart (stale incident)")
+                n += 1
+        return n
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self.close_orphans()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="sentinel-engine", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            t0 = time.time()
+            try:
+                self.tick()
+            except Exception:
+                self.tick_errors += 1
+                log.exception("engine tick failed")
+            self._stop.wait(max(0.05, self.tick_s - (time.time() - t0)))
+
+    # ------------------------------------------------------------------ main loop
+    def tick(self, now: float | None = None) -> None:
+        with self._lock:
+            now = now or time.time()
+            self.last_tick = now
+            for a in self.monitor.tick(now):
+                self._correlate(a.to_dict())
+            for b in list(self.board.active()):
+                self._advance(b, now)
+
+    def _correlate(self, ad: dict) -> None:
+        g, new = self.correlator.ingest(ad)
+        if g is None:
+            return
+        sev = severity(g.anomalies)
+        pr = priority(sev, g.services, g.anomalies, self.topo)
+        title = title_for(g.anomalies, self.topo)
+        if new:
+            iid = self.db.create_incident(title, sev, list(g.services), pr, ts=ad["ts"])
+            g.incident_id = iid
+            b = IncidentBoard(iid, g.key, ad["ts"], services=list(g.services), severity=sev)
+            self.board.boards[iid] = b
+            self.board.post(iid, "monitor", "detected", f"Anomaly detected: {ad['message']}", [ad])
+            self.bus.publish("incident", self.db.get_incident(iid) | {"phase": b.phase})
+            self.safe.record("incident", "monitor", f"INC-{iid} opened: {title} ({sev}, priority {pr})")
+            return
+        b = self.board.get(g.incident_id) if g.incident_id else None
+        if b is None:
+            return
+        changed = set(g.services) != set(b.services) or sev != b.severity
+        b.services, b.severity = list(g.services), sev
+        if ad["kind"] != "recovered":
+            self.board.post(b.incident_id, "monitor", "correlated", f"Correlated: {ad['message']}", [ad])
+        if changed:
+            fields = {"services": b.services, "severity": sev, "priority_score": pr}
+            if b.rca is None:
+                fields["title"] = title
+            self.db.update_incident(b.incident_id, **fields)
+            self.bus.publish("incident", self.db.get_incident(b.incident_id) | {"phase": b.phase})
+
+    def _set_phase(self, b: IncidentBoard, phase: str, text: str | None = None, actor: str = "engine") -> None:
+        b.set_phase(phase)
+        if text:
+            self.board.post(b.incident_id, actor, phase, text)
+        status = {"remediating": "mitigating", "awaiting_approval": "mitigating", "executing": "mitigating",
+                  "verifying": "mitigating"}.get(phase)
+        if status:
+            inc = self.db.get_incident(b.incident_id)
+            if inc and inc["status"] == "open":
+                self.db.update_incident(b.incident_id, status=status)
+        self.bus.publish("incident", (self.db.get_incident(b.incident_id) or {}) | {"phase": phase})
+
+    def _submit(self, b: IncidentBoard, fn, *args) -> None:
+        b.busy = True
+
+        def run():
+            try:
+                fn(b, *args)
+            except Exception as e:
+                log.exception("agent job failed")
+                self.board.post(b.incident_id, "engine", "error", f"agent error: {type(e).__name__}: {e}")
+                if b.phase in ("investigating",):
+                    b.set_phase("escalated")
+            finally:
+                b.busy = False
+        self.pool.submit(run)
+
+    def _group(self, b: IncidentBoard):
+        return self.correlator.groups.get(b.group_key)
+
+    def _all_recovered(self, b: IncidentBoard, quiet_s: float = 0) -> bool:
+        g = self._group(b)
+        if g is None:
+            return False
+        act = {(s, m) for s, m in self.detector.active() if s in g.services}
+        if act:
+            return False
+        return time.time() - g.last_ts >= quiet_s
+
+    def _advance(self, b: IncidentBoard, now: float) -> None:
+        if b.busy:
+            return
+        if b.phase == "detecting":
+            if self._all_recovered(b, quiet_s=6) and now - b.opened_ts > 8 and not any(
+                    a["kind"] == "predictive" for a in (self._group(b).anomalies if self._group(b) else [])):
+                return self._resolve(b, "self-recovered before investigation (transient)", outcome="transient")
+            if now - b.opened_ts >= self.settle_s or b.severity == "sev1":
+                self._set_phase(b, "investigating", "Investigator started root-cause analysis", "investigator")
+                self._submit(b, self._job_investigate)
+            return
+        if b.phase in ("remediating", "awaiting_approval", "escalated"):
+            if self._follow_actions(b, now):
+                return
+        if b.phase == "remediating":
+            return self._next_option(b)
+        if b.phase == "awaiting_approval":
+            return
+        if b.phase == "verifying":
+            return self._verify_step(b, now)
+        if b.phase == "escalated":
+            if self._all_recovered(b, quiet_s=20):
+                self._resolve(b, "metrics recovered after escalation", outcome="self-recovered")
+            return
+
+    # ------------------------------------------------------------------ agents
+    def _job_investigate(self, b: IncidentBoard) -> None:
+        g = self._group(b)
+        ctx = build_context(self.db, b.incident_id, anomalies=g.anomalies if g else [])
+        b.context = ctx
+        rca = None
+        if agent_backend() == "arcmate":
+            self.board.post(b.incident_id, "engine", "delegated", "Delegating investigation to ArcMate agents")
+            try:
+                from .agents import arcmate_backend  # type: ignore
+                rca = arcmate_backend.investigate_incident(b.incident_id, ctx, timeout_s=240)
+            except Exception as e:
+                self.board.post(b.incident_id, "engine", "fallback", f"ArcMate unavailable ({type(e).__name__}: "
+                                                                     f"{str(e)[:120]}); using builtin agents")
+                rca = None
+            if rca is not None:
+                try:
+                    rca = self.validate_rca(rca, ctx)
+                except Exception as e:
+                    self.board.post(b.incident_id, "engine", "fallback", f"ArcMate RCA invalid ({e}); builtin")
+                    rca = None
+        if rca is None:
+            rca = investigate(ctx, use_llm=True)
+        self._store_rca(b, rca)
+        external = [a for a in self.db.list_actions(b.incident_id)]
+        if external:
+            b.notes["external_actions"] = True
+            b.options = []
+        else:
+            b.options = self.remediator.plan(rca)
+        self._set_phase(b, "remediating")
+
+    def validate_rca(self, rca: dict, ctx: dict | None = None) -> dict:
+        """Validate an externally produced RCA (strict schema) and normalise it."""
+        base = {k: rca.get(k) for k in ("root_cause_service", "fault", "confidence", "summary", "evidence",
+                                        "alternatives") if rca.get(k) is not None}
+        RCAOut.model_validate(base)
+        out = dict(rca)
+        out.setdefault("alternatives", [])
+        out.setdefault("source", "external")
+        return finalize(out, ctx or {})
+
+    def _store_rca(self, b: IncidentBoard, rca: dict, actor: str | None = None) -> None:
+        b.rca = rca
+        fields = {"rca": rca}
+        if rca.get("fault") and rca["fault"] != "unknown":
+            n = len(set(b.services) - {rca["root_cause_service"]})
+            fields["title"] = (f"{rca['root_cause_service']}: {rca['fault'].replace('_', ' ')}"
+                               + (f" (+{n} impacted)" if n else ""))
+        self.db.update_incident(b.incident_id, **fields)
+        src = rca.get("source")
+        self.board.post(b.incident_id, actor or ("investigator" if src in ("llm", "fallback") else str(src)), "rca",
+                        f"Root cause: {rca['fault']} on {rca['root_cause_service']} (confidence "
+                        f"{rca['confidence']}, {src}). {rca.get('summary', '')}", rca.get("evidence"))
+        self.bus.publish("incident", (self.db.get_incident(b.incident_id) or {}) | {"phase": b.phase})
+
+    def attach_rca(self, incident_id: int, rca: dict) -> dict:
+        """POST /api/incidents/{id}/rca: external RCA (e.g. ArcMate)."""
+        b = self.board.get(incident_id)
+        ctx = b.context if b and b.context else None
+        if ctx is None:
+            try:
+                ctx = build_context(self.db, incident_id)
+            except KeyError:
+                raise
+        rca = self.validate_rca(rca, ctx)
+        if b is not None:
+            self._store_rca(b, rca, actor=str(rca.get("source", "external")))
+        else:
+            self.db.update_incident(incident_id, rca=rca)
+            self.db.add_timeline(incident_id, str(rca.get("source", "external")), "rca", rca.get("summary", ""),
+                                 rca.get("evidence"))
+        return rca
+
+    def _follow_actions(self, b: IncidentBoard, now: float) -> bool:
+        """Pick up actions that changed state outside the loop (approvals, external proposals)."""
+        acts = self.db.list_actions(b.incident_id)
+        for a in acts:
+            if a["status"] == "approved":
+                b.action_id = a["id"]
+                self._set_phase(b, "executing", f"Executing {a['kind']} on {a['svc']} (approved by "
+                                                f"{a.get('approved_by')})", "remediator")
+                self._submit(b, self._job_execute, a["id"])
+                return True
+        for a in acts:
+            if a["status"] in ("pending_approval", "proposed"):
+                if now - a["ts"] > self.approval_timeout:
+                    self.db.update_action(a["id"], status="blocked", result={"ok": False,
+                                                                             "detail": "approval timed out"})
+                    self.board.post(b.incident_id, "safeguards", "approval_timeout", f"Action #{a['id']} expired")
+                    continue
+                if b.phase != "awaiting_approval":
+                    b.action_id = a["id"]
+                    self._set_phase(b, "awaiting_approval", f"Waiting for human approval of {a['kind']} "
+                                                            f"{a['svc']} (risk {a['risk']})", "safeguards")
+                return True
+        return False
+
+    def _next_option(self, b: IncidentBoard) -> None:
+        attempts = len([t for t in b.tried if t.get("outcome") in ("succeeded", "failed")])
+        if attempts >= self.max_attempts or not b.options:
+            if b.phase != "escalated":
+                self._set_phase(b, "escalated", "No remaining safe remediation options - escalated to on-call "
+                                                "with the RCA and evidence", "remediator")
+            return
+        opt = b.options.pop(0)
+        res = self.remediator.propose(b.incident_id, opt["kind"], opt["svc"], opt.get("params"),
+                                      rationale=opt.get("rationale", ""), evidence=(b.rca or {}).get("evidence"),
+                                      runbook=opt.get("runbook"))
+        b.action_id = res["action_id"]
+        if res["status"] == "blocked":
+            b.tried.append({"action_id": res["action_id"], "kind": opt["kind"], "svc": opt["svc"],
+                            "outcome": "blocked"})
+            # stay in remediating; next tick tries the next option
+            return
+        # approved -> picked up by _follow_actions next tick; pending -> awaiting approval
+
+    def _job_execute(self, b: IncidentBoard, aid: int) -> None:
+        res = self.remediator.execute(aid)
+        act = self.db.get_action(aid)
+        if res.get("ok"):
+            b.verification = {"status": "pending", "detail": "watching recovery", "ts": time.time(), "action_id": aid,
+                              "start": time.time(), "healthy": 0, "last_sample": 0.0}
+            self._set_phase(b, "verifying", f"Verifier watching {', '.join(b.services)} for up to "
+                                            f"{self.verify_window:.0f}s", "verifier")
+        else:
+            b.tried.append({"action_id": aid, "kind": act["kind"], "svc": act["svc"], "outcome": "failed"})
+            self._set_phase(b, "remediating", f"Action failed: {res.get('detail')} - trying next option",
+                            "remediator")
+
+    def _verify_step(self, b: IncidentBoard, now: float) -> None:
+        v = b.verification or {}
+        rca = b.rca or {}
+        res = self.verifier.check(b.services, rca.get("root_cause_service"), rca.get("fault"),
+                                  since=v["start"] + self.verify_grace)
+        if res["newest_sample_ts"] > v.get("last_sample", 0):
+            v["last_sample"] = res["newest_sample_ts"]
+            v["healthy"] = v.get("healthy", 0) + 1 if res["ok"] else 0
+        v["detail"] = res["detail"]
+        v["checks"] = res["checks"]
+        aid = v["action_id"]
+        act = self.db.get_action(aid)
+        if v["healthy"] >= self.verify_n:
+            v["status"] = "success"
+            self.db.update_action(aid, status="succeeded", result={**(act.get("result") or {}),
+                                                                   "verification": {"ok": True, **res}})
+            b.tried.append({"action_id": aid, "kind": act["kind"], "svc": act["svc"], "outcome": "succeeded"})
+            self.bus.publish("action", self.db.get_action(aid))
+            self.board.post(b.incident_id, "verifier", "verified",
+                            f"Recovery verified after {act['kind']} {act['svc']}: {res['detail']}", res["checks"])
+            return self._resolve(b, f"resolved by {act['kind']} {act['svc']}", outcome="success")
+        if now - v["start"] > self.verify_window + self.verify_grace:
+            v["status"] = "failed"
+            self.db.update_action(aid, status="failed", result={**(act.get("result") or {}),
+                                                                "verification": {"ok": False, **res}})
+            b.tried.append({"action_id": aid, "kind": act["kind"], "svc": act["svc"], "outcome": "failed"})
+            self.bus.publish("action", self.db.get_action(aid))
+            self.board.post(b.incident_id, "verifier", "verification_failed",
+                            f"{act['kind']} {act['svc']} did not restore health: {res['detail']} - trying "
+                            f"alternative", res["checks"])
+            # alternative suggestion: if RCA alternatives exist and options are exhausted, plan from them
+            if not b.options and (b.rca or {}).get("alternatives"):
+                alt = b.rca["alternatives"][0]
+                if alt["svc"] in b.services:
+                    b.options = self.remediator.plan({"root_cause_service": alt["svc"], "fault": alt["fault"]})
+                    self.board.post(b.incident_id, "verifier", "alternative",
+                                    f"Switching hypothesis to {alt['fault']} on {alt['svc']}")
+            self._set_phase(b, "remediating")
+
+    def _resolve(self, b: IncidentBoard, why: str, outcome: str) -> None:
+        now = time.time()
+        self.db.update_incident(b.incident_id, status="resolved", closed_ts=now)
+        self._set_phase(b, "reporting", f"Incident resolved: {why}", "engine")
+        g = self._group(b)
+        self.correlator.close(b.group_key, now)
+        for s in (g.services if g else b.services):
+            self.detector.reset(s)
+        try:
+            kb_id = self.reporter.learn(b.incident_id, outcome)
+            self.board.post(b.incident_id, "reporter", "report",
+                            f"Postmortem written; knowledge base entry #{kb_id} recorded ({outcome})")
+        except Exception as e:
+            self.board.post(b.incident_id, "reporter", "error", f"report failed: {e}")
+        b.set_phase("done")
+        self.bus.publish("incident", (self.db.get_incident(b.incident_id) or {}) | {"phase": "done"})
+
+    # ------------------------------------------------------------------ human controls
+    def approve(self, aid: int, by: str) -> dict:
+        act = self.db.get_action(aid)
+        if act is None:
+            raise KeyError(aid)
+        if act["status"] not in ("pending_approval", "proposed"):
+            raise ValueError(f"action is {act['status']}")
+        if self.safe.killswitch:
+            raise PermissionError("kill switch engaged")
+        self.db.update_action(aid, status="approved", approved_by=by)
+        self.board.post(act["incident_id"], f"human:{by}", "approved", f"{by} approved {act['kind']} {act['svc']}")
+        self.safe.record("approve", by, f"#{aid} {act['kind']} {act['svc']}", svc=act["svc"])
+        b = self.board.get(act["incident_id"])
+        if b is None or b.phase == "done":
+            # incident no longer tracked by the loop: execute directly
+            self.pool.submit(self.remediator.execute, aid, f"human:{by}")
+        self.bus.publish("action", self.db.get_action(aid))
+        return self.db.get_action(aid)
+
+    def reject(self, aid: int, by: str, reason: str = "") -> dict:
+        act = self.db.get_action(aid)
+        if act is None:
+            raise KeyError(aid)
+        if act["status"] not in ("pending_approval", "proposed", "approved"):
+            raise ValueError(f"action is {act['status']}")
+        self.db.update_action(aid, status="rejected", approved_by=by, result={"ok": False, "detail": reason})
+        self.board.post(act["incident_id"], f"human:{by}", "rejected",
+                        f"{by} rejected {act['kind']} {act['svc']}: {reason}")
+        self.safe.record("reject", by, f"#{aid} {act['kind']} {act['svc']}: {reason}", svc=act["svc"])
+        b = self.board.get(act["incident_id"])
+        if b is not None and b.phase == "awaiting_approval":
+            b.tried.append({"action_id": aid, "kind": act["kind"], "svc": act["svc"], "outcome": "rejected"})
+            self._set_phase(b, "remediating", "Proposal rejected; considering alternatives", "remediator")
+        self.bus.publish("action", self.db.get_action(aid))
+        return self.db.get_action(aid)
+
+    def propose(self, incident_id: int, kind: str, svc: str, params: dict | None, rationale: str, evidence,
+                proposer: str) -> dict:
+        res = self.remediator.propose(incident_id, kind, svc, params, rationale, evidence, proposer)
+        b = self.board.get(incident_id)
+        if b is not None:
+            b.notes["external_actions"] = True
+            b.options = []  # an external agent owns the plan for this incident
+        return res
+
+    def killswitch(self, engaged: bool, by: str = "api") -> bool:
+        self.safe.set_killswitch(engaged, by)
+        if engaged:
+            for a in self.db.list_actions():
+                if a["status"] in ("approved", "pending_approval", "proposed"):
+                    self.db.update_action(a["id"], status="blocked",
+                                          result={"ok": False, "detail": "kill switch engaged"})
+        self.bus.publish("action", {"killswitch": engaged})
+        return engaged
+
+    # ------------------------------------------------------------------ insights
+    def board_info(self, iid: int) -> dict | None:
+        b = self.board.get(iid)
+        if b is None:
+            return None
+        v = dict(b.verification) if b.verification else None
+        return {"phase": b.phase, "verification": v, "tried": b.tried,
+                "remaining_options": [{"kind": o["kind"], "svc": o["svc"]} for o in b.options]}
+
+    def cost_hints(self, latest: dict[str, dict[str, float]], deploys: dict[str, dict]) -> list[dict]:
+        out = []
+        for svc in self.topo.nodes:
+            rep = int((deploys.get(svc) or {}).get("replicas") or latest.get(svc, {}).get("replicas") or 1)
+            m = latest.get(svc, {})
+            if rep > 1 and m.get("cpu", 100) < 25 and m.get("latency_p95_ms", 1e9) < 300:
+                out.append({"svc": svc, "replicas": rep, "suggestion": f"scale {svc} {rep}->{rep - 1}: idle "
+                            f"(cpu {m.get('cpu', 0):.0f}%, p95 {m.get('latency_p95_ms', 0):.0f}ms)",
+                            "est_savings_pct": round(100.0 / rep, 1)})
+        return out
+
+    def status(self) -> dict:
+        return {"last_tick": self.last_tick, "tick_errors": self.tick_errors, "backend": agent_backend(),
+                "mode": self.safe.mode, "killswitch": self.safe.killswitch,
+                "active_boards": [b.summary() for b in self.board.active()],
+                "llm": {"enabled": not llm.disabled(), **llm.config(), "api_key": None, "stats": llm.STATS}}

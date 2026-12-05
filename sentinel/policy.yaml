@@ -1,0 +1,39 @@
+# Sentinel safety policy. Loaded at startup by sentinel/safeguards.py (override path with SENTINEL_POLICY).
+mode: autonomous            # observe | assist | autonomous  (env SENTINEL_MODE overrides)
+dry_run_first: true         # simulate every action (pre-checks) before executing it
+stateful_services: [dbproxy]
+protected_services: []      # never touched automatically (always approval)
+
+risk:
+  # base risk per action kind
+  restart: low
+  clear_cache: low
+  scale: low                # scale up to max_auto_replicas is low; beyond that -> medium
+  rollback: medium
+  isolate: medium
+  unisolate: low
+  # anything targeting a stateful service is escalated to at least this level
+  stateful_min: high
+  max_auto_replicas: 3
+
+approval:
+  # risk levels that may run without a human in each mode
+  autonomous: [low]
+  assist: []                # assist: everything proposed, a human approves
+  observe: []               # observe: never executes, only records recommendations
+  timeout_s: 900            # pending approvals expire (-> blocked) after this
+
+rate_limits:
+  per_service_actions: 3    # max executed actions per service...
+  window_s: 600             # ...per 10 minutes
+  global_actions: 10        # max executed actions across all services per window
+
+blast_radius:
+  max_auto_impacted: 3      # actions whose blast radius exceeds this many services need approval
+  require_incident_scope: true  # action target must be one of the incident's services
+
+verification:
+  grace_s: 4                # wait after the action before checking
+  window_s: 40              # how long to watch for recovery
+  healthy_samples: 3        # consecutive healthy scrapes required
+  max_attempts: 3           # runbook attempts per incident before escalating
