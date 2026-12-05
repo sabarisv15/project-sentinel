@@ -52,3 +52,18 @@ describe("normalize", () => {
     expect(normOverview({ services: [{ name: "a", error_rate: 12, status: "up" }] }).services[0]).toMatchObject({ error_rate: 0.12, status: "ok" });
   });
 });
+
+describe("normRCA causes", () => {
+  it("orders the primary cause first and scales confidence", () => {
+    const r = normRCA({ root_cause: "x", causes: [
+      { svc: "payments", fault: "memory_leak", confidence: 82, why: "leak", evidence: ["rss up"] },
+      { svc: "orders", fault: "bad_deploy", confidence: 0.9, primary: true },
+    ] })!;
+    expect(r.causes.map((c) => c.svc)).toEqual(["orders", "payments"]);
+    expect(r.causes[1].confidence).toBeCloseTo(0.82);
+    expect(r.causes[1].evidence.length).toBe(1);
+  });
+  it("defaults to no causes", () => {
+    expect(normRCA({ root_cause: "x" })!.causes).toEqual([]);
+  });
+});

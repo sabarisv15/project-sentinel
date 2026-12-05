@@ -379,3 +379,15 @@ button.chip.toggle[aria-pressed="true"] { background: #0c4a6e; border-color: var
 @media (max-width: 760px) { .meta-dl div { grid-template-columns: 1fr; gap: 0; } }
 .timeline .actor.tm-actor { color: #c7d2fe; background: #1e1b4b; border-radius: 999px; padding: 0 8px; }
 .consult-tag { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: #a5b4fc; margin-right: 4px; }
+.causes { list-style: none; margin: 8px 0 10px; padding: 0; display: grid; gap: 8px; }
+.causes > li { border: 1px solid var(--border, #263042); border-left: 3px solid #64748b; border-radius: 8px; padding: 8px 10px; background: rgba(148,163,184,.05); }
+.causes > li.primary { border-left-color: #f87171; }
+.cause-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cause-h code { font-size: 12px; }
+.cause-conf { margin-left: auto; font-weight: 700; font-variant-numeric: tabular-nums; }
+.badge.cause-p { background: #450a0a; color: #fecaca; border: 1px solid #7f1d1d; }
+.cause-why { margin: 6px 0 0; font-size: 13px; line-height: 1.45; }
+.cause-ev { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 3px; font-size: 12px; }
+.cause-ev code { white-space: normal; overflow-wrap: anywhere; }
+.timeline li.k-next_cause { color: #fcd34d; }
+.timeline li.k-next_cause::before { background: #f59e0b; }
