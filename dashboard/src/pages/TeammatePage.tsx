@@ -118,7 +118,7 @@ export function TeammatePage({ id }: { id: string }) {
   const d = usePoll(() => api.teammate(id), 2500, [id, eventTick]);
   const pending = usePoll(() => api.pendingActions().catch(() => []), 3000, [eventTick]);
   const [tab, setTab] = useState<"activity" | "settings">("activity");
-  useEffect(() => onEvent((e) => { if (e.type === "teammate" && (e.data as any)?.teammate_id === id) d.refresh(); }), [id, onEvent, d.refresh]);
+  useEffect(() => onEvent((e) => { const x = e.data as any; if ((e.type === "teammate" || e.type === "activity") && String(x?.teammate_id ?? x?.id ?? x?.activity?.teammate_id) === id) d.refresh(); }), [id, onEvent, d.refresh]);
   const t = d.data;
   if (!t) return <div className="panel empty">{d.error ? `Could not load ArcMate: ${d.error}` : "Loading ArcMate…"}</div>;
   const owned = new Set(t.incidents.filter((i) => i.role === "owner").map((i) => i.incident_id));

@@ -28,6 +28,7 @@ export interface TeammateStats {
   mttr_s: number | null;
   success_rate: number | null; // 0..1
   insights: number;
+  auto_resolved?: number;
   spend_usd: number;
   tokens: number;
   estimated: boolean;
@@ -141,9 +142,9 @@ const num = (v: unknown, d = 0) => { const n = Number(v); return Number.isFinite
 const list = (v: unknown): string[] => (Array.isArray(v) ? v.map((x) => str(x)) : typeof v === "string" && v ? v.split(",").map((x) => x.trim()) : []);
 
 export function normStatus(v: unknown, paused = false, enabled = true): TeammateStatus {
-  if (!enabled) return "disabled";
-  if (paused) return "paused";
   const s = str(v).toLowerCase();
+  if (paused || s.includes("pause")) return "paused";
+  if (!enabled) return "disabled";
   if (s.includes("disabled")) return "disabled";
   if (s.includes("pause")) return "paused";
   if (s.includes("wait") || s.includes("approval")) return "waiting";
@@ -157,7 +158,7 @@ export function normTeammate(t: Any): Teammate {
   const spend = stats.spend && typeof stats.spend === "object" ? stats.spend : { usd: stats.spend_usd ?? stats.spend };
   let sr = stats.success_rate;
   sr = sr == null ? null : num(sr) > 1 ? num(sr) / 100 : num(sr);
-  const ct = t.current_task;
+  const ct = t.current_task ?? (t.current_incident_id != null ? { kind: "investigating", incident_id: t.current_incident_id, text: `${str(t.status).includes("wait") ? "Critical action needs approval on" : "Investigating"} INC-${t.current_incident_id}` } : null);
   const enabled = t.enabled !== false;
   const paused = Boolean(t.paused);
   const name = str(t.name, "ArcMate");
@@ -176,7 +177,7 @@ export function normTeammate(t: Any): Teammate {
     current_task: ct ? (typeof ct === "string" ? { kind: "job", text: ct } : { kind: str(ct.kind, "job"), text: str(ct.text ?? ct.job), incident_id: ct.incident_id != null ? str(ct.incident_id) : null, since: ct.since ? toTs(ct.since) : undefined }) : null,
     waiting_reason: t.waiting_reason ?? t.needs_you ?? null,
     pending_action_ids: list(t.pending_action_ids),
-    autonomy: (["observe", "propose", "auto-low-risk"].includes(str(t.autonomy)) ? str(t.autonomy) : str(t.autonomy) === "autonomous" ? "auto-low-risk" : str(t.autonomy) === "assist" ? "propose" : "propose") as Autonomy,
+    autonomy: (["observe", "propose", "auto-low-risk"].includes(str(t.autonomy)) ? str(t.autonomy) : str(t.autonomy) === "autonomous" ? "auto-low-risk" : ["assist", "recommend"].includes(str(t.autonomy)) ? "propose" : "propose") as Autonomy,
     schedule: (Array.isArray(t.schedule) ? t.schedule : []).map((j: Any) => ({ job: str(j.job), every_s: num(j.every_s, 60), last_run: j.last_run ? toTs(j.last_run) : null, next_run: j.next_run ? toTs(j.next_run) : null })),
     instructions: str(t.instructions),
     enabled,
@@ -188,7 +189,8 @@ export function normTeammate(t: Any): Teammate {
       mttr_s: stats.mttr_s == null ? null : num(stats.mttr_s),
       success_rate: sr,
       insights: num(stats.insights),
-      spend_usd: num(spend?.usd),
+      auto_resolved: stats.auto_resolved != null ? num(stats.auto_resolved) : undefined,
+      spend_usd: num(spend?.usd ?? stats.spend_usd),
       tokens: num(spend?.tokens_in) + num(spend?.tokens_out),
       estimated: spend?.estimated !== false,
     },
@@ -203,7 +205,7 @@ export function normActivity(a: Any, i = 0): TeammateActivity {
     kind: str(a.kind ?? a.type, "note").toLowerCase(),
     text: str(a.text ?? a.msg ?? a.detail),
     incident_id: a.incident_id != null ? str(a.incident_id) : undefined,
-    data: a.data,
+    data: a.severity ? { ...(a.data ?? {}), severity: a.severity } : a.data,
     teammate_id: a.teammate_id != null ? str(a.teammate_id) : undefined,
   };
 }
@@ -233,7 +235,7 @@ export function summarize(fleet: Teammate[], raw?: Any | null): FleetSummary {
   return {
     on_duty: num(raw?.on_duty, fleet.filter((t) => t.enabled && !t.paused).length),
     investigating: num(raw?.investigating, fleet.filter((t) => t.status === "investigating").length),
-    waiting: num(raw?.waiting, fleet.filter((t) => t.status === "waiting").length),
+    waiting: num(raw?.waiting ?? raw?.waiting_on_you, fleet.filter((t) => t.status === "waiting").length),
     paused: num(raw?.paused, fleet.filter((t) => t.status === "paused").length),
     auto_resolved_today: raw?.auto_resolved_today != null ? num(raw.auto_resolved_today) : null,
     resolved_today: raw?.resolved_today != null ? num(raw.resolved_today) : null,

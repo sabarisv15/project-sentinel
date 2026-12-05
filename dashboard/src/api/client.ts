@@ -171,7 +171,8 @@ export const api = {
     run(async () => {
       const r: any = await http("/api/teammates");
       const list = (Array.isArray(r) ? r : r?.teammates ?? []).map(normTeammate);
-      return { teammates: list, summary: summarize(list, r?.summary) };
+      const sum = r?.summary ?? (await http<any>("/api/fleet/summary").catch(() => null));
+      return { teammates: list, summary: summarize(list, sum) };
     }, (m) => ({ teammates: m.listTeammates(), summary: m.fleetSummary() })),
   teammate: (id: string, activity = 40): Promise<TeammateDetail | null> =>
     run(async () => normTeammateDetail(await http(`${tpath(id)}?activity=${activity}`)), (m) => m.getTeammate(id)),
@@ -186,7 +187,7 @@ export const api = {
   messageTeammate: (id: string, text: string): Promise<ChatReply> =>
     run(async () => {
       const r: any = await post(`${tpath(id)}/message`, { text }, 65000);
-      return { reply: String(r?.reply ?? ""), evidence: (r?.evidence ?? []).map((e: any) => (typeof e === "string" ? e : e?.text ?? JSON.stringify(e))), source: String(r?.source ?? "arcmate"), ts: Number(r?.ts ?? Date.now() / 1000) };
+      return { reply: String(r?.reply ?? r?.answer ?? ""), evidence: (r?.evidence ?? []).map((e: any) => (typeof e === "string" ? e : e?.text ?? JSON.stringify(e))), source: String(r?.source ?? "arcmate"), ts: Number(r?.ts ?? Date.now() / 1000) };
     }, (m) => m.sendMessage(id, text)),
   teammateActivity: (id: string, limit = 50): Promise<TeammateActivity[]> =>
     run(async () => {
@@ -222,14 +223,18 @@ export const api = {
     const prev = onboardPrev.get(sid);
     const said = text ?? Object.values(answers).join(" · ");
     const base = prev ? { ...prev, turns: [...prev.turns, { role: "user" as const, text: said, reasoning: [], ts: Date.now() / 1000 }] } : undefined;
-    const s = normSession(await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/answer`, { answers, text: said }, 65000), base);
+    let r: any = null;
+    for (const [question_id, answer] of Object.entries(answers)) {
+      r = await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/answer`, { question_id, answer }, 65000);
+    }
+    const s = normSession(r ?? {}, base);
     onboardPrev.set(sid, s);
     return s;
   },
   onboardConfirm: async (sid: string, d: TeammateDraft): Promise<Teammate> => {
     if (!localOnboard.has(sid)) {
       try {
-        const r: any = await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/confirm`, { draft: d });
+        const r: any = await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/confirm`, {});
         return normTeammate(r?.teammate ?? r);
       } catch (e) {
         if (!unavailable(e)) throw e;
@@ -264,7 +269,7 @@ export function subscribeEvents(fn: (e: SentinelEvent) => void): () => void {
       } catch { /* ignore keepalives */ }
     };
     es.onmessage = handle();
-    for (const t of ["anomaly", "incident", "action", "timeline", "metric", "teammate", "insight"]) es.addEventListener(t, handle(t) as EventListener);
+    for (const t of ["anomaly", "incident", "action", "timeline", "metric", "teammate", "insight", "activity"]) es.addEventListener(t, handle(t) as EventListener);
     es.onopen = () => { if (unsubMock) { unsubMock(); unsubMock = null; } };
     es.onerror = () => {
       es?.close();

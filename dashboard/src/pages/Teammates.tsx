@@ -25,7 +25,7 @@ function Card({ t }: { t: Teammate }) {
         <span>{t.current_task?.text ?? (t.paused ? "Paused by operator" : "Watching its scope, all quiet")}</span>
       </div>
       <dl className="tm-stats">
-        <div><dt>Incidents</dt><dd>{s.incidents_handled}</dd></div>
+        <div><dt>Handled</dt><dd>{s.incidents_handled}</dd></div>
         <div><dt>MTTR</dt><dd>{fmtDur(s.mttr_s)}</dd></div>
         <div><dt>Success</dt><dd>{s.success_rate == null ? "—" : `${Math.round(s.success_rate * 100)}%`}</dd></div>
         <div><dt>Spend</dt><dd title={s.estimated ? "Estimated LLM spend" : undefined}>${s.spend_usd.toFixed(2)}{s.estimated ? "*" : ""}</dd></div>

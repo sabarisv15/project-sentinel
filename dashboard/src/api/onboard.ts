@@ -88,7 +88,12 @@ export function normQuestion(q: Any, i = 0): OnboardQuestion {
 export function normDraft(d: Any | null | undefined, prev: OnboardDraft = emptyDraft()): OnboardDraft {
   if (!d) return prev;
   const sc = d.scope && typeof d.scope === "object" && !Array.isArray(d.scope) ? d.scope : { services: d.scope ?? d.services, signals: d.signals };
-  const th = Array.isArray(d.thresholds ?? d.slos) ? (d.thresholds ?? d.slos) : [];
+  const rawTh = d.thresholds ?? d.slos;
+  const th: Any[] = Array.isArray(rawTh) ? rawTh : rawTh && typeof rawTh === "object"
+    ? Object.entries(rawTh as Any).flatMap(([svc, v]: [string, any]) => [
+      ...(v?.p95_ms != null ? [{ svc, metric: "p95", op: ">", value: v.p95_ms, unit: " ms", basis: v.why ?? "" }] : []),
+      ...(v?.error_rate != null ? [{ svc, metric: "error rate", op: ">", value: +(Number(v.error_rate) * (v.error_rate < 1 ? 100 : 1)).toFixed(2), unit: "%", basis: "" }] : []),
+    ]) : [];
   const pol = d.policy ?? d.autonomy_limits ?? {};
   return {
     ...prev,
@@ -96,13 +101,13 @@ export function normDraft(d: Any | null | undefined, prev: OnboardDraft = emptyD
     services: sc.services != null ? list(sc.services) : prev.services,
     signals: sc.signals != null ? list(sc.signals) : prev.signals,
     thresholds: th.length ? th.map((t: Any) => ({ svc: str(t.svc ?? t.service), metric: str(t.metric ?? t.signal), op: str(t.op, ">"), value: Number(t.value ?? t.threshold ?? 0), unit: str(t.unit), basis: str(t.basis ?? t.reason) })) : prev.thresholds,
-    critical_hours: str(d.critical_hours ?? d.hours, prev.critical_hours),
+    critical_hours: str(d.critical_hours ?? d.hours ?? d.maintenance_window, prev.critical_hours),
     auto_heal: list(d.auto_heal ?? pol.auto_heal ?? pol.auto).length ? list(d.auto_heal ?? pol.auto_heal ?? pol.auto) : prev.auto_heal,
-    critical: list(d.critical ?? pol.critical ?? pol.ask).length ? list(d.critical ?? pol.critical ?? pol.ask) : prev.critical,
+    critical: list(d.critical_requires_human ?? d.critical ?? pol.critical ?? pol.ask).length ? list(d.critical_requires_human ?? d.critical ?? pol.critical ?? pol.ask) : prev.critical,
     autonomy: (["observe", "propose", "auto-low-risk"].includes(str(d.autonomy)) ? d.autonomy : prev.autonomy) as Autonomy,
     escalation: str(d.escalation, prev.escalation),
-    runbooks: d.runbooks != null ? list(d.runbooks) : prev.runbooks,
-    schedule: Array.isArray(d.schedule) ? d.schedule.map((j: Any) => ({ job: str(j.job), every_s: Number(j.every_s ?? 60) })) : prev.schedule,
+    runbooks: d.runbooks != null || d.runbook_notes != null ? list(d.runbooks ?? d.runbook_notes) : prev.runbooks,
+    schedule: Array.isArray(d.schedule) ? d.schedule.map((j: any) => (typeof j === "string" ? { job: j.split(/\s/)[0], every_s: Number(j.match(/(\d+)\s*s/)?.[1] ?? (/(\d+)\s*m/.test(j) ? Number(j.match(/(\d+)\s*m/)![1]) * 60 : 60)) } : { job: str(j.job), every_s: Number(j.every_s ?? 60) })) : prev.schedule,
     instructions: str(d.instructions, prev.instructions),
   };
 }
@@ -114,12 +119,15 @@ export function normSession(r: Any, prev?: OnboardSession): OnboardSession {
     reasoning: list(m.reasoning ?? m.thoughts),
   });
   if (msgs) { turns.length = 0; msgs.forEach((m: Any) => turns.push(toTurn(m))); }
-  else if (r.reply || r.message || r.reasoning) turns.push(toTurn({ role: "arcmate", text: r.reply ?? r.message ?? "", reasoning: r.reasoning }));
+  else if (r.reply || r.message || r.reasoning) {
+    const reasoning = typeof r.reasoning === "string" ? r.reasoning.split(/\n+|(?<=\.)\s+(?=[A-Z])/).map((x: string) => x.trim()).filter(Boolean) : r.reasoning;
+    turns.push(toTurn({ role: "arcmate", text: r.reply ?? r.message ?? (r.done ? "That's everything. Review and confirm." : "Here's what I inferred. A couple of questions:"), reasoning }));
+  }
   return {
     sid: str(r.sid ?? r.session_id ?? r.id ?? prev?.sid),
     turns,
     questions: (Array.isArray(r.questions) ? r.questions : r.question ? [r.question] : []).map(normQuestion),
-    draft: normDraft(r.draft ?? r.config, prev?.draft),
+    draft: normDraft({ ...(r.inferred ?? {}), ...(r.draft ?? r.config ?? {}), ...(r.summary ?? {}) }, prev?.draft),
     done: Boolean(r.done ?? r.complete ?? r.ready),
     source: str(r.source) === "arcmate" ? "arcmate" : "builtin",
   };
@@ -310,7 +318,7 @@ export class LocalOnboarding {
         d.runbooks = raw.split(/ · |;|\n/).map((x) => x.trim()).filter(Boolean);
         why.push(`Noted ${d.runbooks.length} runbook rule${d.runbooks.length > 1 ? "s" : ""}.`);
       } else if (topic === "schedule") {
-        d.schedule = /daily/.test(a) ? [{ job: "digest", every_s: 86400 }] : /1m only|every 1m/.test(a) ? [{ job: "health", every_s: 60 }] : [{ job: "health", every_s: 30 }, { job: "predictive", every_s: 60 }];
+        d.schedule = /daily/.test(a) ? [{ job: "digest", every_s: 86400 }] : /1m only/.test(a) || (/every 1m/.test(a) && !/30s|forecast/.test(a)) ? [{ job: "health", every_s: 60 }] : [{ job: "health", every_s: 30 }, { job: "predictive", every_s: 60 }];
         if (d.signals.includes("cost")) d.schedule.push({ job: "cost", every_s: 3600 });
         why.push(`Schedule: ${d.schedule.map((j) => `${j.job} every ${j.every_s >= 3600 ? `${j.every_s / 3600}h` : j.every_s >= 60 ? `${j.every_s / 60}m` : `${j.every_s}s`}`).join(", ")}.`);
       } else if (topic === "name") {

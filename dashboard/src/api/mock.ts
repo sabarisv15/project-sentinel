@@ -441,7 +441,7 @@ export class MockBackend {
     const mine = this.incidents.filter((i) => i.owner?.id === tm.id && i.status !== "resolved");
     const pendingActs = mine.flatMap((i) => i.actions.filter((a) => a.status === "pending_approval"));
     const helping = this.incidents.find((i) => i.status !== "resolved" && i.consulted.some((c) => c.id === tm.id));
-    let status: TeammateStatus = !tm.enabled ? "disabled" : tm.paused ? "paused" : pendingActs.length ? "waiting" : mine.length || helping || (tm as any)._sweeping ? "investigating" : "idle";
+    let status: TeammateStatus = !tm.enabled ? "disabled" : tm.paused ? "paused" : pendingActs.length ? "waiting" : mine.length || helping ? "investigating" : "idle";
     const cur = mine[0];
     const pa = pendingActs[0];
     const current_task: CurrentTask | null = status === "paused" || status === "disabled" ? null
@@ -450,7 +450,7 @@ export class MockBackend {
       : (tm as any)._sweeping ? { kind: "job", text: "First baseline sweep over its scope", since: tm.created_ts }
       : null;
     const resolved = this.incidents.filter((i) => i.owner?.id === tm.id && i.status === "resolved");
-    if (status === "investigating" && !cur && !helping && !(tm as any)._sweeping) status = "idle";
+    if (status === "investigating" && !cur && !helping) status = "idle";
     return {
       ...tm, status, current_task,
       waiting_reason: pa ? `${pa.risk === "high" ? "High-risk" : "Critical"} ${pa.kind} on ${pa.svc}${pa.svc.includes("db") ? " (database tier)" : ""} needs your approval` : null,
@@ -499,9 +499,8 @@ export class MockBackend {
   /** New ArcMates start working immediately: a baseline sweep over their scope, then their schedule. */
   private firstSweep(tm: Teammate) {
     const svcs = this.overview().services.filter((s) => inScope(tm, s.name));
-    tm.status = "investigating";
     (tm as any)._sweeping = true;
-    this.act(tm.id, "investigating", `Starting first baseline sweep over ${svcs.map((s) => s.name).join(", ")}`, undefined, now() + 1);
+    this.act(tm.id, "sweep", `On duty. Starting first baseline sweep over ${svcs.map((s) => s.name).join(", ")}`, undefined, now() + 0.2);
     svcs.forEach((s, i) => setTimeout(() => {
       this.act(tm.id, "finding", `Baseline ${s.name}: p95 ${s.latency_p95_ms.toFixed(0)}ms, errors ${(s.error_rate * 100).toFixed(2)}%, cpu ${s.cpu.toFixed(0)}%, ${s.replicas} replica(s), ${s.status === "ok" ? "healthy" : s.status}`);
     }, 900 * (i + 1)));

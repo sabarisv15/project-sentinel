@@ -1,7 +1,7 @@
 export type Health = "ok" | "degraded" | "down" | "unknown";
 export type Mode = "observe" | "assist" | "autonomous";
 export type Severity = "critical" | "high" | "medium" | "low";
-export type Risk = "low" | "medium" | "high";
+export type Risk = "low" | "medium" | "high" | "critical";
 
 export interface Service {
   name: string;
@@ -83,6 +83,8 @@ export interface Action {
   approved_by: string | null;
   result: Record<string, unknown> | null;
   risk: Risk;
+  approval_required?: boolean;
+  approval_reason?: string | null;
 }
 
 export interface TimelineEntry {

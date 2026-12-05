@@ -71,11 +71,11 @@ const KIND_LABEL: Record<string, string> = {
   assigned: "Assigned", consult: "Consult", investigating: "Working", finding: "Finding", rca: "Root cause", action_proposed: "Proposed",
   waiting_approval: "Needs you", approval_required: "Needs you", approved: "Approved", rejected: "Declined", handoff: "Handoff", fallback: "Fallback",
   insight: "Insight", message: "You", reply: "Reply", paused: "Paused", resumed: "Resumed", created: "Joined", updated: "Updated", error: "Error",
-  auto_healed: "Auto-healed", resolved: "Resolved",
+  auto_healed: "Auto-healed", resolved: "Resolved", sweep: "Sweep", status: "Status",
 };
 export function ActivityRow({ a }: { a: TeammateActivity }) {
   const healed = isAutoHealed(a);
-  const crit = a.kind === "waiting_approval" || a.kind === "approval_required";
+  const crit = a.kind === "waiting_approval" || a.kind === "approval_required" || (a as any).data?.severity === "crit" || (a as any).severity === "crit";
   return (
     <li className={`act act-${a.kind}${healed ? " healed" : ""}${crit ? " crit" : ""}`}>
       <span className="act-k">{healed ? "Auto-healed ✓" : KIND_LABEL[a.kind] ?? a.kind.replace(/_/g, " ")}</span>

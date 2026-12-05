@@ -13,7 +13,7 @@ export const SevBadge = ({ sev }: { sev: Severity }) => <span className={`badge 
 
 export const RiskBadge = ({ risk }: { risk: Risk }) => (
   <span className={`badge risk-${risk}`} title={`${risk} risk action`}>
-    {risk === "high" ? "▲" : risk === "medium" ? "◆" : "●"} {risk} risk
+    {risk === "critical" ? "■" : risk === "high" ? "▲" : risk === "medium" ? "◆" : "●"} {risk} risk
   </span>
 );
 

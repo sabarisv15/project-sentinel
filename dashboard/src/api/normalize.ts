@@ -50,6 +50,7 @@ export function normSeverity(v: unknown): Severity {
 
 export function normRisk(v: unknown): Risk {
   const s = str(v).toLowerCase();
+  if (s === "critical" || s === "crit") return "critical";
   if (s === "high") return "high";
   if (s === "medium" || s === "med") return "medium";
   return "low";
@@ -184,6 +185,8 @@ export function normAction(a: Any): Action {
     approved_by: a.approved_by ?? null,
     result: parseJSON(a.result ?? a.result_json, null),
     risk: normRisk(a.risk),
+    approval_required: a.approval_required == null ? undefined : Boolean(a.approval_required),
+    approval_reason: a.approval_reason ?? null,
   };
 }
 
@@ -262,6 +265,7 @@ const ref = (x: unknown): TeammateRef | null => {
 };
 /** Incident ownership fields, in whatever shape the backend sends (incident fields or /assignment). */
 export function incidentOwners(i: Any): { owner: TeammateRef | null; consulted: TeammateRef[] } {
+  if (i.assignment && typeof i.assignment === "object" && !i.owner_teammate && !i.owner) i = { ...i.assignment, ...i, assignment: undefined };
   const owner = ref(i.owner_teammate ?? i.owner ?? i.owner_id ?? i.teammate_id ?? null);
   const c = i.consulted_teammates ?? i.consulted ?? i.consults ?? [];
   const consulted = (Array.isArray(c) ? c : []).map(ref).filter((x): x is TeammateRef => !!x && x.id !== owner?.id);

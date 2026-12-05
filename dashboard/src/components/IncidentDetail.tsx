@@ -25,7 +25,7 @@ export function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => vo
   const pending = needsApproval(a);
   const plan = (a.params as any)?.rollback_plan;
   const P = (a.params ?? {}) as any;
-  const META = new Set(["rollback_plan", "dry_run", "rationale", "proposer", "runbook", "reasons", "blast_radius", "evidence", "pre_state", "reason"]);
+  const META = new Set(["rollback_plan", "dry_run", "rationale", "proposer", "runbook", "reasons", "blast_radius", "evidence", "pre_state", "reason", "snapshot"]);
   const params = Object.entries(P).filter(([k, v]) => !META.has(k) && (typeof v !== "object" || v === null));
   const checks: string[] = Array.isArray(P.dry_run?.checks) ? P.dry_run.checks : [];
   const reasons: string[] = Array.isArray(P.reasons) ? P.reasons : [];
@@ -35,7 +35,7 @@ export function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => vo
     if (!approve) {
       reason = window.prompt("Reason for rejecting this action?", "Not safe right now") ?? "";
       if (reason === "" && !window.confirm("Reject without a reason?")) return;
-    } else if (a.risk === "high" && !window.confirm(`Approve HIGH-risk action ${a.kind} on ${a.svc}?`)) return;
+    } else if ((a.risk === "high" || a.risk === "critical") && !window.confirm(`Approve ${a.risk.toUpperCase()}-risk action ${a.kind} on ${a.svc}?`)) return;
     setBusy(true);
     try {
       const r: any = approve ? await api.approve(a.id, operator) : await api.reject(a.id, operator, reason);
@@ -55,6 +55,9 @@ export function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => vo
           <RiskBadge risk={a.risk} />
           <StateBadge state={a.status} />
         </div>
+        {pending && (a.approval_required || a.risk === "critical") && (
+          <div className="needs-you compact"><span className="needs-tag">Waiting on you</span><span className="needs-reason">{a.approval_reason || "Critical action: human approval required"}</span></div>
+        )}
         {P.rationale && <div className="sub" style={{ color: "#cbd5e1" }}>{String(P.rationale)}</div>}
         <div className="sub">
           {plan ? `Rollback plan: ${plan} ` : ""}
