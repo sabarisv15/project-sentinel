@@ -62,6 +62,10 @@ def default_specs() -> dict[str, dict[str, Any]]:
         specs["api"] = {"cmd": [PY, "-m", "uvicorn", "sentinel.api:app", "--host", host, "--port", str(api_port()),
                                 "--log-level", "warning"], "kind": "infra",
                         "health": f"http://127.0.0.1:{api_port()}/api/overview"}
+    if os.environ.get("SENTINEL_AGENT_BACKEND", "").lower() == "arcmate":
+        # agent gateway (:8010) + supervised `arc-rc1 arcmate serve` (:47970), loopback only
+        specs["arcmate"] = {"cmd": [PY, "-m", "sentinel.agents.arcmate_backend", "serve"], "kind": "infra",
+                            "health": os.environ.get("ARCMATE_URL", "http://127.0.0.1:47970") + "/health"}
     return specs
 
 

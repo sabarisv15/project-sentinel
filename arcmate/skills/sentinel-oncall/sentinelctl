@@ -53,6 +53,9 @@ def _req(method: str, path: str, params: dict | None = None, body: dict | None =
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("content-type", "application/json")
+    adm = os.environ.get("SENTINEL_ADMIN_TOKEN")
+    if adm:
+        req.add_header("X-Sentinel-Token", adm)
     tok = os.environ.get("SENTINEL_API_TOKEN")
     if tok:
         req.add_header("authorization", f"Bearer {tok}")

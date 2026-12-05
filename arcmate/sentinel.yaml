@@ -52,7 +52,7 @@ team:
   max_agents: 8
   max_depth: 1
   isolated_workspaces: false
-  sub_max_steps: 20
+  sub_max_steps: 8
 
 scheduler: {enabled: false, tick_s: 5, utc_offset_min: 330}
 server: {host: 127.0.0.1, port: 47970, token_env: ARCMATE_TOKEN}
