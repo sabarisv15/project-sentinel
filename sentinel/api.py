@@ -130,8 +130,16 @@ def _incident_full(iid: int) -> dict:
                 break
     inc["verification"] = ver
     inc["tried"] = info.get("tried", [])
+    _with_assignment(inc)
+    return inc
+
+
+def _with_assignment(inc: dict) -> dict:
     fl = engine().fleet
-    inc["assignment"] = fl.assignment(iid) if fl else {"owner": None, "consults": []}
+    a = fl.assignment(inc["id"]) if fl else {"owner": None, "consults": []}
+    inc["assignment"] = a
+    inc["owner_teammate"] = a["owner"]  # eval/UI aliases
+    inc["consulted_teammates"] = a["consults"]
     return inc
 
 
@@ -207,6 +215,7 @@ def incidents(status: str | None = None, limit: int = 100):
     for inc in out:
         info = engine().board_info(inc["id"]) or {}
         inc["phase"] = info.get("phase", "done" if inc["status"] in ("resolved", "closed") else "unknown")
+        _with_assignment(inc)
     return out
 
 

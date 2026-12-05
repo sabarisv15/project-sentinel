@@ -141,7 +141,11 @@ def test_api(tmp_path, monkeypatch):
         eng = api.engine()
         iid = eng.db.create_incident("payments: down", "sev1", ["payments"], 90)
         eng.fleet.route(iid, ["payments"], "payments: down")
-        assert c.get(f"/api/incidents/{iid}").json()["assignment"]["owner"]["name"] == "Payments On-call"
+        inc = c.get(f"/api/incidents/{iid}").json()
+        assert inc["assignment"]["owner"]["name"] == "Payments On-call"
+        assert inc["owner_teammate"]["id"] == 1 and inc["owner_teammate"]["slug"] == "payments-oncall"
+        assert isinstance(inc["consulted_teammates"], list)
+        assert c.get("/api/incidents").json()[0]["owner_teammate"]["id"] == 1
         s = c.get("/api/fleet/summary").json()
         assert s["investigating"] == 1 and s["total"] == 6
         assert c.delete(f"/api/teammates/{t['id']}", headers=h).json()["ok"]
@@ -222,3 +226,21 @@ def test_api_onboarding_confirm_persists(tmp_path, monkeypatch):
         d = c.get(f"/api/teammates/{t['id']}").json()
         assert d["name"] == t["name"] and any(a["kind"] == "sweep" for a in d["activity"])
         assert len(c.get("/api/teammates").json()) == 6
+def test_bad_deploy_root_owner_leads_release_guard_consulted(fleet):
+    db = fleet.db
+    # symptoms first show on gateway; RCA finds a bad deploy on payments
+    iid = db.create_incident("gateway: errors", "sev2", ["gateway", "orders", "payments"], 60)
+    assert fleet.route(iid, ["gateway", "orders", "payments"], "gateway: error rate")["owner"]["slug"] == "edge-orders"
+    a = fleet.on_rca(iid, {"root_cause_service": "payments", "fault": "bad_deploy"})
+    assert a["owner"]["slug"] == "payments-oncall"
+    assert {"edge-orders", "release-guard"} <= {c["slug"] for c in a["consults"]}
+    assert by_name(fleet, "Edge & Orders Guardian")["status"] == "on_duty"
+    assert by_name(fleet, "Payments On-call")["status"] == "investigating"
+
+
+@pytest.mark.parametrize("svc,slug", [("payments", "payments-oncall"), ("gateway", "edge-orders"),
+                                      ("orders", "edge-orders"), ("dbproxy", "db-guardian"),
+                                      ("inventory", "db-guardian")])
+def test_owner_by_service(fleet, svc, slug):
+    iid = fleet.db.create_incident(f"{svc}: latency", "sev3", [svc], 10)
+    assert fleet.route(iid, [svc], f"{svc}: latency p95")["owner"]["slug"] == slug
