@@ -38,6 +38,8 @@ ACTION_PLAIN = {
 SERVICE_PLAIN = {"dbproxy": "the database proxy", "gateway": "the gateway", "payments": "payments",
                  "orders": "orders", "inventory": "inventory", "auth": "sign-in", "search": "search"}
 
+DEP_PLAIN = {"dbproxy": "the database", "inventory": "the stock service"}
+
 FINAL_PROMPT = ("Rewrite for a non-engineer manager in at most 3 short sentences: what broke, what you did, is it "
                 "fixed now. No config keys, no numbers except time to fix, no jargon. Write as the ArcMate (\"I\"). "
                 "Reply with the rewritten text only.")
@@ -183,6 +185,10 @@ def incident_line(inc: dict) -> str:
     key = str(rca.get("fault") or "") or fault_key(rest or title)
     what = FAULT_NOW.get(key, "has a problem")
     name = _cap(svc_name(svc))
+    if key == "dependency_timeout":  # "Payments calls to the database are hanging"
+        dep = rca.get("dependency") or next((x for x in services if x and x != svc), None)
+        if dep:
+            return f"{name} calls to {DEP_PLAIN.get(str(dep), svc_name(dep))} are hanging"
     if what.split()[0] in ("memory", "CPU", "calls"):
         return f"{name}{chr(39) if name.endswith('s') else chr(39) + 's'} {what}"
     return f"{name} {what}"

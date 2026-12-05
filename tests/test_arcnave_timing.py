@@ -59,7 +59,7 @@ def test_helper_noise_collapses_and_order_is_kept(tmp_path, monkeypatch):
     titles = [e["title"] for e in mine]
     inv = [e for e in mine if "investigating" in e["title"]]
     assert len(inv) == 1 and inv[0]["title"] == f"INC-{iid}: investigating with 3 helpers"
-    assert "metrics analyst, logs analyst and deps analyst" in inv[0]["body"]
+    assert inv[0]["body"].endswith("I'm checking with 3 helpers.") and "INC-" not in inv[0]["body"]
     assert not any("Helper" in x or "helper finished" in e["body"] for x, e in zip(titles, mine))
     assert "session tm-1" not in " ".join(e["body"] for e in mine)
     ts = [e["ts"] for e in mine]
@@ -78,3 +78,22 @@ def test_worker_posts_in_original_time_order(tmp_path, monkeypatch):
         time.sleep(0.05)
     mine = [e["ts"] for e in sent if e.get("incident_id") == f"INC-{iid}"]
     assert mine[:2] == [t + 1, t + 5]
+
+
+def test_one_assigned_and_detected_card_and_plain_start(tmp_path, monkeypatch):
+    db, iid = _setup(tmp_path, monkeypatch)
+    sent = []
+    m = arcnave.Mirror(db, post_fn=lambda aid, ev: sent.append(ev) or (201, {}))
+    for n, k in enumerate(["detected", "assigned", "assigned", "detected"]):
+        for tid, ev in m.translate({"incident_id": iid, "actor": "router", "kind": k, "text": k, "ts": 1.0 + n}):
+            m._send(tid, ev)
+    bodies = [e["body"] for e in sent if e.get("incident_id") == f"INC-{iid}"]
+    assert bodies.count("I'm the owner of this incident.") == 1
+    starts = [b for b in bodies if b.endswith("I'm on it.")]
+    assert len(starts) == 1 and not starts[0].startswith("INC-")
+
+
+def test_chaos_owner_name_is_friendly():
+    from sentinel import plain
+    assert plain.display_name("Payments On-call") == "Payments Buddy"
+    assert plain.display_name("My Own Mate") == "My Own Mate"

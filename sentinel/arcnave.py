@@ -426,6 +426,7 @@ class Mirror:
     def __init__(self, db=None, post_fn=None):
         self.db = db
         self.post_fn = post_fn or post_event
+        self.once: set = set()  # (incident, kind) already posted: detected / assigned
         self.final: dict[int, dict] = {}  # incident -> the one final card (owner, plain body, original time)
         self.notes: dict[int, list[str]] = {}  # incident -> the ArcMate's own wrap-up texts (merged into Show more)
         self.q: queue.Queue = queue.Queue(maxsize=2000)
@@ -435,6 +436,7 @@ class Mirror:
         self.titles: dict[int, str] = {}
         self.pending: dict[int, dict] = {}
         self.round: dict[int, int] = {}
+        self.inv_ts: dict[int, float] = {}
         self.last_insight: dict[str, float] = {}
         self.stats = {"posted": 0, "failed": 0, "dropped": 0, "last_error": ""}
         self._th: threading.Thread | None = None
@@ -628,8 +630,12 @@ class Mirror:
                                             "replace": replace}))
         else:
             body, full = text, None
+            if kind in ("detected", "assigned"):  # one card each per incident (re-routes / replays post twice)
+                if (int(iid), kind) in self.once:
+                    return out
+                self.once.add((int(iid), kind))
             if kind == "detected":
-                body = f"INC-{iid} · {plain.incident_line(inc)}. I'm on it."
+                body = f"{plain.incident_line(inc)}. I'm on it."
                 full = f"{text}\n\nSeverity {inc.get('severity', '?')}, services {', '.join(inc.get('services') or [])}."
             elif kind == "assigned":
                 body, full = "I'm the owner of this incident.", text
@@ -665,17 +671,19 @@ class Mirror:
             inc = self._incident(i)
             hs = p["helpers"]
             n = len(hs)
-            names = ", ".join(hs[:-1]) + f" and {hs[-1]}" if n > 1 else (hs[0] if hs else "")
             self.round[i] = self.round.get(i, 0) + 1
+            first = self.round[i] == 1
+            p["ts"] = self.inv_ts.setdefault(i, p["ts"])  # ONE investigating card per incident, updated in place
             out.append((owner, {
                 "incident_id": i, "step": "investigating", "kind": "incident_step", "severity": inc.get("severity"),
                 "status": inc.get("status"), "incident_title": inc.get("title"), "link": f"/ops/#/incidents/{i}",
                 "source": "sentinel", "ts": p["ts"], "helpers": hs,
                 "title": f"INC-{i}: investigating with {n} helper{'s' if n != 1 else ''}" if n else
                          f"INC-{i}: investigating",
-                "body": (f"I'm on it: {names} are checking INC-{i} in parallel." if n else
-                         f"I'm investigating INC-{i}."),
-                "dedupe_key": f"INC-{i}-investigating-{int(p['ts'] * 1000)}"}))
+                "body": f"{plain.incident_line(inc)}. " + (f"I'm checking with {n} helper{'s' if n != 1 else ''}."
+                                                           if n else "I'm looking into it."),
+                "full": f"Helpers: {', '.join(hs)}." if n else None,
+                "dedupe_key": f"INC-{i}-investigating", "replace": not first}))
         return out
 
     def _name(self, tid) -> str | None:
