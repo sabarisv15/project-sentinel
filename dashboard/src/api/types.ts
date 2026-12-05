@@ -48,7 +48,17 @@ export interface Evidence {
   ts?: number;
 }
 
+export interface Cause {
+  svc: string;
+  fault: string;
+  confidence: number; // 0..1
+  why: string;
+  evidence: Evidence[];
+  primary: boolean;
+}
+
 export interface RCA {
+  causes: Cause[]; // primary first; 1 usually, 2-3 for compound incidents
   root_cause: string;
   explanation: string;
   confidence: number; // 0..1

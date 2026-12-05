@@ -534,9 +534,44 @@ def investigate(context: dict, use_llm: bool = True) -> dict:
     return fallback_rca(context, "llm disabled")
 
 
+# faults with strong evidence of their own (not just symptoms propagated from a dependency)
+INTRINSIC = ("bad_deploy", "crash", "memory_leak", "cpu_spike", "db_pool_exhaustion")
+
+
+def find_causes(out: dict, ctx: dict, max_causes: int = 3) -> list[dict]:
+    """Primary root cause plus independent co-occurring causes (compound incidents), e.g. a bad deploy on orders
+    while a memory leak is active on payments. Each cause gets its own remediation."""
+    primary = {"svc": out["root_cause_service"], "fault": out["fault"], "confidence": out["confidence"],
+               "why": out.get("summary", "")[:200], "evidence": out.get("evidence", [])[:3], "primary": True}
+    causes = [primary]
+    if not ctx.get("metrics"):
+        return causes
+    scope = set((ctx.get("incident") or {}).get("services") or []) | {primary["svc"]}
+    try:
+        hyps = hypotheses(ctx)
+    except Exception:
+        return causes
+    for h in hyps:
+        if len(causes) >= max_causes:
+            break
+        if h["svc"] in {c["svc"] for c in causes} or h["fault"] not in INTRINSIC or h["confidence"] < 0.8:
+            continue
+        if scope and h["svc"] not in scope and not any(TOPOLOGY.related(h["svc"], s) for s in scope):
+            continue
+        causes.append({"svc": h["svc"], "fault": h["fault"], "confidence": h["confidence"], "why": h["why"],
+                       "evidence": h["evidence"][:3], "primary": False})
+    return causes
+
+
 def finalize(out: dict, ctx: dict) -> dict:
     """Add UI aliases, recommended runbook and KB signature."""
     svc, fault = out["root_cause_service"], out["fault"]
+    if not out.get("causes"):
+        out["causes"] = find_causes(out, ctx)
+    extra = [c for c in out["causes"] if not c.get("primary") and c["svc"] != svc]
+    if extra and "Additional root cause" not in out.get("summary", ""):
+        out["summary"] = (out.get("summary", "") + " Additional root cause(s): " +
+                          "; ".join(f"{c['fault']} on {c['svc']} ({c['why']})" for c in extra) + ".").strip()
     out["confidence"] = round(float(out["confidence"]), 2)
     out["root_service"] = svc
     out["fault_type"] = fault

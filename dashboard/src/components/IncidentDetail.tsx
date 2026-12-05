@@ -151,6 +151,21 @@ export function IncidentDetail({ id }: { id: string }) {
             <p className="rc">{rca.root_cause}</p>
             {rca.root_service && <div className="muted" style={{ marginBottom: 6 }}>Root service: <b style={{ color: "var(--text)" }}>{rca.root_service}</b>{rca.fault_type ? ` · fault class: ${humanize(rca.fault_type)}` : ""}</div>}
             {rca.explanation && rca.explanation !== rca.root_cause && <p className="explain">{rca.explanation}</p>}
+            {rca.causes.length > 1 && (
+              <ol className="causes" aria-label="Causes">
+                {rca.causes.map((c, k) => (
+                  <li key={k} className={c.primary ? "primary" : ""}>
+                    <div className="cause-h">
+                      <span className={`badge ${c.primary ? "cause-p" : "st"}`}>{c.primary ? "Primary" : "Contributing"}</span>
+                      <b>{humanize(c.fault)}</b><span className="muted">on</span><code>{c.svc}</code>
+                      <span className="cause-conf">{Math.round(c.confidence * 100)}%</span>
+                    </div>
+                    {c.why && <p className="cause-why">{c.why}</p>}
+                    {c.evidence.length > 0 && <ul className="cause-ev">{c.evidence.slice(0, 3).map((e, j) => <li key={j}><span className={`k ${e.kind}`}>{e.kind}</span> <code>{e.text}</code></li>)}</ul>}
+                  </li>
+                ))}
+              </ol>
+            )}
             <div className="conf">
               <span className="muted">Confidence</span>
               <div className="bar" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(rca.confidence * 100)} aria-label="Confidence">

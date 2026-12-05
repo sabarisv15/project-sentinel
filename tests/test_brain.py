@@ -543,3 +543,71 @@ def test_extended_kinds_tiers(db):
     assert s.evaluate("shed_load", "payments", **kw).risk == "low"
     assert s.evaluate("traffic_shift", "payments", {"services": ["payments", "orders"]}, **kw).risk == "critical"
     assert s.evaluate("brand_new_kind", "payments", **kw).verdict == "needs_approval"  # unknown -> critical
+
+
+# ------------------------------------------------------------------ compound incidents / verification message
+def _compound_ctx():
+    """memory leak on payments still active + bad deploy on orders."""
+    from sentinel.agents.investigator import signals
+    now = 1000.0
+
+    def st(base, peak, slope=0.0):
+        return {"now": peak, "max": peak, "min": base, "baseline": base, "mean": (base + peak) / 2, "peak": peak,
+                "peak_ts": now, "slope_per_s": slope, "r2": 0.9, "samples": 30}
+    flat = {s: {"latency_p95_ms": st(40, 60), "error_rate": st(0, 0), "cpu": st(5, 6), "rss_mb": st(80, 81),
+                "up": st(1, 1)} for s in ("gateway", "orders", "payments", "inventory", "dbproxy")}
+    flat["payments"]["rss_mb"] = st(120, 420, 1.5)
+    flat["orders"]["error_rate"] = st(0, 0.45)
+    flat["gateway"]["error_rate"] = st(0, 0.4)
+    ctx = {"incident": {"id": 1, "opened_ts": now, "services": ["gateway", "orders", "payments"]},
+           "metrics": flat, "anomalies": [], "failed_attempts": [],
+           "logs": [{"ref": "L1", "ts": now, "svc": "orders", "level": "ERROR", "count": 12,
+                     "msg": "unhandled exception: KeyError: 'sku'", "exc": "KeyError: 'sku'"},
+                    {"ref": "L2", "ts": now, "svc": "payments", "level": "WARN", "count": 3, "msg": "gc pause 180ms"}],
+           "events": [{"ref": "E1", "ts": now - 20, "svc": "orders", "kind": "deploy", "detail": "1.4.2->1.4.3"}]}
+    ctx["signals"] = signals(ctx)
+    return ctx
+
+
+def test_rca_reports_multiple_root_causes():
+    from sentinel.agents.investigator import fallback_rca
+    r = fallback_rca(_compound_ctx())
+    got = {(c["svc"], c["fault"]) for c in r["causes"]}
+    assert {("orders", "bad_deploy"), ("payments", "memory_leak")} <= got, r["causes"]
+    assert sum(1 for c in r["causes"] if c["primary"]) == 1
+    assert "Additional root cause" in r["summary"]
+
+
+def test_llm_single_cause_is_supplemented(monkeypatch):
+    from sentinel.agents import investigator as inv
+    ctx = _compound_ctx()
+    monkeypatch.setattr(inv.llm, "disabled", lambda: False)
+    monkeypatch.setattr(inv, "llm_rca", lambda c: {
+        "root_cause_service": "payments", "fault": "memory_leak", "confidence": 0.9, "summary": "payments leaks",
+        "evidence": [inv._ev_metric(c, "payments", "rss_mb")], "alternatives": [], "source": "llm",
+        "citations_dropped": 0})
+    r = inv.investigate(ctx, use_llm=True)
+    got = {(c["svc"], c["fault"]) for c in r["causes"]}
+    assert ("orders", "bad_deploy") in got and ("payments", "memory_leak") in got, r["causes"]
+
+
+def test_plan_has_one_action_per_cause(db):
+    from sentinel.agents.remediator import Remediator
+    from sentinel.bus import Bus
+    r = Remediator(db, Bus(), Safeguards(load_policy(), db=db), executor=HealingExecutor(
+        {"target": None, "fixes": set(), "fault": None}))
+    opts = r.plan({"root_cause_service": "payments", "fault": "memory_leak", "causes": [
+        {"svc": "payments", "fault": "memory_leak", "primary": True},
+        {"svc": "orders", "fault": "bad_deploy", "primary": False}]})
+    assert (opts[0]["svc"], opts[1]["svc"], opts[1]["kind"]) == ("payments", "orders", "rollback")
+    assert opts[1]["batch"] and not opts[0]["batch"] and not any(o["batch"] for o in opts[2:])
+
+
+def test_verification_failure_message_is_never_contradictory():
+    from sentinel.engine import failure_reason
+    msg = failure_reason({"healthy": 2, "best_streak": 2, "last_bad": "unhealthy: payments.rss_mb=420"}, 3, 40,
+                         {"ok": True, "detail": "all checks healthy"})
+    assert "all checks healthy" not in msg and "2/3" in msg and "payments.rss_mb" in msg
+    msg2 = failure_reason({"healthy": 0, "best_streak": 0, "last_bad": None}, 3, 40,
+                          {"ok": False, "detail": "unhealthy: orders.error_rate=0.4"})
+    assert "orders.error_rate" in msg2

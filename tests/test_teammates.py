@@ -226,6 +226,45 @@ def test_api_onboarding_confirm_persists(tmp_path, monkeypatch):
         d = c.get(f"/api/teammates/{t['id']}").json()
         assert d["name"] == t["name"] and any(a["kind"] == "sweep" for a in d["activity"])
         assert len(c.get("/api/teammates").json()) == 6
+
+
+def test_signal_only_teammate_consulted_on_matching_signal(fleet):
+    db = fleet.db
+    iid = db.create_incident("gateway: bad deploy", "sev1", ["gateway"], 89)
+    asg = fleet.route(iid, ["gateway"], "gateway: bad deploy")
+    assert asg["owner"]["name"] == "Edge & Orders Guardian"
+    assert [c["name"] for c in asg["consults"]] == ["Release Guard"]
+    iid2 = db.create_incident("payments: down", "sev1", ["payments"], 90)
+    assert fleet.route(iid2, ["payments"], "payments: down")["consults"] == []
+
+
+def test_ask_locks_are_per_session():
+    from sentinel.agents import arcmate_backend as ab
+    a, b = ab._session_lock("tm-4"), ab._session_lock("sentinel-ops-chat")
+    assert a is not b and a is ab._session_lock("tm-4")
+    with a:
+        assert b.acquire(timeout=0.1)
+        b.release()
+
+
+def test_add_consults_after_scope_or_rca_grows(fleet):
+    db = fleet.db
+    iid = db.create_incident("gateway: down", "sev1", ["gateway"], 89)
+    assert fleet.route(iid, ["gateway"], "gateway: down")["consults"] == []
+    seen = []
+    fleet.consult_fn = lambda q, sid: seen.append(sid) or {"answer": "deploy 2.3.2 is new", "source": "arcmate"}
+    for r in fleet.add_consults(iid, ["gateway"], "gateway: bad deploy", [{"metric": "bad_deploy"}]):
+        r["thread"].join(5)
+    assert seen == ["tm-4"]
+    assert fleet.add_consults(iid, ["gateway"], "gateway: bad deploy") == []  # idempotent
+    for r in fleet.add_consults(iid, ["gateway", "dbproxy"], "gateway: bad deploy"):
+        r["thread"].join(5)
+    assert seen == ["tm-4", "tm-3"]
+    names = [c["name"] for c in fleet.assignment(iid)["consults"]]
+    assert names == ["Release Guard", "Database Guardian"]
+    assert len([t for t in db.timeline(iid) if t["kind"] == "consult_reply"]) == 2
+
+
 def test_bad_deploy_root_owner_leads_release_guard_consulted(fleet):
     db = fleet.db
     # symptoms first show on gateway; RCA finds a bad deploy on payments
@@ -234,6 +273,10 @@ def test_bad_deploy_root_owner_leads_release_guard_consulted(fleet):
     a = fleet.on_rca(iid, {"root_cause_service": "payments", "fault": "bad_deploy"})
     assert a["owner"]["slug"] == "payments-oncall"
     assert {"edge-orders", "release-guard"} <= {c["slug"] for c in a["consults"]}
+    # Release Guard was actually consulted (builtin reply here), not just listed
+    assert any(t["kind"] == "consult_reply" and t["text"].startswith("Release Guard") for t in db.timeline(iid))
+    assert len(fleet.on_rca(iid, {"root_cause_service": "payments", "fault": "bad_deploy"})["consults"]) == \
+        len(a["consults"])  # idempotent
     assert by_name(fleet, "Edge & Orders Guardian")["status"] == "on_duty"
     assert by_name(fleet, "Payments On-call")["status"] == "investigating"
 
@@ -244,3 +287,43 @@ def test_bad_deploy_root_owner_leads_release_guard_consulted(fleet):
 def test_owner_by_service(fleet, svc, slug):
     iid = fleet.db.create_incident(f"{svc}: latency", "sev3", [svc], 10)
     assert fleet.route(iid, [svc], f"{svc}: latency p95")["owner"]["slug"] == slug
+
+
+class _Bus:
+    def __init__(self):
+        self.events = []
+
+    def publish(self, kind, data):
+        self.events.append((kind, data))
+
+
+def test_rediagnosis_goes_to_owner_session_and_events_carry_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("SENTINEL_AGENT_BACKEND", "arcmate")
+    from sentinel.agents import arcmate_backend
+    from sentinel.agents.blackboard import IncidentBoard
+    from sentinel.engine import Engine
+    calls = []
+
+    def fake(iid, ctx, timeout_s=None, on_event=None, session_id=None, brief_prefix="", require_new=False):
+        calls.append({"session_id": session_id, "brief": brief_prefix, "require_new": require_new})
+        return {"root_cause_service": "payments", "fault": "bad_deploy", "confidence": 0.9, "summary": "revised",
+                "evidence": [{"metric": "error_rate", "value": 0.4}], "source": "arcmate"}
+
+    monkeypatch.setattr(arcmate_backend, "investigate_incident", fake)
+    bus = _Bus()
+    eng = Engine(db=BrainDB(str(tmp_path / "r.db")), bus=bus)
+    iid = eng.db.create_incident("gateway: errors", "sev2", ["gateway", "payments"], 60)
+    eng.fleet.route(iid, ["gateway", "payments"], "gateway errors")
+    b = IncidentBoard(iid, 1, time.time(), services=["gateway", "payments"], severity="sev2")
+    b.rca = {"root_cause_service": "gateway", "fault": "crash", "confidence": 0.7, "source": "arcmate"}
+    eng.board.boards[iid] = b
+    eng.validate_rca = lambda rca, ctx=None: rca
+    try:
+        eng._job_rediagnose(b)
+    except Exception:
+        pass
+    assert calls and calls[0]["session_id"] == "tm-2" and calls[0]["require_new"]
+    assert "RE-DIAGNOSIS" in calls[0]["brief"]
+    assert (eng.db.get_incident(iid)["rca"] or {}).get("source") == "arcmate"
+    inc_events = [d for k, d in bus.events if k == "incident" and "owner_teammate" in d]
+    assert inc_events and inc_events[-1]["owner_teammate"]["slug"] == "payments-oncall"
