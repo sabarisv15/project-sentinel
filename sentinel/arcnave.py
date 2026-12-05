@@ -27,7 +27,7 @@ import json
 import os
 import queue
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 import threading
 import time
 from pathlib import Path
@@ -263,6 +263,11 @@ STEP = {  # timeline kind -> (step, title template); None = not mirrored
 }
 
 
+COLLAPSE = ("delegated", "escalation", "spawn", "helper_done")  # folded into one "investigating with N helpers" card
+COLLAPSE_WAIT_S = float(os.environ.get("ARCNAVE_COLLAPSE_WAIT_S", "8"))
+BATCH_S = 0.4
+
+
 class Mirror:
     """Turns incident timeline entries into chat events on the right teammate. Thread-safe, non-blocking."""
 
@@ -274,6 +279,8 @@ class Mirror:
         self.carded: set = set()
         self.rca_posted: dict[int, str] = {}
         self.titles: dict[int, str] = {}
+        self.pending: dict[int, dict] = {}
+        self.round: dict[int, int] = {}
         self.last_insight: dict[str, float] = {}
         self.stats = {"posted": 0, "failed": 0, "dropped": 0, "last_error": ""}
         self._th: threading.Thread | None = None
@@ -302,9 +309,27 @@ class Mirror:
 
     def _run(self) -> None:
         while True:
-            kind, item = self.q.get()
+            batch = []
             try:
-                for tid, ev in (self.translate(item) if kind == "timeline" else self.translate_activity(item)):
+                batch.append(self.q.get(timeout=0.5))
+                end = time.time() + BATCH_S  # gather a moment, then post in strict original-time order
+                while time.time() < end:
+                    try:
+                        batch.append(self.q.get(timeout=max(0.01, end - time.time())))
+                    except queue.Empty:
+                        break
+            except queue.Empty:
+                pass
+            batch.sort(key=lambda it: float(it[1].get("ts") or 0))
+            for kind, item in batch:
+                try:
+                    for tid, ev in (self.translate(item) if kind == "timeline" else self.translate_activity(item)):
+                        self._send(tid, ev)
+                except Exception as e:
+                    self.stats["failed"] += 1
+                    self.stats["last_error"] = str(e)[:300]
+            try:
+                for tid, ev in self.flush():
                     self._send(tid, ev)
             except Exception as e:
                 self.stats["failed"] += 1
@@ -355,6 +380,9 @@ class Mirror:
         self.seen.add(key)
         if len(self.seen) > 20000:
             self.seen.clear()
+        if kind in COLLAPSE:
+            self._collect(int(iid), kind, text, float(e.get("ts") or time.time()))
+            return []
         step, title = STEP[kind]
         if kind == "report" and text.strip().lower() in {"[interrupted]", "interrupted", "[cancelled]", "[canceled]", ""}:
             text = "Incident report pending…"  # a cut-off ArcMate reply is never shown raw
@@ -363,7 +391,7 @@ class Mirror:
         base = {"incident_id": int(iid), "step": step, "severity": inc.get("severity"),
                 "status": inc.get("status"), "incident_title": inc.get("title"), "link": f"/ops/#/incidents/{iid}",
                 "source": "sentinel", "ts": e.get("ts") or time.time()}
-        out: list[tuple[int, dict]] = []
+        out: list[tuple[int, dict]] = self.flush(int(iid), force=True)  # keep the incident's order
         # one id source (the Sentinel incident id) and the incident's current title: announce retitles once
         cur = str(inc.get("title") or "")
         prev = self.titles.get(int(iid))
@@ -426,6 +454,44 @@ class Mirror:
             out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: {title.lower()}",
                                        "body": body}))
         out.extend(self._approval_cards(int(iid), owner, base))
+        return out
+
+    # -- helper noise: "delegated" + "investigation started" + N x "helper started" -> ONE card per round
+    def _collect(self, iid: int, kind: str, text: str, ts: float) -> None:
+        if kind == "helper_done":
+            return  # findings carry the substance; "helper finished" is internal
+        p = self.pending.setdefault(iid, {"ts": ts, "helpers": [], "deadline": time.time() + COLLAPSE_WAIT_S})
+        if kind == "spawn":
+            m = re.match(r"spawned helper (?:/root/)?([^:\s]+)", text)
+            name = (m.group(1) if m else "helper").replace("_", " ")
+            if name not in p["helpers"]:
+                p["helpers"].append(name)
+            p["deadline"] = time.time() + 1.5 if len(p["helpers"]) >= 3 else p["deadline"]
+
+    def flush(self, iid: int | None = None, force: bool = False) -> list[tuple[int, dict]]:
+        out = []
+        for i in [iid] if iid is not None else list(self.pending):
+            p = self.pending.get(i)
+            if not p or not (force or time.time() >= p["deadline"]):
+                continue
+            del self.pending[i]
+            owner, _ = self._assign(i)
+            if owner is None:
+                continue
+            inc = self._incident(i)
+            hs = p["helpers"]
+            n = len(hs)
+            names = ", ".join(hs[:-1]) + f" and {hs[-1]}" if n > 1 else (hs[0] if hs else "")
+            self.round[i] = self.round.get(i, 0) + 1
+            out.append((owner, {
+                "incident_id": i, "step": "investigating", "kind": "incident_step", "severity": inc.get("severity"),
+                "status": inc.get("status"), "incident_title": inc.get("title"), "link": f"/ops/#/incidents/{i}",
+                "source": "sentinel", "ts": p["ts"], "helpers": hs,
+                "title": f"INC-{i}: investigating with {n} helper{'s' if n != 1 else ''}" if n else
+                         f"INC-{i}: investigating",
+                "body": (f"I'm on it: {names} are checking INC-{i} in parallel." if n else
+                         f"I'm investigating INC-{i}."),
+                "dedupe_key": f"INC-{i}-investigating-{int(p['ts'] * 1000)}"}))
         return out
 
     def _name(self, tid) -> str | None:
@@ -568,17 +634,27 @@ def to_event(ev: dict) -> dict:
     out = {"kind": kind, "title": title, "body": body, "severity": sev, "source": "sentinel",
            "status": {"open": "open", "investigating": "investigating", "mitigating": "mitigated",
                       "resolved": "resolved"}.get(str(ev.get("status") or ""), str(ev.get("status") or "")) or None,
-           "data": {k: ev[k] for k in ("step", "incident_title", "severity", "report_url", "report_label")
+           "data": {k: ev[k] for k in ("step", "incident_title", "severity", "report_url", "report_label", "helpers")
                     if ev.get(k) is not None}}
+    ts = float(ev.get("ts") or time.time())  # the ORIGINAL Sentinel event time, not the mirror post time
+    out["data"]["ts"] = round(ts, 3)
+    out["data"]["created_at"] = datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds")
+    out["created_at"] = out["data"]["created_at"]
+    out["ts"] = out["data"]["ts"]
     if shortened:
         out["data"]["full"] = full  # "Open details" / "Show more" in the ArcNave card
     if iid is not None:
         out["incident_id"] = f"INC-{iid}"
         out["link"] = ev.get("link") or f"/ops/#/incidents/{iid}"
     import hashlib
-    out["dedupe_key"] = ev.get("dedupe_key") or (
-        f"INC-{iid}-{kind}-" + hashlib.sha1((title + full).encode()).hexdigest()[:12] if iid is not None
-        else f"{kind}-" + hashlib.sha1((title + full).encode()).hexdigest()[:12])
+    # idempotency: one key per Sentinel event (incident, kind, original time, content) so a resync, a retry or an
+    # instance restart never replays a card; a re-posted RCA (same text, new time) stays one card
+    h = hashlib.sha1((title + full).encode()).hexdigest()[:12]
+    when = "" if kind in ("root_cause", "approval") else f"{int(ts * 1000)}-"
+    out["dedupe_key"] = ev.get("dedupe_key") or (f"INC-{iid}-{kind}-{when}{h}" if iid is not None
+                                                  else f"{kind}-{when}{h}")
+    if kind == "approval" and ev.get("action_id") is not None and not ev.get("dedupe_key"):
+        out["dedupe_key"] = f"INC-{iid}-approval-{ev.get('action_id')}"
     if kind == "approval":
         aid = ev.get("action_id")
         acts = {a["label"]: a["url"] for a in ev.get("actions") or []}
