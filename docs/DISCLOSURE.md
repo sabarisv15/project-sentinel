@@ -8,7 +8,7 @@ event (5 December 2026, 09:00 IST to 6 December 2026, 09:00 IST).
 
 | Component | What it is | Origin and license | How Sentinel uses it |
 |---|---|---|---|
-| arc-harness | A Rust agent harness: a tool-using LLM loop with sandboxed bash, file tools, web, skills, subagents, context compaction, an approvals gate and trajectories | The owner's own project, [github.com/sabarisv15/arc-harness](https://github.com/sabarisv15/arc-harness), Apache-2.0. First commit 2026-11-01, before the hackathon | Optional backend only. We use the prebuilt Linux binary from draft release `rc-1-79274b0` (arc-harness 0.1.0, commit `79274b0`): its harness engine and its `arcmate serve` HTTP API |
+| arc-harness | A Rust agent harness: a tool-using LLM loop with sandboxed bash, file tools, web, skills, subagents, context compaction, an approvals gate and trajectories | The owner's own project, [github.com/sabarisv15/arc-harness](https://github.com/sabarisv15/arc-harness), Apache-2.0. First commit 2026-11-01, before the hackathon | The ArcMate agent backend (`SENTINEL_AGENT_BACKEND=arcmate`, the default on Cloud Run). We use the prebuilt Linux binary from public release `rc-2-925cda3` (fetched by `scripts/fetch_arc.sh`; earlier development used draft `rc-1-79274b0`, arc-harness 0.1.0). It is the same engine; rc-2 adds the approval gate, steering, liveness checks and USD spend tracking. We use its harness engine and its `arcmate serve` HTTP API |
 
 Built during the event:
 
@@ -17,9 +17,12 @@ Built during the event:
   Its first commit was on 2026-12-05 at 15:31 IST.
 - All of this repository, including the Sentinel-specific ArcMate integration: `sentinel/cli.py`
   (`sentinelctl`), `arcmate/sentinel.yaml`, `arcmate/skills/sentinel-oncall/SKILL.md` and
-  `sentinel/agents/arcmate_backend.py`.
+  `sentinel/agents/arcmate_backend.py`, the loopback agent gateway (allowlisted endpoints) and
+  `arcmate/harness.sentinel.yaml`.
 
-Sentinel runs fully without arc-harness or ArcMate. The default backend is the built-in agents.
+Sentinel runs fully without arc-harness or ArcMate. Locally the default backend is the built-in agents
+(`SENTINEL_AGENT_BACKEND=builtin`). If ArcMate times out or returns an invalid RCA, the engine falls back
+to the built-in agents and records an "engine fallback" timeline entry.
 
 ## Third-party libraries
 
