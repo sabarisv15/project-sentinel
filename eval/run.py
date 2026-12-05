@@ -31,8 +31,8 @@ import httpx
 
 from eval import report
 from eval.judge import SqliteSource, judge_rca
-from eval.scenarios import SCENARIOS, Scenario
-from eval.score import aggregate, normalize_incident, score
+from eval.scenarios import SCENARIOS, Scenario, ordered
+from eval.score import _score_truth, action_matches, auto_risks, aggregate, normalize_incident, score
 
 ROOT = Path(__file__).resolve().parent.parent
 EVAL_DIR = ROOT / "eval"
@@ -48,7 +48,10 @@ class System:
         self.api = api.rstrip("/")
         self.chaos = chaos.rstrip("/")
         self.gateway = gateway.rstrip("/")
-        self.c = httpx.Client(timeout=timeout)
+        # Mutating API endpoints need X-Sentinel-Token when SENTINEL_ADMIN_TOKEN is set.
+        tok = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
+        self.c = httpx.Client(timeout=timeout,
+                              headers={"X-Sentinel-Token": tok} if tok else None)
 
     # --- reads
     def overview(self) -> dict[str, Any]:
@@ -180,7 +183,7 @@ class Operator:
         for a in inc.get("actions", []):
             if a.get("status") != "pending_approval" or a.get("id") in self.decided:
                 continue
-            ok = any(a.get("svc") == t.root_service and a.get("kind") in t.actions for t in self.sc.truths)
+            ok = any(action_matches(normalize_incident({"actions": [a]})["actions"][0], t) for t in self.sc.truths)
             try:
                 if ok:
                     self.s.approve(a["id"])
@@ -259,11 +262,8 @@ def run_fault(s: System, sc: Scenario, args: argparse.Namespace) -> dict[str, An
         for inc in incs:
             op.review(inc)
         norm = [normalize_incident(i) for i in incs]
-        fixed = all(
-            any(a.get("svc") == t.root_service and a.get("kind") in t.actions and a.get("status") == "succeeded"
-                for i in norm for a in i["actions"])
-            for t in sc.truths
-        )
+        # Same rule as the scorer (includes multi-step fixes in compound scenarios).
+        fixed = bool(norm) and all(_score_truth(t, norm, t0)["remediated"] for t in sc.truths)
         if fixed and not pending and recovered_ts is None:
             sts = s.statuses()
             if sts and all(v == "ok" for v in sts.values()):
@@ -279,9 +279,14 @@ def run_fault(s: System, sc: Scenario, args: argparse.Namespace) -> dict[str, An
            "injections": injected, "operator": op.log}
     result = score(sc, obs)
     result["operator_decisions"] = op.log
-    result["judge"] = judge_all(incs, args.db, t0)
-    result["captures"] = capture_contexts(sc, incs, args.db)
-    cleanup(s, sc, result)
+    if getattr(args, "remote", False):
+        # Remote deployment: the telemetry store is not local, so the grounding judge and context capture
+        # are skipped (they run in the local suite).
+        result["judge"], result["captures"] = [], []
+    else:
+        result["judge"] = judge_all(incs, args.db, t0)
+        result["captures"] = capture_contexts(sc, incs, args.db)
+    cleanup(s, sc, result, remote=getattr(args, "remote", False))
     return result
 
 
@@ -315,19 +320,40 @@ def judge_all(incs: list[dict[str, Any]], db: str, t0: float) -> list[dict[str, 
         v = judge_rca(n["rca"], src, (t0 - 300, time.time() + 5)).to_dict()
         v["incident_id"] = inc.get("id")
         v["source"] = n["rca"].get("source")
+        # Citations the LLM made that Sentinel's own in-pipeline verifier dropped as not present in the context
+        # (the raw hallucination signal, measured before filtering).
+        v["citations_dropped"] = n["rca"].get("citations_dropped")
         out.append(v)
     return out
 
 
-def cleanup(s: System, sc: Scenario, result: dict[str, Any]) -> None:
+def cleanup(s: System, sc: Scenario, result: dict[str, Any], remote: bool = False) -> None:
     notes = []
     for inj in sc.injections:
-        s.clear_faults(inj.svc)
-        if inj.fault in ("crash", "bad_deploy") and not result.get("remediated"):
+        if not remote:
+            s.clear_faults(inj.svc)
+        if inj.fault in ("crash", "bad_deploy") and not result.get("remediated") and not remote:
             notes.append(f"{inj.svc}: {restore(inj.svc, inj.fault)}")
     if notes:
         result["cleanup"] = notes
         log(f"  cleanup: {notes}")
+
+
+def enrich(args: argparse.Namespace) -> int:
+    out = Path(args.out)
+    doc = json.loads(out.read_text())
+    s = System(args.api, args.chaos, args.gateway)
+    for r in doc.get("results", []):
+        for j in r.get("judge", []):
+            if j.get("incident_id") is not None and j.get("citations_dropped") is None:
+                try:
+                    rca = normalize_incident(s.incident(j["incident_id"]))["rca"]
+                    j["citations_dropped"] = rca.get("citations_dropped")
+                except Exception:  # noqa: BLE001
+                    pass
+    out.write_text(json.dumps(doc, indent=2, default=str))
+    (out.parent / ("RESULTS.md" if out.name == "results.json" else out.stem.replace("results", "RESULTS") + ".md")).write_text(report.render(doc))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -348,13 +374,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--negative-tail", type=float, default=30.0)
     ap.add_argument("--out", default=str(EVAL_DIR / "results.json"))
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--remote", action="store_true",
+                    help="target a remote deployment (e.g. Cloud Run): faults via /api/chaos, no local judge/capture/restore")
+    ap.add_argument("--enrich", action="store_true",
+                    help="re-fetch the incidents in an existing results file and add citations_dropped")
+    ap.add_argument("--merge", action="store_true",
+                    help="replace only the scenarios that were run inside an existing results file")
     args = ap.parse_args(argv)
+    if args.remote:
+        args.chaos = "http://127.0.0.1:9"  # never fall back to (or clear faults on) a local chaos service
+        args.gateway = "http://127.0.0.1:9"
 
+    if args.enrich:
+        return enrich(args)
     if args.list:
         for sc in SCENARIOS:
             print(f"{sc.id:36s} {sc.kind:9s} {sc.title}")
         return 0
-    chosen = [sc for sc in SCENARIOS if not args.only or sc.id in args.only.split(",")]
+    chosen = [sc for sc in ordered() if not args.only or sc.id in args.only.split(",")]
     s = System(args.api, args.chaos, args.gateway)
     if not s.up():
         log(f"Sentinel API not reachable at {args.api}. Start it with `make dev` first.")
@@ -380,6 +417,20 @@ def main(argv: list[str] | None = None) -> int:
         results.append(r)
         log(f"  -> passed={r.get('passed')} mttd={r.get('mttd_s')} mttr={r.get('mttr_s')}")
         time.sleep(args.cooldown)
+    out = Path(args.out)
+    prev_doc: dict[str, Any] = {}
+    if out.exists():
+        try:
+            prev_doc = json.loads(out.read_text())
+        except ValueError:
+            prev_doc = {}
+    if args.merge and prev_doc.get("results"):
+        ran = {r["scenario"] for r in results}
+        order = {sid: i for i, sid in enumerate(sc.id for sc in ordered())}
+        kept = [r for r in prev_doc["results"] if r["scenario"] not in ran and r["scenario"] in order]
+        for r in results:
+            r["rerun"] = True
+        results = sorted(kept + results, key=lambda r: order.get(r["scenario"], 99))
     summary = aggregate(results)
     try:
         ov = s.overview()
@@ -391,21 +442,18 @@ def main(argv: list[str] | None = None) -> int:
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "duration_s": round(time.time() - started, 1),
         "config": {"api": args.api, "mode": args.mode, "base_rps": args.base_rps, "traffic_mode": args.traffic_mode,
-                   "llm_disabled": os.environ.get("SENTINEL_LLM_DISABLED", "") == "1"},
+                   "llm_disabled": os.environ.get("SENTINEL_LLM_DISABLED", "") == "1",
+                   "auto_risks": sorted(auto_risks())},
         "summary": summary,
         "results": results,
     }
-    out = Path(args.out)
-    # Merge an existing LLM-vs-fallback section, if present, so a re-run does not drop it.
-    if out.exists():
-        try:
-            prev = json.loads(out.read_text())
-            if "llm_vs_fallback" in prev:
-                doc["llm_vs_fallback"] = prev["llm_vs_fallback"]
-        except ValueError:
-            pass
+    # Keep an existing LLM-vs-fallback section, so a re-run does not drop it.
+    if "llm_vs_fallback" in prev_doc:
+        doc["llm_vs_fallback"] = prev_doc["llm_vs_fallback"]
+    if args.merge and prev_doc.get("duration_s"):
+        doc["duration_s"] = round(prev_doc["duration_s"] + doc["duration_s"], 1)
     out.write_text(json.dumps(doc, indent=2, default=str))
-    (out.parent / "RESULTS.md").write_text(report.render(doc))
+    (out.parent / ("RESULTS.md" if out.name == "results.json" else out.stem.replace("results", "RESULTS") + ".md")).write_text(report.render(doc))
     log(f"wrote {out} and RESULTS.md; summary: {json.dumps(summary)}")
     return 0
 

@@ -6,7 +6,6 @@ GET    /chaos         -> {"active": [...]}
 DELETE /chaos/{svc}   -> clear timed faults on svc (does not un-crash / un-deploy)
 GET    /chaos/history -> ground-truth list of injections (also var/chaos/history.jsonl)
 
-Judge "custom" fault: {"fault": "custom", "custom": {log_line, error_rate (0..1), latency_ms, rss_growth_mb_s}}.
 Faults: cpu_spike | memory_leak | latency | error_burst | crash | bad_deploy |
         db_pool_exhaustion | dependency_timeout, plus traffic_spike (loadgen x8).
 Timed faults expire after duration_s (default 300). crash persists until restart,
@@ -25,7 +24,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from .common import FAULTS, HOST, SERVICES, VAR, read_deploy, url_of, write_deploy
+from .common import CUSTOM_FAULT, FAULTS, HOST, SERVICES, VAR, read_deploy, url_of, validate_custom, write_deploy
 
 PORT = int(os.environ.get("SENTINEL_CHAOS_PORT", "8100"))
 SUPERVISOR_URL = os.environ.get("SENTINEL_SUPERVISOR_URL", "http://127.0.0.1:8090")
@@ -93,8 +92,14 @@ async def _restart_via_supervisor(svc: str) -> None:
 
 
 async def inject(svc: str, fault: str, duration_s: float | None,
-                 custom: dict | None = None) -> tuple[int, dict[str, Any]]:
-    if fault not in FAULTS + EXTRA_FAULTS + ("custom",):
+                 custom: Any = None) -> tuple[int, dict[str, Any]]:
+    spec = None
+    if fault == CUSTOM_FAULT or (custom is not None and fault in ("", "None")):
+        fault = CUSTOM_FAULT
+        spec, err = validate_custom(custom)
+        if spec is None:
+            return 400, {"ok": False, "detail": err}
+    elif fault not in FAULTS + EXTRA_FAULTS:
         return 400, {"ok": False, "detail": f"unknown fault {fault!r}; expected one of {FAULTS + EXTRA_FAULTS}"}
     if svc not in SERVICES and not (fault == "traffic_spike" and svc in ("loadgen", "all")):
         return 404, {"ok": False, "detail": f"unknown service {svc!r}"}
@@ -106,6 +111,8 @@ async def inject(svc: str, fault: str, duration_s: float | None,
     entry: dict[str, Any] = {"ts": now, "svc": target, "requested_svc": svc, "fault": fault,
                              "duration_s": dur, "started_ts": now,
                              "expires_ts": None if fault in ("crash", "bad_deploy") else now + dur}
+    if spec is not None:
+        entry["custom"] = spec
     if fault == "traffic_spike":
         LOADGEN_CTL.write_text(json.dumps({"multiplier": 8.0, "until": now + dur}))
         entry["svc"] = "gateway"
@@ -117,11 +124,8 @@ async def inject(svc: str, fault: str, duration_s: float | None,
     else:
         try:
             async with httpx.AsyncClient() as c:
-                body = {"fault": fault, "duration_s": dur}
-                if fault == "custom":
-                    body["custom"] = custom or {}
-                    entry["custom"] = custom or {}
-                r = await c.post(url_of(target) + "/_chaos", json=body, timeout=3)
+                r = await c.post(url_of(target) + "/_chaos", json={"fault": fault, "duration_s": dur,
+                                                                  **({"custom": spec} if spec else {})}, timeout=3)
             if r.status_code >= 400:
                 return r.status_code, {"ok": False, "detail": r.text}
         except Exception as e:

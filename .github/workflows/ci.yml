@@ -28,4 +28,13 @@ jobs:
           for i in $(seq 1 60); do curl -fsS localhost:8080/api/overview && break; sleep 2; done
           curl -fsS localhost:8080/api/overview
           curl -fsS localhost:8080/ | grep -qi "<html"
+          curl -fsS localhost:8080/api/arcmate/status | python3 -c "import json,sys; print('sandbox_stack' in json.load(sys.stdin))" | grep -q True
           docker logs sentinel-smoke | tail -20
+      - name: image size
+        run: docker image inspect sentinel:ci --format 'image size {{.Size}} bytes' && docker history --format '{{.Size}}\t{{.CreatedBy}}' sentinel:ci | head -20
+      - name: sandbox stack inside bwrap (deploy/verify_sandbox.sh, uid 10001)
+        # GitHub's runner blocks unprivileged user namespaces in containers by default (seccomp + AppArmor); lift
+        # those profiles and Docker's masked /proc paths (no --privileged, no extra capabilities) so bubblewrap runs as it does on the host.
+        run: |
+          docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined sentinel:ci \
+            bash -c 'id -u && deploy/verify_sandbox.sh --json /tmp/sandbox_stack.json'
