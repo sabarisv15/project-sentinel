@@ -92,5 +92,6 @@ def test_api_onboarding(tmp_path, monkeypatch):
         tid = r.json()["teammate"]["id"]
         t = c.get(f"/api/teammates/{tid}").json()  # persisted in the fleet registry, on duty, swept
         assert t["status"] == "on_duty" and t["name"] == r.json()["teammate"]["name"]
+        assert any(a["kind"] == "sweep" for a in t.get("activity", []))  # first sweep ran at once
         assert c.post("/api/teammates/onboard/nope/answer", headers=h,
                       json={"question_id": "scope", "answer": "x"}).status_code == 404

@@ -41,6 +41,10 @@ def test_routing_owner_consults_and_stats(fleet):
     assert "assigned to Payments On-call" in texts and "consulting Edge & Orders Guardian" in texts
     owner = by_name(fleet, "Payments On-call")
     assert owner["status"] == "investigating" and owner["current_incident_id"] == iid
+    db.create_action(iid, "restart", "payments", {}, "pending_approval", "medium")
+    fleet.waiting(iid, True)  # policy #17: only critical actions put a teammate in waiting_on_you
+    assert by_name(fleet, "Payments On-call")["status"] == "investigating"
+    db.create_action(iid, "rollback", "payments", {}, "pending_approval", "critical")
     fleet.waiting(iid, True)
     assert by_name(fleet, "Payments On-call")["status"] == "waiting_on_you"
     assert fleet.summary()["waiting_on_you"] == 1
@@ -142,3 +146,79 @@ def test_api(tmp_path, monkeypatch):
         assert s["investigating"] == 1 and s["total"] == 6
         assert c.delete(f"/api/teammates/{t['id']}", headers=h).json()["ok"]
         assert c.get(f"/api/teammates/{t['id']}").status_code == 404
+
+
+def test_consults_land_in_timeline(fleet):
+    db = fleet.db
+    iid = db.create_incident("payments: down", "sev1", ["payments", "orders", "dbproxy"], 90)
+    fleet.route(iid, ["payments", "orders", "dbproxy"], "payments: down")
+    seen = []
+    fleet.consult_fn = lambda q, sid: seen.append(sid) or {"answer": f"seen from {sid}", "source": "arcmate"}
+    for r in fleet.consult(iid, "payments: down", arcmate=True):
+        r["thread"].join(5)
+    assert sorted(seen) == ["tm-2", "tm-3"]
+    replies = [t for t in db.timeline(iid) if t["kind"] == "consult_reply"]
+    assert len(replies) == 2 and all("seen from tm-" in t["text"] for t in replies)
+    iid2 = db.create_incident("orders: errors", "sev2", ["orders", "payments"], 50)
+    fleet.route(iid2, ["orders", "payments"], "orders errors")
+    fleet.consult(iid2, "orders errors", arcmate=False)
+    texts = [t["text"] for t in db.timeline(iid2) if t["kind"] == "consult_reply"]
+    assert texts and "ArcMate unavailable" in texts[0] and texts[0].startswith("Payments On-call")
+
+
+def test_engine_investigation_uses_owner_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("SENTINEL_AGENT_BACKEND", "arcmate")
+    from sentinel.agents import arcmate_backend
+    from sentinel.engine import Engine
+    calls = {}
+
+    def fake(iid, ctx, timeout_s=None, on_event=None, session_id=None, brief_prefix=""):
+        calls.update(session_id=session_id, brief=brief_prefix)
+        return None  # -> builtin fallback
+
+    monkeypatch.setattr(arcmate_backend, "investigate_incident", fake)
+    eng = Engine(db=BrainDB(str(tmp_path / "e.db")))
+    iid = eng.db.create_incident("payments: down", "sev1", ["payments"], 90)
+    eng.fleet.route(iid, ["payments"], "payments: down")
+    from sentinel.agents.blackboard import IncidentBoard
+    b = IncidentBoard(iid, 1, time.time(), services=["payments"], severity="sev1")
+    eng.board.boards[iid] = b
+    try:
+        eng._job_investigate(b)
+    except Exception:
+        pass
+    assert calls["session_id"] == "tm-1" and "Payments On-call" in calls["brief"] and "payments" in calls["brief"]
+
+
+def test_onboarding_adapter_persists(tmp_path):
+    import sentinel.teammates as tm
+    from sentinel import onboarding
+    fl = Fleet(BrainDB(str(tmp_path / "o.db")), register=True)
+    body = {"name": "Checkout Guard", "role": "guards checkout", "created_by": "onboarding",
+            "scope": {"services": ["orders", "payments"], "signals": ["latency"]}, "autonomy": "autonomous",
+            "schedule": [{"job": "baseline_sweep", "every_s": 300}], "instructions": "x",
+            "critical_requires_human": ["rollback"], "onboarding_sid": "ob-1"}
+    t = onboarding._registry_create(body, None)
+    assert tm.get_registry() is fl and isinstance(t["id"], int) and t.get("registry") != "local"
+    assert fl.get(t["id"])["meta"]["critical_requires_human"] == ["rollback"]
+    assert fl.activity(t["id"])[0]["kind"] == "sweep"
+
+
+def test_api_onboarding_confirm_persists(tmp_path, monkeypatch):
+    monkeypatch.setenv("SENTINEL_DB", str(tmp_path / "ob.db"))
+    monkeypatch.setenv("SENTINEL_ENGINE", "0")
+    monkeypatch.setenv("SENTINEL_ADMIN_TOKEN", "s3cret")
+    from fastapi.testclient import TestClient
+    import sentinel.api as api
+    api.ENGINE = None
+    h = {"X-Sentinel-Token": "s3cret"}
+    with TestClient(api.app) as c:
+        s = c.post("/api/teammates/onboard", headers=h, json={"goal": "Guard checkout"}).json()
+        while not s["done"]:
+            s = c.post(f"/api/teammates/onboard/{s['sid']}/answer", headers=h,
+                       json={"question_id": s["questions"][0]["id"], "answer": "accept"}).json()
+        t = c.post(f"/api/teammates/onboard/{s['sid']}/confirm", headers=h).json()["teammate"]
+        assert isinstance(t["id"], int)
+        d = c.get(f"/api/teammates/{t['id']}").json()
+        assert d["name"] == t["name"] and any(a["kind"] == "sweep" for a in d["activity"])
+        assert len(c.get("/api/teammates").json()) == 6

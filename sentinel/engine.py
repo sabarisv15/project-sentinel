@@ -69,7 +69,7 @@ class Engine:
         self.fleet = None
         try:
             from .teammates import Fleet
-            self.fleet = Fleet(self.db, bus)
+            self.fleet = Fleet(self.db, bus, register=True)
         except Exception:
             log.exception("fleet init failed")
 
@@ -149,6 +149,7 @@ class Engine:
             self.board.boards[iid] = b
             self.board.post(iid, "monitor", "detected", f"Anomaly detected: {ad['message']}", [ad])
             self._fleet("route", iid, list(g.services), title, list(g.anomalies), ad.get("svc"))
+            self._fleet("consult", iid, title, agent_backend() == "arcmate")
             self.bus.publish("incident", self.db.get_incident(iid) | {"phase": b.phase})
             self.safe.record("incident", "monitor", f"INC-{iid} opened: {title} ({sev}, priority {pr})")
             return
@@ -245,14 +246,22 @@ class Engine:
         b.context = ctx
         rca = None
         if agent_backend() == "arcmate":
-            self.board.post(b.incident_id, "engine", "delegated", "Delegating investigation to ArcMate agents")
+            owner = (self._fleet("assignment", b.incident_id) or {}).get("owner")
+            sid = f"tm-{owner['id']}" if owner else None
+            who = f" ({owner['name']}, session {sid})" if owner else ""
+            self.board.post(b.incident_id, "engine", "delegated", f"Delegating investigation to ArcMate agents{who}")
             try:
                 from .agents import arcmate_backend  # type: ignore
-                rca = arcmate_backend.investigate_incident(b.incident_id, ctx, timeout_s=240)
+                kw = {"session_id": sid, "brief_prefix": self._fleet("brief", owner["id"]) or ""} if owner else {}
+                rca = arcmate_backend.investigate_incident(b.incident_id, ctx, timeout_s=240, **kw)
             except Exception as e:
                 self.board.post(b.incident_id, "engine", "fallback", f"ArcMate unavailable ({type(e).__name__}: "
                                                                      f"{str(e)[:120]}); using builtin agents")
                 rca = None
+            else_note = rca is None
+            if else_note and not any(t.get("kind") == "fallback" for t in self.db.timeline(b.incident_id)[-5:]):
+                self.board.post(b.incident_id, "engine", "fallback", "ArcMate returned no RCA; using builtin agents "
+                                                                       "(details: GET /api/arcmate/status)")
             if rca is not None:
                 try:
                     rca = self.validate_rca(rca, ctx)

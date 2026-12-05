@@ -4,6 +4,7 @@ import { isActive, needsApproval } from "../api/normalize";
 import type { Action, IncidentDetail as Detail } from "../api/types";
 import { fmtDur, fmtTime, humanize } from "../lib/format";
 import { usePoll } from "../lib/hooks";
+import { Owners } from "./Fleet";
 import { useApp } from "../state";
 import { RiskBadge, SevBadge, StateBadge } from "./Badges";
 
@@ -18,13 +19,13 @@ function download(name: string, text: string, type = "text/markdown") {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => void; disabled: boolean }) {
+export function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => void; disabled: boolean }) {
   const { operator, toast } = useApp();
   const [busy, setBusy] = useState(false);
   const pending = needsApproval(a);
   const plan = (a.params as any)?.rollback_plan;
   const P = (a.params ?? {}) as any;
-  const META = new Set(["rollback_plan", "dry_run", "rationale", "proposer", "runbook", "reasons", "blast_radius", "evidence", "pre_state", "reason"]);
+  const META = new Set(["rollback_plan", "dry_run", "rationale", "proposer", "runbook", "reasons", "blast_radius", "evidence", "pre_state", "reason", "snapshot", "approval_required", "approval_reason", "rca_confidence", "failed_attempts", "policy"]);
   const params = Object.entries(P).filter(([k, v]) => !META.has(k) && (typeof v !== "object" || v === null));
   const checks: string[] = Array.isArray(P.dry_run?.checks) ? P.dry_run.checks : [];
   const reasons: string[] = Array.isArray(P.reasons) ? P.reasons : [];
@@ -34,7 +35,7 @@ function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => void; dis
     if (!approve) {
       reason = window.prompt("Reason for rejecting this action?", "Not safe right now") ?? "";
       if (reason === "" && !window.confirm("Reject without a reason?")) return;
-    } else if (a.risk === "high" && !window.confirm(`Approve HIGH-risk action ${a.kind} on ${a.svc}?`)) return;
+    } else if ((a.risk === "high" || a.risk === "critical") && !window.confirm(`Approve ${a.risk.toUpperCase()}-risk action ${a.kind} on ${a.svc}?`)) return;
     setBusy(true);
     try {
       const r: any = approve ? await api.approve(a.id, operator) : await api.reject(a.id, operator, reason);
@@ -54,6 +55,9 @@ function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => void; dis
           <RiskBadge risk={a.risk} />
           <StateBadge state={a.status} />
         </div>
+        {pending && (a.approval_required || a.risk === "critical") && (
+          <div className="needs-you compact"><span className="needs-tag">Waiting on you</span><span className="needs-reason">{a.approval_reason || "Critical action: human approval required"}</span></div>
+        )}
         {P.rationale && <div className="sub" style={{ color: "#cbd5e1" }}>{String(P.rationale)}</div>}
         <div className="sub">
           {plan ? `Rollback plan: ${plan} ` : ""}
@@ -101,6 +105,8 @@ export function IncidentDetail({ id }: { id: string }) {
   const [showCorr, setShowCorr] = useState(false);
   const { data, refresh, error } = usePoll<Detail | null>(() => api.incident(id), 2500, [id]);
   useEffect(() => { refresh(); }, [eventTick, refresh]);
+  const needAsg = !!data && !data.owner;
+  const asg = usePoll(() => (needAsg ? api.assignment(id).catch(() => null) : Promise.resolve(null)), 10000, [id, needAsg]);
   if (error && !data) return <div className="panel empty">Could not load incident {id}: {error}</div>;
   if (!data) return <div className="panel empty">Loading incident…</div>;
   const i = data;
@@ -131,6 +137,7 @@ export function IncidentDetail({ id }: { id: string }) {
             {i.closed_ts ? ` · resolved ${fmtTime(i.closed_ts)} (MTTR ${fmtDur(i.closed_ts - i.opened_ts)})` : ` · open for ${fmtDur(Date.now() / 1000 - i.opened_ts)}`}
             {" · impacted: "}{i.services.join(", ") || "—"}
           </div>
+          <Owners owner={i.owner ?? asg.data?.owner ?? null} consulted={i.consulted.length ? i.consulted : asg.data?.consulted ?? []} />
         </div>
         <button type="button" className="btn" onClick={getReport}>⤓ Recovery report (.md)</button>
       </div>
@@ -222,8 +229,8 @@ export function IncidentDetail({ id }: { id: string }) {
           <Collapsible items={showCorr ? i.timeline : i.timeline.filter((t) => t.kind !== "correlated")} limit={400} render={(t, k) => (
             <li key={k} className={`k-${t.kind}`}>
               <span className="when">{fmtTime(t.ts)}</span>
-              <span className="actor">{t.actor}</span>
-              <span>{t.text}</span>
+              <span className={`actor${t.actor.startsWith("teammate:") ? " tm-actor" : ""}`}>{t.actor.startsWith("teammate:") ? t.actor.slice(9) : t.actor}</span>
+              <span>{t.kind === "consult_reply" ? <><b className="consult-tag">Consult reply</b> {t.text}</> : t.text}</span>
             </li>
           )} />
           {!i.timeline.length && <li>No timeline entries yet.</li>}
