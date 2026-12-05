@@ -1,22 +1,22 @@
 {
- "scenario": "S05_crash_inventory",
- "incident_id": 1,
+ "scenario": "S01_cpu_spike_inventory",
+ "incident_id": 2,
  "live_rca": {
   "root_cause_service": "inventory",
-  "fault": "crash",
+  "fault": "cpu_spike",
   "confidence": 0.95,
-  "summary": "The inventory service crashed due to a segmentation fault in its worker process, causing it to go down (up=0). This failure propagated upstream, resulting in connection refused errors for orders and gateway services.",
+  "summary": "The inventory service experienced a severe CPU spike (reaching ~100%), causing it to become unresponsive and triggering health checks to fail. This led to connection refused errors for the orders service, which propagated upstream to the gateway as 502/503 errors.",
   "evidence": [
    {
     "type": "metric",
     "svc": "inventory",
-    "name": "up",
-    "value": 0.0,
-    "ts": 1796490966.55,
-    "baseline": 1.0,
-    "ref": "M:inventory.up",
+    "name": "cpu",
+    "value": 100.13,
+    "ts": 1796491014.6,
+    "baseline": 1.24,
+    "ref": "M:inventory.cpu",
     "kind": "metric",
-    "text": "inventory up=0.0 (baseline 1.0)"
+    "text": "inventory cpu=100.13 (baseline 1.24)"
    },
    {
     "type": "log",
@@ -47,55 +47,75 @@
     "text": "connection refused calling inventory"
    }
   ],
-  "alternatives": [],
+  "alternatives": [
+   {
+    "svc": "inventory",
+    "fault": "crash",
+    "confidence": 0.85
+   }
+  ],
   "source": "llm",
   "citations_dropped": 0,
   "root_service": "inventory",
-  "fault_type": "crash",
-  "root_cause": "crash on inventory",
-  "explanation": "The inventory service crashed due to a segmentation fault in its worker process, causing it to go down (up=0). This failure propagated upstream, resulting in connection refused errors for orders and gateway services.",
+  "fault_type": "cpu_spike",
+  "root_cause": "cpu spike on inventory",
+  "explanation": "The inventory service experienced a severe CPU spike (reaching ~100%), causing it to become unresponsive and triggering health checks to fail. This led to connection refused errors for the orders service, which propagated upstream to the gateway as 502/503 errors.",
   "recommended_runbook": "restart",
   "recommended_actions": [
    {
     "kind": "restart",
     "svc": "inventory",
     "runbook": "restart",
-    "reason": "runbook for crash"
+    "reason": "runbook for cpu_spike"
+   },
+   {
+    "kind": "scale",
+    "svc": "inventory",
+    "runbook": "scale_out",
+    "reason": "runbook for cpu_spike"
    }
   ],
   "correlated_alerts": [
    {
+    "svc": "orders",
+    "metric": "latency_p95_ms",
+    "value": 223.7,
+    "ts": 1796491010.5956388,
+    "text": "orders latency_p95_ms=224ms vs baseline 97.1ms (statistical)"
+   },
+   {
     "svc": "inventory",
-    "metric": "up",
-    "value": 0.0,
-    "ts": 1796490966.551171,
-    "text": "inventory is DOWN (up=0)"
+    "metric": "cpu",
+    "value": 98.65,
+    "ts": 1796491012.5967815,
+    "text": "inventory cpu=98.7% vs baseline 1.14% (threshold)"
    }
   ],
-  "similar_incidents": [],
-  "signature": "svc=inventory fault=crash metrics=up",
+  "similar_incidents": [
+   1
+  ],
+  "signature": "svc=inventory fault=cpu_spike metrics=cpu",
   "rule_check": {
    "svc": "inventory",
    "fault": "crash",
    "confidence": 0.95,
-   "agrees": true
+   "agrees": false
   }
  },
  "context": {
   "incident": {
-   "id": 1,
-   "title": "inventory: crash (+2 impacted)",
-   "opened_ts": 1796490966.551171,
+   "id": 2,
+   "title": "inventory: cpu spike (+1 impacted)",
+   "opened_ts": 1796491010.5956388,
    "services": [
-    "inventory",
-    "gateway",
-    "orders"
+    "orders",
+    "inventory"
    ],
-   "severity": "sev1"
+   "severity": "sev3"
   },
   "window": {
-   "start": 1796490936.551171,
-   "end": 1796490983.0160382
+   "start": 1796490980.5956388,
+   "end": 1796491031.3219423
   },
   "topology": {
    "edges": [
@@ -125,88 +145,88 @@
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     },
     "health": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
-     "min": 0.5,
-     "peak_ts": 1796490968.55,
-     "peak": 0.5,
-     "slope_per_s": -0.01015,
-     "r2": 0.335,
-     "samples": 22
+     "min": 1.0,
+     "peak_ts": 1796490982.57,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 25
     },
     "latency_p95_ms": {
      "baseline": 193.8,
-     "now": 225.0,
-     "max": 229.6,
-     "min": 93.1,
-     "peak_ts": 1796490948.53,
-     "peak": 229.6,
-     "slope_per_s": -0.3506,
-     "r2": 0.006,
-     "samples": 21
+     "now": 197.5,
+     "max": 238.0,
+     "min": 96.2,
+     "peak_ts": 1796491014.6,
+     "peak": 238.0,
+     "slope_per_s": 1.18592,
+     "r2": 0.091,
+     "samples": 25
     },
     "error_rate": {
      "baseline": 0.0,
      "now": 0.0,
-     "max": 1.0,
+     "max": 0.2308,
      "min": 0.0,
-     "peak_ts": 1796490968.55,
-     "peak": 1.0,
-     "slope_per_s": 0.0088,
-     "r2": 0.108,
-     "samples": 21
+     "peak_ts": 1796491022.62,
+     "peak": 0.2308,
+     "slope_per_s": 0.00071,
+     "r2": 0.051,
+     "samples": 25
     },
     "cpu": {
-     "baseline": 0.0,
-     "now": 1.41,
-     "max": 4.49,
-     "min": 0.0,
-     "peak_ts": 1796490948.53,
-     "peak": 4.49,
-     "slope_per_s": 0.00271,
+     "baseline": 2.1,
+     "now": 0.57,
+     "max": 4.15,
+     "min": 0.57,
+     "peak_ts": 1796490992.58,
+     "peak": 4.15,
+     "slope_per_s": -0.00277,
      "r2": 0.002,
-     "samples": 22
+     "samples": 25
     },
     "rss_mb": {
-     "baseline": 55.55,
+     "baseline": 55.82,
      "now": 56.36,
      "max": 56.36,
-     "min": 55.55,
-     "peak_ts": 1796490974.56,
+     "min": 56.36,
+     "peak_ts": 1796490982.57,
      "peak": 56.36,
-     "slope_per_s": 0.01804,
-     "r2": 0.813,
-     "samples": 22
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 25
     },
     "rps": {
-     "baseline": 7.488,
-     "now": 4.995,
-     "max": 9.486,
-     "min": 2.995,
-     "peak_ts": 1796490948.53,
-     "peak": 9.486,
-     "slope_per_s": 0.00821,
-     "r2": 0.003,
-     "samples": 21
+     "baseline": 5.992,
+     "now": 3.495,
+     "max": 11.487,
+     "min": 2.496,
+     "peak_ts": 1796490992.58,
+     "peak": 11.487,
+     "slope_per_s": -0.0241,
+     "r2": 0.037,
+     "samples": 25
     },
     "replicas": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     }
    },
    "orders": {
@@ -215,88 +235,88 @@
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     },
     "health": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
-     "min": 0.5,
-     "peak_ts": 1796490968.55,
-     "peak": 0.5,
-     "slope_per_s": -0.01015,
-     "r2": 0.335,
-     "samples": 22
+     "min": 1.0,
+     "peak_ts": 1796490982.57,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 25
     },
     "latency_p95_ms": {
-     "baseline": 193.8,
-     "now": 175.0,
-     "max": 222.5,
-     "min": 86.2,
-     "peak_ts": 1796490956.54,
-     "peak": 222.5,
-     "slope_per_s": -0.18927,
-     "r2": 0.002,
-     "samples": 21
+     "baseline": 96.8,
+     "now": 97.5,
+     "max": 235.0,
+     "min": 94.2,
+     "peak_ts": 1796491014.6,
+     "peak": 235.0,
+     "slope_per_s": 1.14311,
+     "r2": 0.081,
+     "samples": 25
     },
     "error_rate": {
      "baseline": 0.0,
      "now": 0.0,
-     "max": 1.0,
+     "max": 0.2308,
      "min": 0.0,
-     "peak_ts": 1796490968.55,
-     "peak": 1.0,
-     "slope_per_s": 0.0088,
-     "r2": 0.108,
-     "samples": 21
+     "peak_ts": 1796491022.62,
+     "peak": 0.2308,
+     "slope_per_s": 0.00071,
+     "r2": 0.051,
+     "samples": 25
     },
     "cpu": {
-     "baseline": 0.0,
-     "now": 2.42,
-     "max": 5.5,
-     "min": 0.0,
-     "peak_ts": 1796490948.53,
-     "peak": 5.5,
-     "slope_per_s": 0.00197,
-     "r2": 0.0,
-     "samples": 22
+     "baseline": 2.76,
+     "now": 1.83,
+     "max": 5.11,
+     "min": 1.05,
+     "peak_ts": 1796490992.58,
+     "peak": 5.11,
+     "slope_per_s": -0.00942,
+     "r2": 0.022,
+     "samples": 25
     },
     "rss_mb": {
-     "baseline": 55.61,
-     "now": 56.48,
-     "max": 56.48,
-     "min": 55.61,
-     "peak_ts": 1796490970.56,
-     "peak": 56.48,
-     "slope_per_s": 0.02045,
-     "r2": 0.804,
-     "samples": 22
+     "baseline": 55.93,
+     "now": 56.75,
+     "max": 56.75,
+     "min": 56.48,
+     "peak_ts": 1796491000.59,
+     "peak": 56.75,
+     "slope_per_s": 0.00747,
+     "r2": 0.692,
+     "samples": 25
     },
     "rps": {
-     "baseline": 7.488,
-     "now": 4.995,
-     "max": 9.486,
-     "min": 2.995,
-     "peak_ts": 1796490948.53,
-     "peak": 9.486,
-     "slope_per_s": 0.00821,
-     "r2": 0.003,
-     "samples": 21
+     "baseline": 5.992,
+     "now": 3.495,
+     "max": 11.487,
+     "min": 2.496,
+     "peak_ts": 1796490992.58,
+     "peak": 11.487,
+     "slope_per_s": -0.0241,
+     "r2": 0.037,
+     "samples": 25
     },
     "replicas": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     }
    },
    "payments": {
@@ -305,88 +325,88 @@
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     },
     "health": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     },
     "latency_p95_ms": {
-     "baseline": 48.6,
+     "baseline": 48.3,
      "now": 48.4,
-     "max": 48.8,
-     "min": 46.2,
-     "peak_ts": 1796490950.53,
-     "peak": 48.8,
-     "slope_per_s": -0.00491,
-     "r2": 0.01,
-     "samples": 18
+     "max": 85.0,
+     "min": 47.5,
+     "peak_ts": 1796491022.62,
+     "peak": 85.0,
+     "slope_per_s": 0.11295,
+     "r2": 0.051,
+     "samples": 25
     },
     "error_rate": {
      "baseline": 0.0,
      "now": 0.0,
      "max": 0.0,
      "min": 0.0,
-     "peak_ts": 1796490942.52,
+     "peak_ts": 1796490982.57,
      "peak": 0.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 21
+     "samples": 25
     },
     "cpu": {
-     "baseline": 7.62,
-     "now": 1.43,
-     "max": 7.62,
-     "min": 0.16,
-     "peak_ts": 1796490940.52,
-     "peak": 7.62,
-     "slope_per_s": -0.05119,
-     "r2": 0.184,
-     "samples": 22
+     "baseline": 1.05,
+     "now": 0.54,
+     "max": 2.27,
+     "min": 0.21,
+     "peak_ts": 1796490994.58,
+     "peak": 2.27,
+     "slope_per_s": 0.00256,
+     "r2": 0.005,
+     "samples": 25
     },
     "rss_mb": {
-     "baseline": 55.21,
-     "now": 55.59,
-     "max": 55.59,
-     "min": 55.21,
-     "peak_ts": 1796490942.52,
-     "peak": 55.59,
-     "slope_per_s": 0.00225,
-     "r2": 0.13,
-     "samples": 22
+     "baseline": 55.59,
+     "now": 55.86,
+     "max": 55.86,
+     "min": 55.59,
+     "peak_ts": 1796490988.57,
+     "peak": 55.86,
+     "slope_per_s": 0.00342,
+     "r2": 0.317,
+     "samples": 25
     },
     "rps": {
-     "baseline": 3.994,
-     "now": 2.497,
-     "max": 6.989,
-     "min": 0.0,
-     "peak_ts": 1796490948.53,
-     "peak": 6.989,
-     "slope_per_s": -0.02911,
-     "r2": 0.04,
-     "samples": 21
+     "baseline": 2.996,
+     "now": 2.496,
+     "max": 6.992,
+     "min": 0.999,
+     "peak_ts": 1796490992.58,
+     "peak": 6.992,
+     "slope_per_s": -0.02806,
+     "r2": 0.105,
+     "samples": 25
     },
     "replicas": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     }
    },
    "inventory": {
@@ -394,89 +414,89 @@
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
-     "min": 0.0,
-     "peak_ts": 1796490966.55,
-     "peak": 0.0,
-     "slope_per_s": -0.00902,
-     "r2": 0.088,
-     "samples": 22
+     "min": 1.0,
+     "peak_ts": 1796490982.57,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 25
     },
     "health": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
-     "min": 0.0,
-     "peak_ts": 1796490966.55,
-     "peak": 0.0,
-     "slope_per_s": -0.00902,
-     "r2": 0.088,
-     "samples": 22
+     "min": 1.0,
+     "peak_ts": 1796490982.57,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 25
     },
     "latency_p95_ms": {
-     "baseline": 32.5,
-     "now": 23.8,
-     "max": 32.5,
+     "baseline": 22.7,
+     "now": 23.2,
+     "max": 38.7,
      "min": 9.7,
-     "peak_ts": 1796490942.52,
-     "peak": 32.5,
-     "slope_per_s": -0.05337,
-     "r2": 0.026,
-     "samples": 16
+     "peak_ts": 1796491012.6,
+     "peak": 38.7,
+     "slope_per_s": 0.13126,
+     "r2": 0.084,
+     "samples": 24
     },
     "error_rate": {
      "baseline": 0.0,
      "now": 0.0,
      "max": 0.0,
      "min": 0.0,
-     "peak_ts": 1796490942.52,
+     "peak_ts": 1796490982.57,
      "peak": 0.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 16
+     "samples": 24
     },
     "cpu": {
-     "baseline": 10.26,
-     "now": 0.84,
-     "max": 10.26,
-     "min": 0.62,
-     "peak_ts": 1796490940.52,
-     "peak": 10.26,
-     "slope_per_s": -0.02423,
-     "r2": 0.015,
-     "samples": 18
+     "baseline": 1.24,
+     "now": 0.39,
+     "max": 100.21,
+     "min": 0.0,
+     "peak_ts": 1796491018.62,
+     "peak": 100.21,
+     "slope_per_s": 1.01581,
+     "r2": 0.121,
+     "samples": 25
     },
     "rss_mb": {
-     "baseline": 55.28,
-     "now": 55.71,
-     "max": 55.71,
-     "min": 55.28,
-     "peak_ts": 1796490976.56,
-     "peak": 55.71,
-     "slope_per_s": 0.00171,
-     "r2": 0.036,
-     "samples": 18
+     "baseline": 55.67,
+     "now": 55.77,
+     "max": 55.77,
+     "min": 55.71,
+     "peak_ts": 1796491022.62,
+     "peak": 55.77,
+     "slope_per_s": 0.00115,
+     "r2": 0.481,
+     "samples": 25
     },
     "rps": {
-     "baseline": 6.989,
-     "now": 3.996,
-     "max": 8.489,
+     "baseline": 5.493,
+     "now": 3.495,
+     "max": 9.489,
      "min": 2.496,
-     "peak_ts": 1796490962.55,
-     "peak": 8.489,
-     "slope_per_s": 0.00162,
-     "r2": 0.0,
-     "samples": 16
+     "peak_ts": 1796490992.58,
+     "peak": 9.489,
+     "slope_per_s": -0.02579,
+     "r2": 0.059,
+     "samples": 24
     },
     "replicas": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 18
+     "samples": 25
     }
    },
    "dbproxy": {
@@ -485,99 +505,99 @@
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     },
     "health": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     },
     "latency_p95_ms": {
-     "baseline": 24.1,
-     "now": 23.1,
-     "max": 32.5,
+     "baseline": 23.9,
+     "now": 23.8,
+     "max": 42.5,
      "min": 9.8,
-     "peak_ts": 1796490948.53,
-     "peak": 32.5,
-     "slope_per_s": -0.03616,
-     "r2": 0.008,
-     "samples": 18
+     "peak_ts": 1796491022.62,
+     "peak": 42.5,
+     "slope_per_s": 0.10748,
+     "r2": 0.107,
+     "samples": 25
     },
     "error_rate": {
      "baseline": 0.0,
      "now": 0.0,
      "max": 0.0,
      "min": 0.0,
-     "peak_ts": 1796490942.52,
+     "peak_ts": 1796490982.57,
      "peak": 0.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 21
+     "samples": 25
     },
     "cpu": {
-     "baseline": 0.19,
-     "now": 0.39,
-     "max": 3.06,
+     "baseline": 0.77,
+     "now": 0.2,
+     "max": 1.32,
      "min": 0.19,
-     "peak_ts": 1796490948.53,
-     "peak": 3.06,
-     "slope_per_s": -0.01233,
-     "r2": 0.056,
-     "samples": 22
+     "peak_ts": 1796491012.6,
+     "peak": 1.32,
+     "slope_per_s": 0.00148,
+     "r2": 0.005,
+     "samples": 25
     },
     "rss_mb": {
-     "baseline": 55.23,
+     "baseline": 56.16,
      "now": 56.16,
      "max": 56.16,
-     "min": 55.23,
-     "peak_ts": 1796490942.52,
+     "min": 56.16,
+     "peak_ts": 1796490982.57,
      "peak": 56.16,
-     "slope_per_s": 0.00551,
-     "r2": 0.13,
-     "samples": 22
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 25
     },
     "pool_util": {
      "baseline": 0.0,
      "now": 0.0,
      "max": 0.0,
      "min": 0.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 0.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     },
     "rps": {
-     "baseline": 3.994,
-     "now": 2.497,
-     "max": 6.989,
-     "min": 0.0,
-     "peak_ts": 1796490948.53,
-     "peak": 6.989,
-     "slope_per_s": -0.02911,
-     "r2": 0.04,
-     "samples": 21
+     "baseline": 2.996,
+     "now": 2.496,
+     "max": 6.992,
+     "min": 0.999,
+     "peak_ts": 1796490992.58,
+     "peak": 6.992,
+     "slope_per_s": -0.02806,
+     "r2": 0.105,
+     "samples": 25
     },
     "replicas": {
      "baseline": 1.0,
      "now": 1.0,
      "max": 1.0,
      "min": 1.0,
-     "peak_ts": 1796490940.52,
+     "peak_ts": 1796490982.57,
      "peak": 1.0,
      "slope_per_s": 0.0,
      "r2": 0.0,
-     "samples": 22
+     "samples": 25
     }
    }
   },
@@ -597,7 +617,7 @@
     "svc": "orders",
     "level": "ERROR",
     "msg": "connection refused calling inventory",
-    "count": 40,
+    "count": 43,
     "dep": "inventory",
     "error": "ConnectError",
     "version": "1.4.2",
@@ -610,7 +630,7 @@
     "svc": "gateway",
     "level": "ERROR",
     "msg": "upstream error from orders: HTTP 503 (connection refused calling inventory)",
-    "count": 40,
+    "count": 43,
     "dep": "orders",
     "version": "2.3.1",
     "code": "502",
@@ -667,6 +687,13 @@
     "svc": "orders",
     "kind": "health",
     "detail": "degraded-\u203aok"
+   },
+   {
+    "ref": "E8",
+    "ts": 1796491022.61,
+    "svc": "inventory",
+    "kind": "action",
+    "detail": "restarted inventory ok=True"
    }
   ],
   "deploy": {
@@ -704,20 +731,29 @@
     "root_cause": "The inventory service crashed due to a segmentation fault in its worker process, causing it to go down (up=0). This failure propagated upstream, resulting in connection refused errors for orders and gateway services.",
     "resolution": "restart inventory succeeded",
     "outcome": "success",
-    "score": 0.433
+    "score": 0.351
+   },
+   {
+    "id": 2,
+    "signature": "svc=inventory fault=cpu_spike metrics=cpu",
+    "title": "inventory: cpu spike (+1 impacted)",
+    "root_cause": "The inventory service experienced a severe CPU spike (reaching ~100%), causing it to become unresponsive and triggering health checks to fail. This led to connection refused errors for the orders service, which propagated upstream to the gateway as 502/503 errors.",
+    "resolution": "restart inventory succeeded",
+    "outcome": "success",
+    "score": 0.306
    }
   ],
   "signals": {
    "gateway": {
     "down": false,
-    "own_latency_excess_ms": 7.1,
-    "latency_excess_ms": 35.8,
+    "own_latency_excess_ms": 0.0,
+    "latency_excess_ms": 44.2,
     "own_error_excess": 0.0,
-    "error_excess": 1.0,
-    "cpu_max": 4.49,
-    "cpu_baseline": 0.0,
-    "rss_growth_mb": 0.8,
-    "rss_slope_mb_s": 0.01804,
+    "error_excess": 0.2308,
+    "cpu_max": 4.15,
+    "cpu_baseline": 2.1,
+    "rss_growth_mb": 0.5,
+    "rss_slope_mb_s": 0.0,
     "pool_util_max": null,
     "deploy_events": [],
     "deploy": {
@@ -727,9 +763,9 @@
     },
     "timeouts_calling": {},
     "upstream_errors_from": {
-     "orders": 40
+     "orders": 43
     },
-    "error_log_lines": 40,
+    "error_log_lines": 43,
     "stack_traces": 0,
     "pool_exhausted_logs": 0,
     "slow_logs": 0,
@@ -737,14 +773,14 @@
    },
    "orders": {
     "down": false,
-    "own_latency_excess_ms": 28.5,
-    "latency_excess_ms": 28.7,
-    "own_error_excess": 1.0,
-    "error_excess": 1.0,
-    "cpu_max": 5.5,
-    "cpu_baseline": 0.0,
-    "rss_growth_mb": 0.9,
-    "rss_slope_mb_s": 0.02045,
+    "own_latency_excess_ms": 101.5,
+    "latency_excess_ms": 138.2,
+    "own_error_excess": 0.2308,
+    "error_excess": 0.2308,
+    "cpu_max": 5.11,
+    "cpu_baseline": 2.76,
+    "rss_growth_mb": 0.8,
+    "rss_slope_mb_s": 0.00747,
     "pool_util_max": null,
     "deploy_events": [],
     "deploy": {
@@ -754,7 +790,7 @@
     },
     "timeouts_calling": {},
     "upstream_errors_from": {},
-    "error_log_lines": 40,
+    "error_log_lines": 43,
     "stack_traces": 0,
     "pool_exhausted_logs": 0,
     "slow_logs": 0,
@@ -762,14 +798,14 @@
    },
    "payments": {
     "down": false,
-    "own_latency_excess_ms": 0.0,
-    "latency_excess_ms": 0.2,
+    "own_latency_excess_ms": 18.1,
+    "latency_excess_ms": 36.7,
     "own_error_excess": 0.0,
     "error_excess": 0.0,
-    "cpu_max": 7.62,
-    "cpu_baseline": 7.62,
-    "rss_growth_mb": 0.4,
-    "rss_slope_mb_s": 0.00225,
+    "cpu_max": 2.27,
+    "cpu_baseline": 1.05,
+    "rss_growth_mb": 0.3,
+    "rss_slope_mb_s": 0.00342,
     "pool_util_max": null,
     "deploy_events": [],
     "deploy": {
@@ -787,14 +823,14 @@
    },
    "inventory": {
     "down": true,
-    "own_latency_excess_ms": 0.0,
-    "latency_excess_ms": 0.0,
+    "own_latency_excess_ms": 16.0,
+    "latency_excess_ms": 16.0,
     "own_error_excess": 0.0,
     "error_excess": 0.0,
-    "cpu_max": 10.26,
-    "cpu_baseline": 10.26,
-    "rss_growth_mb": 0.4,
-    "rss_slope_mb_s": 0.00171,
+    "cpu_max": 100.21,
+    "cpu_baseline": 1.24,
+    "rss_growth_mb": 0.1,
+    "rss_slope_mb_s": 0.00115,
     "pool_util_max": null,
     "deploy_events": [],
     "deploy": {
@@ -812,14 +848,14 @@
    },
    "dbproxy": {
     "down": false,
-    "own_latency_excess_ms": 8.4,
-    "latency_excess_ms": 8.4,
+    "own_latency_excess_ms": 18.6,
+    "latency_excess_ms": 18.6,
     "own_error_excess": 0.0,
     "error_excess": 0.0,
-    "cpu_max": 3.06,
-    "cpu_baseline": 0.19,
-    "rss_growth_mb": 0.9,
-    "rss_slope_mb_s": 0.00551,
+    "cpu_max": 1.32,
+    "cpu_baseline": 0.77,
+    "rss_growth_mb": 0.0,
+    "rss_slope_mb_s": 0.0,
     "pool_util_max": 0.0,
     "deploy_events": [],
     "deploy": {

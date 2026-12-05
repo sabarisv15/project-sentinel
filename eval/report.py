@@ -74,7 +74,17 @@ def render(doc: dict[str, Any]) -> str:
             ok = sum(j["ok"] for j in judged)
             L += ["## RCA grounding judge (live incidents)", "",
                   f"{len(judged)} RCAs were judged. {g}/{t} evidence citations were found in the store "
-                  f"({(g / t * 100) if t else 0:.0f}%), and {ok}/{len(judged)} RCAs were fully grounded.", ""]
+                  f"({(g / t * 100) if t else 0:.0f}%), and {ok}/{len(judged)} RCAs were fully grounded."]
+            llm_j = [j for j in judged if j.get("source") == "llm" and j.get("citations_dropped") is not None]
+            if llm_j:
+                dropped = sum(int(j["citations_dropped"] or 0) for j in llm_j)
+                kept = sum(j["grounded"] + j["ungrounded"] for j in llm_j)
+                L.append(f"Before that check, Sentinel's in-pipeline verifier had already dropped {dropped} of the "
+                         f"{dropped + kept} citations the LLM produced in {len(llm_j)} LLM RCAs, because they did "
+                         f"not match the incident context. That is a raw hallucination rate of "
+                         f"{(dropped / (dropped + kept) * 100) if dropped + kept else 0:.0f}%. Dropped citations "
+                         "are never shown to operators.")
+            L.append("")
     lv = doc.get("llm_vs_fallback")
     if lv:
         L += ["## LLM vs rule-based fallback (offline replay of captured incidents)", "",
@@ -85,7 +95,9 @@ def render(doc: dict[str, Any]) -> str:
                            ("grounding_rate_mean", "Evidence grounding (mean)"),
                            ("judge_pass_rate", "Fully grounded RCAs"), ("latency_median_s", "Median latency (s)"),
                            ("served_by_llm", "Answers served by the LLM"),
-                           ("served_by_fallback", "Answers served by the fallback"), ("errors", "Errors")]:
+                           ("served_by_fallback", "Answers served by the fallback"), ("errors", "Errors"),
+                           ("citations_dropped", "Citations dropped by the in-pipeline verifier"),
+                           ("citations_kept", "Citations kept")]:
             pct = "%" if "accuracy" in key or "rate" in key else ""
             L.append(f"| {label} | {_f(a.get(key), pct) if a else 'not run'} | {_f(b.get(key), pct)} |")
         pi = lv.get("prompt_injection", {})

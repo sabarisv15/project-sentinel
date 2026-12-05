@@ -8,7 +8,11 @@ Everything in this repository was written during the hackathon.
 
 > Demo GIF: `docs/media/demo.gif` (placeholder; it is recorded from `make demo`)
 
-![Sentinel dashboard](docs/media/dashboard.png)
+![Sentinel dashboard overview](docs/screenshots/dashboard-overview.png)
+
+| Incidents, RCA evidence and approvals | Chaos panel | Ops chat | Knowledge base |
+|---|---|---|---|
+| ![Incidents](docs/screenshots/dashboard-incidents.png) | ![Chaos](docs/screenshots/dashboard-chaos.png) | ![Ask Sentinel](docs/screenshots/dashboard-ask.png) | ![KB](docs/screenshots/dashboard-kb.png) |
 
 ## Why it matters
 
@@ -28,10 +32,10 @@ We measure the improvement in the eval suite: see [eval/RESULTS.md](eval/RESULTS
 | Correlate alerts | Anomalies are grouped by time window and by the dependency graph into one incident, with severity and a business-impact priority score | `sentinel/correlate.py`, `sentinel/topology.py` |
 | Root-cause analysis (GenAI) | The Investigator agent asks an LLM for an evidence-cited RCA as strict JSON, validates it with pydantic, retries once, and otherwise uses a deterministic rule-based fallback | `sentinel/agents/`, `sentinel/llm.py` |
 | Autonomous incident response | The Remediator picks a runbook (restart, scale, rollback, isolate, clear cache) and assigns a risk level | `sentinel/runbooks.py`, `sentinel/executor.py` |
-| Human approval for sensitive operations | A policy engine with observe, assist and autonomous modes. Medium- and high-risk actions wait for approval in the dashboard. It also enforces rate limits, a blast-radius check, dry runs, a recorded rollback plan and a kill switch | `sentinel/policy.yaml`, `sentinel/policy.py` |
+| Human approval for sensitive operations | A policy engine with observe, assist and autonomous modes. Medium- and high-risk actions wait for approval in the dashboard. It also enforces rate limits, a blast-radius check, dry runs, a recorded rollback plan and a kill switch | `sentinel/policy.yaml`, `sentinel/safeguards.py` |
 | Recovery verification | The Verifier watches health for N seconds after an action, marks it succeeded or failed, and suggests an alternative if it failed | `sentinel/agents/` |
-| Learning from incidents | A knowledge base stores the signature, root cause, resolution and outcome of each incident, and similar past incidents are shown during an RCA | `kb` table, `/api/kb` |
-| Reporting | Auto-generated postmortem in Markdown, plus a full audit timeline | `/api/report/{id}` |
+| Learning from incidents | A knowledge base stores the signature, root cause, resolution and outcome of each incident. Similar past incidents (signature match plus TF-IDF) and the runbooks that worked for them are added to the next RCA | `sentinel/kb.py`, `/api/kb` |
+| Reporting | Auto-generated postmortem in Markdown, plus a full audit timeline | `sentinel/agents/reporter.py`, `/api/report/{id}`, `/api/audit` |
 | Dashboard / UX | A React dashboard with a live topology, metrics, an incident timeline, RCA evidence, an approval queue, chaos buttons, mode switch, kill switch and ops chat | `dashboard/` |
 | Cloud deployment | An all-in-one container on Google Cloud Run, with a `CloudRunExecutor` that does real revision rollback and max-instances scaling | `deploy/`, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | Reliability, cost and scaling decisions | Explained, with diagrams | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
