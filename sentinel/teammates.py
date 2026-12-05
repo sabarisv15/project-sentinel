@@ -117,6 +117,9 @@ class Fleet:
         global _DEFAULT
         self.db = db
         self.activity_hooks: list = []
+        # availability_fn(teammate_id) -> False when the matching ArcMate is paused, archived or deleted in ArcNave
+        # (sentinel.arcnave installs it); routing then skips it and open incidents are handed to the next best
+        self.availability_fn = None
         self.bus = bus
         self.ask_fn = ask_fn
         self.consult_fn = consult_fn  # (question, session_id) -> answer dict | None; default: ArcMate session
@@ -196,6 +199,60 @@ class Fleet:
         if meta:
             out["meta"] = meta
         return out
+
+    def available(self, tid: int) -> bool:
+        fn = self.availability_fn
+        if fn is None:
+            return True
+        try:
+            return bool(fn(int(tid)))
+        except Exception:
+            return True  # never let an ArcNave hiccup stop incident routing
+
+    def _active(self) -> list[dict]:
+        return [t for t in self.list() if t["enabled"] and t["status"] != "paused" and self.available(t["id"])]
+
+    def handoff_unavailable(self) -> list[dict]:
+        """Open incidents whose owner became unavailable (ArcMate paused/archived/deleted) go to the next-best
+        available teammate; with none left the incident is unowned (the mirror posts it to the Overview)."""
+        moved = []
+        rows = self.db.q("SELECT a.incident_id, a.teammate_id FROM incident_assignments a JOIN incidents i "
+                         "ON i.id = a.incident_id WHERE a.role='owner' AND a.closed_ts IS NULL AND i.status IN "
+                         "('open','mitigating','investigating')")
+        for r in rows:
+            iid, tid = r["incident_id"], r["teammate_id"]
+            if self.available(tid):
+                continue
+            old = self.get(tid)
+            inc = self.db.get_incident(iid) or {}
+            services = inc.get("services") or []
+            head = (inc.get("title") or "").split(":", 1)[0].strip()
+            root = (inc.get("rca") or {}).get("root_cause_service") or (head if head in services else None) or (
+                services[0] if services else None)
+            active = [t for t in self._active() if t["id"] != tid]
+            best, score = self._best(active, root, incident_signals(inc.get("title") or "", None))
+            if best is None:  # next best: anyone scoped to one of the incident's services
+                best = next((t for t in active if set(t["scope"].get("services") or []) & set(services)), None)
+            self.db.x("UPDATE incident_assignments SET role='consult' WHERE incident_id=? AND teammate_id=?",
+                      (iid, tid))
+            why = f"{old['name'] if old else 'the owner'} is unavailable"
+            if best is None:
+                self.db.add_timeline(iid, "fleet", "unowned", f"INC-{iid} is unowned: {why} and no other ArcMate "
+                                                             "covers it", {"from_teammate_id": tid})
+                moved.append({"incident_id": iid, "from": tid, "to": None})
+                continue
+            if self.db.q("SELECT 1 FROM incident_assignments WHERE incident_id=? AND teammate_id=?", (iid, best["id"])):
+                self.db.x("UPDATE incident_assignments SET role='owner' WHERE incident_id=? AND teammate_id=?",
+                          (iid, best["id"]))
+            else:
+                self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
+                          (iid, best["id"], "owner", time.time()))
+            self.db.add_timeline(iid, "fleet", "assigned", f"assigned to {best['name']} ({why})",
+                                 {"teammate_id": best["id"], "from_teammate_id": tid})
+            self.activity_add(best["id"], "assigned", f"Took over INC-{iid}: {why}", "warn", iid)
+            self.set_status(best["id"], "investigating", iid)
+            moved.append({"incident_id": iid, "from": tid, "to": best["id"]})
+        return moved
 
     # ------------------------------------------------------------------ CRUD
     def list(self) -> list[dict]:
@@ -348,7 +405,7 @@ class Fleet:
     def preview(self, root: str, signals: set[str], services: list[str] | None = None) -> tuple[dict | None, list]:
         """No-write routing preview: who would own (and be consulted on) an incident on ``root`` with ``signals``.
         Used by the judge chaos catalog to show the expected owner ArcMate per service x fault."""
-        active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
+        active = self._active()
         owner, _ = self._best(active, root, set(signals))
         consults = [t for t in active if (not owner or t["id"] != owner["id"])
                     and self._consult_match(t, services or [root], set(signals))]
@@ -365,9 +422,15 @@ class Fleet:
             root = head
         root = root or (services[0] if services else None)
         sigs = incident_signals(title, anomalies)
-        active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
+        active = self._active()
         owner, _ = self._best(active, root, sigs)
+        if owner is None and any(not self.available(t["id"]) for t in self.list()):
+            # the natural owner's ArcMate is paused/archived/deleted: next best is anyone covering these services
+            owner = next((t for t in active if set(t["scope"].get("services") or []) & set(services)), None)
         now = time.time()
+        if owner is None and self.list():
+            self.db.add_timeline(incident_id, "fleet", "unowned", f"INC-{incident_id} is unowned: no available "
+                                                                 "ArcMate covers it", None)
         if owner:
             self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
                       (incident_id, owner["id"], "owner", now))
@@ -410,7 +473,7 @@ class Fleet:
                 return []
             have = {r["teammate_id"] for r in rows}
             owner = self.assignment(incident_id).get("owner") or None
-            active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
+            active = self._active()
             new = self._add_consult_rows(incident_id, active, services, incident_signals(title, anomalies), title,
                                          owner, time.time(), skip=have)
         if not new:
@@ -447,7 +510,7 @@ class Fleet:
             return self.assignment(incident_id)
         on_it = {r["teammate_id"]: r["role"] for r in rows}
         cur = next((r["teammate_id"] for r in rows if r["role"] == "owner"), None)
-        active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
+        active = self._active()
         if root:
             # score with the incident's signals so a teammate scoped to (root, signal) beats a broader one that only
             # lists the service; ties keep the current owner, then the oldest teammate
@@ -653,7 +716,7 @@ class Fleet:
         now = now or time.time()
         ran = 0
         for r in self.db.q("SELECT id, schedule_json, last_sweep_ts, enabled, status FROM teammates"):
-            if not r["enabled"] or r["status"] == "paused":
+            if not r["enabled"] or r["status"] == "paused" or not self.available(int(r["id"])):
                 continue
             every = min([int(j.get("every_s") or 300) for j in _loads(r["schedule_json"], [])] or [0])
             if every and now - (r["last_sweep_ts"] or 0) >= every:
