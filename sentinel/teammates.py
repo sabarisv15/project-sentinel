@@ -74,6 +74,10 @@ def incident_signals(title: str, anomalies: list[dict] | None = None) -> set[str
     return out
 
 
+_FAULT_SIGNALS = {"cpu_spike": ("cpu",), "memory_leak": ("memory",), "latency": ("latency",),
+                  "error_burst": ("errors",), "crash": ("availability",), "bad_deploy": ("deploy",),
+                  "db_pool_exhaustion": ("pool",), "dependency_timeout": ("latency",)}
+
 SEED_SLUGS = {"Payments On-call": "payments-oncall", "Edge & Orders Guardian": "edge-orders",
               "Database Guardian": "db-guardian", "Release Guard": "release-guard",
               "Cost & Capacity Analyst": "cost-capacity"}
@@ -324,6 +328,32 @@ class Fleet:
             return 0
         return (4 if svcs else 1) + (2 if sigs else 0)
 
+    @staticmethod
+    def _consult_match(t: dict, services: list[str], sigs: set[str]) -> bool:
+        tsv = t["scope"].get("services") or []
+        tsig = set(t["scope"].get("signals") or [])
+        # service-scoped teammates whose services are touched, plus signal-only teammates (Release Guard on a
+        # deploy, Cost & Capacity on capacity) whose signals match: a single-service bad deploy still gets a
+        # second opinion from Release Guard
+        return bool((tsv and set(tsv) & set(services)) or (not tsv and tsig and tsig & sigs))
+
+    def _best(self, active: list[dict], root: str | None, sigs: set[str]) -> tuple[dict | None, int]:
+        owner, best = None, 0
+        for t in active:
+            s = self._score(t, root, sigs) if root else 0
+            if s > best:
+                owner, best = t, s
+        return owner, best
+
+    def preview(self, root: str, signals: set[str], services: list[str] | None = None) -> tuple[dict | None, list]:
+        """No-write routing preview: who would own (and be consulted on) an incident on ``root`` with ``signals``.
+        Used by the judge chaos catalog to show the expected owner ArcMate per service x fault."""
+        active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
+        owner, _ = self._best(active, root, set(signals))
+        consults = [t for t in active if (not owner or t["id"] != owner["id"])
+                    and self._consult_match(t, services or [root], set(signals))]
+        return owner, consults
+
     def route(self, incident_id: int, services: list[str], title: str = "", anomalies: list[dict] | None = None,
               root: str | None = None) -> dict:
         if self.db.q("SELECT 1 FROM incident_assignments WHERE incident_id=? LIMIT 1", (incident_id,)):
@@ -336,11 +366,7 @@ class Fleet:
         root = root or (services[0] if services else None)
         sigs = incident_signals(title, anomalies)
         active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
-        owner, best = None, 0
-        for t in active:
-            s = self._score(t, root, sigs) if root else 0
-            if s > best:
-                owner, best = t, s
+        owner, _ = self._best(active, root, sigs)
         now = time.time()
         if owner:
             self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
@@ -359,12 +385,7 @@ class Fleet:
         for t in active:
             if (owner and t["id"] == owner["id"]) or (skip and t["id"] in skip):
                 continue
-            tsv = t["scope"].get("services") or []
-            tsig = set(t["scope"].get("signals") or [])
-            # service-scoped teammates whose services are touched, plus signal-only teammates (Release Guard on a
-            # deploy, Cost & Capacity on capacity) whose signals match: a single-service bad deploy still gets a
-            # second opinion from Release Guard
-            if (tsv and set(tsv) & set(services)) or (not tsv and tsig and tsig & sigs):
+            if self._consult_match(t, services, sigs):
                 consults.append(t)
                 self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
                           (incident_id, t["id"], "consult", now))
