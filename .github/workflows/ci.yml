@@ -34,7 +34,7 @@ jobs:
         run: docker image inspect sentinel:ci --format 'image size {{.Size}} bytes' && docker history --format '{{.Size}}\t{{.CreatedBy}}' sentinel:ci | head -20
       - name: sandbox stack inside bwrap (deploy/verify_sandbox.sh, uid 10001)
         # GitHub's runner blocks unprivileged user namespaces in containers by default (seccomp + AppArmor); lift
-        # those two profiles (no --privileged, no extra capabilities) so bubblewrap runs as it does on the host.
+        # those profiles and Docker's masked /proc paths (no --privileged, no extra capabilities) so bubblewrap runs as it does on the host.
         run: |
-          docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined sentinel:ci \
+          docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined sentinel:ci \
             bash -c 'id -u && deploy/verify_sandbox.sh --json /tmp/sandbox_stack.json'
