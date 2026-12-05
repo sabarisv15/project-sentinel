@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# sentinelctl: Sentinel's operator CLI (see sentinel/cli.py). Works from any cwd.
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" exec "${SENTINEL_PYTHON:-python3}" -m sentinel.cli "$@"
