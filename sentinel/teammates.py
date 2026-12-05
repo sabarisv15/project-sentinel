@@ -112,6 +112,7 @@ class Fleet:
     def __init__(self, db, bus=None, ask_fn=None, consult_fn=None, register: bool = False):
         global _DEFAULT
         self.db = db
+        self.activity_hooks: list = []
         self.bus = bus
         self.ask_fn = ask_fn
         self.consult_fn = consult_fn  # (question, session_id) -> answer dict | None; default: ArcMate session
@@ -283,6 +284,11 @@ class Fleet:
         a = {"id": aid, "teammate_id": tid, "ts": ts, "kind": kind, "text": text, "severity": severity,
              "incident_id": incident_id, "data": data or {}}
         self._publish("activity", a)
+        for h in list(getattr(self, "activity_hooks", ())):  # ArcNave chat mirror (insights)
+            try:
+                h(a)
+            except Exception:
+                pass
         return a
 
     def activity(self, tid: int, limit: int = 50) -> list[dict]:
@@ -638,7 +644,11 @@ class Fleet:
     @staticmethod
     def session_id(tid: int) -> str:
         """Each teammate chats/investigates in its own ArcMate session inside arc-harness."""
-        return f"tm-{tid}"
+        try:  # the ArcNave teammate id (same number unless the ArcMate build assigned its own)
+            from .arcnave import arc_id
+            return f"tm-{arc_id(tid)}"
+        except Exception:
+            return f"tm-{tid}"
 
     def scoped_question(self, tid: int, text: str) -> str | None:
         t = self.get(tid)

@@ -1,0 +1,702 @@
+"""ArcNave front end for Sentinel: the ArcMate teammates app (arc-harness apps/web/teammates, served by `arcmate serve`
+at /app/) becomes the public UI of the Sentinel Cloud Run service, and every incident step lands in the owning
+teammate's chat page.
+
+Three parts:
+
+1. Proxy (``router``): ``/`` -> ``/app/teammates/``, ``/app/*`` and ``/v1/*`` are forwarded to ArcMate on localhost.
+   Anonymous visitors are read-only (GET on an allowlist of teammate/workspace/session-message routes). Writes need
+   the Sentinel admin token, as ``Authorization: Bearer <SENTINEL_ADMIN_TOKEN>`` (the teammates app sends whatever
+   was opened with ``?token=``), ``X-Sentinel-Token`` or ``?token=``. The ArcMate bearer token (``ARCMATE_TOKEN``) is
+   injected by the proxy and never reaches the browser.
+2. Teammate sync (``sync_teammates``): the Sentinel fleet (``/api/teammates``) is mirrored 1:1 into ArcMate teammates
+   in workspace "Sentinel". Arc teammate id = the fleet id, so its session is the same ``tm-<id>`` the engine already
+   uses for investigations and consults. If the ArcMate build ignores the requested id, the actual id is recorded in
+   ``VAR/arcnave_ids.json`` and :func:`arc_id` / ``Fleet.session_id`` follow it.
+3. Chat mirror (``on_timeline``): every incident timeline entry is turned into a chat event for the owner teammate
+   (detected -> assigned -> investigating -> RCA with evidence -> action -> verified/failed -> resolved); consult
+   requests/replies go to the consulted teammate; pending approvals become Approve/Decline cards wired to Sentinel's
+   approval API; fleet sweeps/insights are posted rate-limited. Posting is asynchronous and never blocks the engine.
+
+Env: SENTINEL_ARCNAVE (auto: on when SENTINEL_AGENT_BACKEND=arcmate), SENTINEL_ARCNAVE_WORKSPACE (default),
+     SENTINEL_ARCNAVE_WORKSPACE_NAME (Sentinel), SENTINEL_ARCNAVE_INSIGHT_EVERY_S (300).
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+WORKSPACE = os.environ.get("SENTINEL_ARCNAVE_WORKSPACE", "default")
+WORKSPACE_NAME = os.environ.get("SENTINEL_ARCNAVE_WORKSPACE_NAME", "Sentinel")
+# the ArcNave harness UI (with the ArcMates sidebar); /app/teammates/ on builds before it landed
+def _ui_path() -> str:
+    """The ArcNave harness UI (ArcMates sidebar, #/m/<id> chats); SENTINEL_ARCNAVE_UI_PATH overrides."""
+    return os.environ.get("SENTINEL_ARCNAVE_UI_PATH") or "/app/harness/"
+
+
+UI_PATH = _ui_path()
+INSIGHT_EVERY_S = float(os.environ.get("SENTINEL_ARCNAVE_INSIGHT_EVERY_S", "300"))
+PALETTES = ["coral", "teal", "indigo", "amber", "plum", "leaf", "slate", "sky"]
+SHAPES = ["circle", "bracket", "slash", "asterisk", "plus", "quote", "times", "equals"]
+
+
+def enabled() -> bool:
+    v = os.environ.get("SENTINEL_ARCNAVE", "").strip().lower()
+    if v in ("0", "false", "off", "no"):
+        return False
+    if v in ("1", "true", "on", "yes"):
+        return True
+    return os.environ.get("SENTINEL_AGENT_BACKEND", "").strip().lower() == "arcmate"
+
+
+def _arcmate_url() -> str:
+    return os.environ.get("ARCMATE_URL", "http://127.0.0.1:47970").rstrip("/")
+
+
+def _arc_headers() -> dict:
+    tok = os.environ.get("ARCMATE_TOKEN", "")
+    return {"authorization": f"Bearer {tok}"} if tok else {}
+
+
+def _var() -> Path:
+    v = os.environ.get("SENTINEL_VAR")
+    return Path(v) if v else Path(__file__).resolve().parent.parent / "var"
+
+
+def _am(method: str, path: str, body: Any = None, timeout: float = 10.0) -> tuple[int, Any]:
+    import requests
+    try:
+        r = requests.request(method, _arcmate_url() + path, json=body, timeout=timeout, headers=_arc_headers())
+        try:
+            return r.status_code, r.json()
+        except ValueError:
+            return r.status_code, r.text
+    except Exception as e:  # ArcMate down / restarting
+        return 0, str(e)
+
+
+# ------------------------------------------------------------------------------------------ id mapping
+_IDS: dict[str, str] = {}
+_IDS_MTIME = 0.0
+
+
+def _ids_file() -> Path:
+    return _var() / "arcnave_ids.json"
+
+
+def _load_ids() -> dict[str, str]:
+    global _IDS, _IDS_MTIME
+    p = _ids_file()
+    try:
+        m = p.stat().st_mtime
+        if m != _IDS_MTIME:
+            _IDS, _IDS_MTIME = {str(k): str(v) for k, v in json.loads(p.read_text()).items()}, m
+    except (OSError, ValueError):
+        pass
+    return _IDS
+
+
+def arc_id(tid: int | str) -> str:
+    """ArcMate teammate id for a Sentinel fleet teammate (normally the same number)."""
+    return _load_ids().get(str(tid), str(tid))
+
+
+def fleet_id(aid: str) -> str | None:
+    for k, v in _load_ids().items():
+        if v == aid:
+            return k
+    return aid if str(aid).isdigit() else None
+
+
+def _save_ids(ids: dict[str, str]) -> None:
+    try:
+        _var().mkdir(parents=True, exist_ok=True)
+        tmp = _ids_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps(ids))
+        tmp.replace(_ids_file())
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------------------------------ teammate sync
+def _profile(t: dict) -> dict:
+    sc = t.get("scope") or {}
+    svcs, sigs = sc.get("services") or [], sc.get("signals") or []
+    scope = ", ".join([f"services {', '.join(svcs)}" if svcs else "", f"signals {', '.join(sigs)}" if sigs else ""])
+    i = int(t["id"]) if str(t.get("id", "")).isdigit() else 0
+    instr = (t.get("instructions") or "").strip()
+    instr = (instr + "\n\n" if instr else "") + (
+        "You are a Sentinel on-call ArcMate. Investigate with the `sentinel-oncall` skill (sentinelctl); never touch "
+        "infrastructure directly: every remediation goes through `sentinelctl action propose`, which Sentinel's policy "
+        "approves, queues for a human (critical) or blocks. Cite metric values and log lines as evidence.")
+    return {"name": t.get("name") or f"Teammate {t.get('id')}", "role": (t.get("role") or "Sentinel on-call")[:200],
+            "instructions": instr[:10000], "scope": scope.strip(", ") or "the whole Sentinel fleet",
+            "autonomy": "auto" if t.get("autonomy") in ("auto", "autonomous", None, "") else "review",
+            "workspace": WORKSPACE, "avatar": {"shape": SHAPES[i % len(SHAPES)], "palette": PALETTES[i % len(PALETTES)]},
+            "template": "sentinel", "connectors": ["sentinel"]}
+
+
+def sync_teammates(fleet_list: list[dict]) -> dict:
+    """Create/update one ArcMate teammate per Sentinel fleet teammate. Returns {fleet_id: arc_id}."""
+    ids = dict(_load_ids())
+    code, r = _am("GET", "/v1/teammates")
+    if code != 200 or not isinstance(r, dict):
+        return {"ok": False, "error": f"GET /v1/teammates: {code} {str(r)[:200]}", "ids": ids}
+    have = {str(t.get("id")): t for t in (r.get("teammates") or []) if isinstance(t, dict)}
+    for t in fleet_list:
+        fid = str(t.get("id"))
+        aid = ids.get(fid, fid)
+        prof = _profile(t)
+        if aid in have:
+            _am("PATCH", f"/v1/teammates/{aid}", {k: prof[k] for k in ("name", "role", "instructions", "scope")})
+            ids[fid] = aid
+            continue
+        code, c = _am("POST", "/v1/teammates", prof | {"id": fid})
+        if code in (200, 201) and isinstance(c, dict):
+            got = str((c.get("teammate") or {}).get("id") or fid)
+            ids[fid] = got
+    _am("PUT", "/v1/workspace/name", {"workspace": WORKSPACE, "name": WORKSPACE_NAME})
+    _save_ids(ids)
+    return {"ok": True, "ids": ids}
+
+
+def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.0) -> None:
+    """Runs next to the supervised ArcMate (arcmate_backend.serve): keeps the ArcNave teammates in step with the fleet
+    (onboarding can add teammates at any time). ``api_get(path)`` -> (code, json) against the Sentinel API."""
+    last = None
+    while not (stop and stop.is_set()):
+        try:
+            code, d = api_get("/teammates")
+            lst = d.get("teammates") if isinstance(d, dict) else d
+            if code == 200 and isinstance(lst, list):
+                sig = json.dumps([(t.get("id"), t.get("name"), t.get("role"), t.get("scope")) for t in lst],
+                                 sort_keys=True, default=str)
+                if sig != last:
+                    res = sync_teammates(lst)
+                    if res.get("ok"):
+                        last = sig
+        except Exception:
+            pass
+        (stop or threading.Event()).wait(every_s)
+
+
+# ------------------------------------------------------------------------------------------ chat mirror
+def _fmt_evidence(ev: Any, n: int = 6) -> str:
+    out = []
+    for e in (ev or [])[:n] if isinstance(ev, list) else []:
+        if not isinstance(e, dict):
+            continue
+        ref = f"[{e['ref']}] " if e.get("ref") else ""
+        txt = e.get("text") or f"{e.get('svc', '')} {e.get('name', e.get('metric', ''))}={e.get('value')}"
+        out.append(f"- {ref}{str(txt)[:220]}")
+    return "\n".join(out)
+
+
+STEP = {  # timeline kind -> (step, title template); None = not mirrored
+    "detected": ("detected", "Incident detected"),
+    "assigned": ("assigned", "Assigned to me"),
+    "delegated": ("investigating", "Investigating"),
+    "escalation": ("investigating", "Investigation started"),
+    "spawn": ("investigating", "Helper started"),
+    "helper_done": ("investigating", "Helper finished"),
+    "finding": ("finding", "Finding"),
+    "rca": ("rca", "Root cause"),
+    "next_cause": ("rca", "Next cause"),
+    "rediagnosed": ("rca", "Re-diagnosed"),
+    "action_proposed": ("action", "Action proposed"),
+    "executing": ("action", "Executing"),
+    "action_executed": ("action", "Action executed"),
+    "action_failed": ("failed", "Action failed"),
+    "replanned": ("action", "Re-planned"),
+    "verified": ("verified", "Recovery verified"),
+    "verification_failed": ("failed", "Verification failed"),
+    "approval_timeout": ("failed", "Approval timed out"),
+    "fallback": ("investigating", "Fallback to builtin agents"),
+    "report": ("resolved", "Postmortem"),
+    "reporting": ("resolved", "Incident closed"),
+    "consult": ("consult", "Consult requested"),
+    "consult_reply": ("consult", "Consult reply"),
+}
+
+
+class Mirror:
+    """Turns incident timeline entries into chat events on the right teammate. Thread-safe, non-blocking."""
+
+    def __init__(self, db=None, post_fn=None):
+        self.db = db
+        self.post_fn = post_fn or post_event
+        self.q: queue.Queue = queue.Queue(maxsize=2000)
+        self.seen: set = set()
+        self.carded: set = set()
+        self.rca_posted: dict[int, str] = {}
+        self.last_insight: dict[str, float] = {}
+        self.stats = {"posted": 0, "failed": 0, "dropped": 0, "last_error": ""}
+        self._th: threading.Thread | None = None
+
+    # -- intake
+    def on_timeline(self, entry: dict) -> None:
+        try:
+            self.q.put_nowait(("timeline", entry))
+        except queue.Full:
+            self.stats["dropped"] += 1
+        self._ensure_thread()
+
+    def on_activity(self, a: dict) -> None:
+        if a.get("kind") not in ("insight", "sweep"):
+            return
+        try:
+            self.q.put_nowait(("activity", a))
+        except queue.Full:
+            self.stats["dropped"] += 1
+        self._ensure_thread()
+
+    def _ensure_thread(self) -> None:
+        if self._th is None or not self._th.is_alive():
+            self._th = threading.Thread(target=self._run, name="arcnave-mirror", daemon=True)
+            self._th.start()
+
+    def _run(self) -> None:
+        while True:
+            kind, item = self.q.get()
+            try:
+                for tid, ev in (self.translate(item) if kind == "timeline" else self.translate_activity(item)):
+                    self._send(tid, ev)
+            except Exception as e:
+                self.stats["failed"] += 1
+                self.stats["last_error"] = str(e)[:300]
+
+    def _send(self, tid, ev: dict) -> None:
+        code, r = self.post_fn(arc_id(tid), to_event(ev))
+        if code in (200, 201, 202):
+            self.stats["posted"] += 1
+        else:
+            self.stats["failed"] += 1
+            self.stats["last_error"] = f"{code} {str(r)[:200]}"
+
+    # -- routing helpers
+    def _assign(self, iid: int) -> tuple[int | None, list[int]]:
+        owner, consults = None, []
+        if self.db is None:
+            return owner, consults
+        for a in self.db.q("SELECT teammate_id, role FROM incident_assignments WHERE incident_id=? ORDER BY ts",
+                           (iid,)):
+            if a["role"] == "owner":
+                owner = a["teammate_id"]
+            else:
+                consults.append(a["teammate_id"])
+        return owner, consults
+
+    def _teammate_by_name(self, name: str) -> int | None:
+        if self.db is None:
+            return None
+        rows = self.db.q("SELECT id FROM teammates WHERE name=? LIMIT 1", (name,))
+        return rows[0]["id"] if rows else None
+
+    def _incident(self, iid: int) -> dict:
+        try:
+            return (self.db.get_incident(iid) if self.db is not None else None) or {}
+        except Exception:
+            return {}
+
+    # -- translation
+    def translate(self, e: dict) -> list[tuple[int, dict]]:
+        kind, actor, text = e.get("kind") or "", e.get("actor") or "", e.get("text") or ""
+        iid = e.get("incident_id")
+        if iid is None or kind not in STEP:
+            return []
+        key = (iid, kind, actor, text[:400])
+        if key in self.seen:
+            return []
+        self.seen.add(key)
+        if len(self.seen) > 20000:
+            self.seen.clear()
+        step, title = STEP[kind]
+        inc = self._incident(int(iid))
+        owner, consults = self._assign(int(iid))
+        base = {"incident_id": int(iid), "step": step, "severity": inc.get("severity"),
+                "status": inc.get("status"), "incident_title": inc.get("title"), "link": f"/ops/#/incidents/{iid}",
+                "source": "sentinel", "ts": e.get("ts") or time.time()}
+        out: list[tuple[int, dict]] = []
+        if kind == "consult":
+            m = re.match(r"consulting (.+)$", text)
+            tid = (e.get("evidence") or {}).get("teammate_id") if isinstance(e.get("evidence"), dict) else None
+            tid = tid or (self._teammate_by_name(m.group(1)) if m else None)
+            if tid is not None:
+                own = self._name(owner)
+                out.append((tid, base | {"kind": "consult_request", "title": f"Consult request: INC-{iid}",
+                                         "body": f"{own or 'The owner'} asked for my view on INC-{iid} "
+                                                 f"\"{inc.get('title', '')}\"."}))
+            return out
+        if kind == "consult_reply":
+            m = re.match(r"teammate:(.+)$", actor)
+            tid = self._teammate_by_name(m.group(1)) if m else None
+            body = text.split(": ", 1)[1] if ": " in text else text
+            if tid is not None:
+                out.append((tid, base | {"kind": "consult_reply", "title": f"My reply on INC-{iid}", "body": body}))
+            if owner is not None and owner != tid:
+                out.append((owner, base | {"kind": "consult_reply",
+                                           "title": f"{m.group(1) if m else 'An ArcMate'} replied on INC-{iid}",
+                                           "body": body}))
+            return out
+        if owner is None:
+            return []
+        if kind == "rca":
+            # the RCA is re-posted as it is refined; only post when it changes
+            sig = text[:300]
+            if self.rca_posted.get(int(iid)) == sig:
+                return []
+            self.rca_posted[int(iid)] = sig
+            ev = _fmt_evidence(e.get("evidence"))
+            body = text + (f"\n\nEvidence:\n{ev}" if ev else "")
+            out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: root cause", "body": body}))
+        else:
+            body = text
+            if kind == "detected":
+                body = f"{text}\n\nSeverity {inc.get('severity', '?')}, services {', '.join(inc.get('services') or [])}."
+            out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: {title.lower()}",
+                                       "body": body[:4000]}))
+        out.extend(self._approval_cards(int(iid), owner, base))
+        return out
+
+    def _name(self, tid) -> str | None:
+        if tid is None or self.db is None:
+            return None
+        rows = self.db.q("SELECT name FROM teammates WHERE id=?", (tid,))
+        return rows[0]["name"] if rows else None
+
+    def _approval_cards(self, iid: int, owner: int, base: dict) -> list[tuple[int, dict]]:
+        out = []
+        try:
+            acts = self.db.list_actions(iid) if self.db is not None else []
+        except Exception:
+            acts = []
+        for a in acts:
+            if a.get("status") != "pending_approval" or a.get("id") in self.carded:
+                continue
+            self.carded.add(a.get("id"))
+            aid = a.get("id")
+            out.append((owner, base | {
+                "kind": "approval", "step": "approval", "action_id": aid,
+                "title": f"Approval needed: {a.get('kind')} {a.get('svc')} (risk {a.get('risk')})",
+                "body": f"Sentinel's policy needs a human for **{a.get('kind')} {a.get('svc')}** on INC-{iid} "
+                        f"(risk {a.get('risk')}). {str(a.get('reason') or a.get('detail') or '')[:600]}",
+                "actions": [
+                    {"label": "Approve", "style": "primary", "method": "POST", "url": f"/api/actions/{aid}/approve"},
+                    {"label": "Decline", "style": "danger", "method": "POST", "url": f"/api/actions/{aid}/reject"}],
+            }))
+        return out
+
+    def translate_activity(self, a: dict) -> list[tuple[int, dict]]:
+        tid = a.get("teammate_id")
+        if tid is None:
+            return []
+        now = time.time()
+        if now - self.last_insight.get(str(tid), 0) < INSIGHT_EVERY_S:
+            return []
+        if a.get("kind") == "sweep" and a.get("severity") != "warn":
+            return []  # quiet sweeps stay out of the chat
+        self.last_insight[str(tid)] = now
+        return [(tid, {"kind": "insight", "step": "insight", "title": "Proactive check",
+                       "body": str(a.get("text") or "")[:2000], "severity": a.get("severity"),
+                       "source": "sentinel", "ts": a.get("ts") or now})]
+
+
+_KIND = {"detected": "detected", "assigned": "info", "investigating": "investigating", "finding": "finding",
+         "rca": "root_cause", "action": "action", "verified": "verified", "failed": "error", "resolved": "resolved",
+         "consult": "info", "insight": "info", "approval": "approval"}
+
+
+def to_event(ev: dict) -> dict:
+    """Mirror event -> arc-harness teammates events API (POST /v1/teammates/{id}/events)."""
+    step = ev.get("step") or "info"
+    kind = _KIND.get(step, "info")
+    sev = {"verified": "ok", "resolved": "ok", "error": "critical", "approval": "critical"}.get(kind)
+    if kind == "detected":
+        sev = "critical" if ev.get("severity") == "sev1" else "warning"
+    sev = sev or ("warning" if ev.get("severity") == "warn" else "info")
+    iid = ev.get("incident_id")
+    title = str(ev.get("title") or kind)[:200]
+    body = str(ev.get("body") or "")[:19000]
+    out = {"kind": kind, "title": title, "body": body, "severity": sev, "source": "sentinel",
+           "status": {"open": "open", "investigating": "investigating", "mitigating": "mitigated",
+                      "resolved": "resolved"}.get(str(ev.get("status") or ""), str(ev.get("status") or "")) or None,
+           "data": {k: ev[k] for k in ("step", "incident_title", "severity") if ev.get(k) is not None}}
+    if iid is not None:
+        out["incident_id"] = f"INC-{iid}"
+        out["link"] = ev.get("link") or f"/ops/#/incidents/{iid}"
+    import hashlib
+    out["dedupe_key"] = ev.get("dedupe_key") or (
+        f"INC-{iid}-{kind}-" + hashlib.sha1((title + body).encode()).hexdigest()[:12] if iid is not None
+        else f"{kind}-" + hashlib.sha1((title + body).encode()).hexdigest()[:12])
+    if kind == "approval":
+        aid = ev.get("action_id")
+        acts = {a["label"]: a["url"] for a in ev.get("actions") or []}
+        out["approval"] = {"action_id": str(aid), "approve_url": acts.get("Approve", f"/api/actions/{aid}/approve"),
+                           "decline_url": acts.get("Decline", f"/api/actions/{aid}/reject"),
+                           "approve_label": ev.get("approve_label") or "Approve",
+                           "decline_label": ev.get("decline_label") or "Decline"}
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def post_event(aid: str, ev: dict) -> tuple[int, Any]:
+    """POST one chat event to the ArcMate teammate (arc-harness arc/teammates-ui: POST /v1/teammates/{id}/events)."""
+    return _am("POST", f"/v1/teammates/{aid}/events", ev, timeout=8)
+
+
+MIRROR: Mirror | None = None
+
+
+def install(db, fleet=None) -> Mirror | None:
+    """Hook the mirror into the brain DB timeline and the fleet activity feed (call once from the API process)."""
+    global MIRROR
+    if not enabled():
+        return None
+    if MIRROR is None:
+        MIRROR = Mirror(db)
+        hooks = getattr(db, "timeline_hooks", None)
+        if hooks is not None:
+            hooks.append(MIRROR.on_timeline)
+        if fleet is not None and hasattr(fleet, "activity_hooks"):
+            fleet.activity_hooks.append(MIRROR.on_activity)
+    return MIRROR
+
+
+
+# ------------------------------------------------------------------------------------------ uploads
+# Files attached in an ArcMate chat are written straight into that session's workdir (attachments/), which the bwrap
+# sandbox mounts as the agent's working directory, so `pdftotext`, pandas/openpyxl, jq, rg, unzip... run on them in
+# the sandbox. Cloud Run caps an HTTP/1 request at 32 MiB, so big files come in chunks (?offset=N).
+MAX_FILE = int(os.environ.get("SENTINEL_UPLOAD_MAX_MB", "50")) << 20
+MAX_SESSION = int(os.environ.get("SENTINEL_UPLOAD_SESSION_MB", "300")) << 20
+_SID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def arcmate_home() -> Path:
+    h = os.environ.get("ARCMATE_HOME")
+    return Path(h) if h else _var() / "arcmate"
+
+
+def upload_dir(sid: str) -> Path:
+    if not _SID.match(sid or "") or "--" in sid:
+        raise ValueError("session id: letters, digits, '-' or '_'")
+    return arcmate_home() / "workspaces" / sid / "attachments"
+
+
+def safe_name(name: str) -> str:
+    base = os.path.basename((name or "").replace("\\", "/")).strip().lstrip(".")
+    base = re.sub(r"[^A-Za-z0-9._ -]", "_", base)[:120].strip()
+    return base or "file"
+
+
+def save_chunk(sid: str, name: str, data: bytes, offset: int = 0) -> dict:
+    d = upload_dir(sid)
+    d.mkdir(parents=True, exist_ok=True)
+    fn = safe_name(name)
+    p = d / fn
+    cur = p.stat().st_size if p.exists() else 0
+    if offset == 0:
+        cur = 0
+    elif offset != cur:
+        raise ValueError(f"offset {offset} does not match the {cur} bytes already received")
+    if offset + len(data) > MAX_FILE:
+        raise OverflowError(f"file is over the {MAX_FILE >> 20} MB limit")
+    used = sum(f.stat().st_size for f in d.iterdir() if f.is_file() and f.name != fn)
+    if used + offset + len(data) > MAX_SESSION:
+        raise OverflowError(f"this chat's attachments are over the {MAX_SESSION >> 20} MB limit")
+    with open(p, "r+b" if offset else "wb") as f:
+        f.seek(offset)
+        f.write(data)
+        f.truncate()
+    size = p.stat().st_size
+    return {"name": fn, "path": f"attachments/{fn}", "size": size, "mime": _mime(fn)}
+
+
+def _mime(fn: str) -> str:
+    import mimetypes
+    return mimetypes.guess_type(fn)[0] or "application/octet-stream"
+
+
+def attachment_note(refs: list[dict], sid: str) -> str:
+    """Text appended to a chat message for files uploaded through /api/arcnave/upload."""
+    lines = []
+    for r in refs or []:
+        fn = safe_name(str(r.get("name") or r.get("path") or ""))
+        p = upload_dir(sid) / fn
+        if p.is_file():
+            lines.append(f"- attachments/{fn} ({_mime(fn)}, {p.stat().st_size} bytes)")
+    if not lines:
+        return ""
+    return ("\n\nAttached files (in your working directory; analyse them in the sandbox with the tools there: "
+            "pdftotext, python3 with pandas/openpyxl/pypdf/python-docx, jq, rg, unzip, gzip/zcat, file):\n"
+            + "\n".join(lines))
+
+# ------------------------------------------------------------------------------------------ proxy
+# anonymous (read-only) GET routes; everything else needs the admin token
+_PUBLIC_GET = [re.compile(p) for p in (
+    r"^app/.*$", r"^app/?$",
+    r"^v1/teammates(/templates)?$", r"^v1/teammates/[A-Za-z0-9_-]+(/activity|/messages|/events)?$",
+    r"^v1/teammates/[A-Za-z0-9_-]+/files(/.*)?$",
+    r"^v1/workspace/(dashboard|approvals)$",
+    r"^v1/sessions/tm-[A-Za-z0-9_-]+(/messages|/agents|/status|/events)?$",
+    r"^v1/health$", r"^livez$",
+)]
+_HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade",
+        "proxy-authorization", "authorization", "cookie", "x-sentinel-token"}
+
+
+def _is_admin(request) -> bool:
+    want = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
+    if not want:
+        return True  # local dev without a token: same rule as the Sentinel API
+    import hmac
+    # judges (SENTINEL_JUDGE_TOKEN) may chat, upload and approve in the ArcMates app too
+    wants = [w for w in (want, os.environ.get("SENTINEL_JUDGE_TOKEN", "")) if w]
+    got = [request.headers.get("x-sentinel-token", ""), request.query_params.get("token", ""),
+           request.cookies.get("sentinel_token", "")]
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        got.append(auth[7:].strip())
+    return any(g and hmac.compare_digest(g, w) for g in got for w in wants)
+
+
+from fastapi import APIRouter, Request  # noqa: E402  (module level: FastAPI resolves these annotations by name)
+from fastapi.responses import JSONResponse, RedirectResponse, Response  # noqa: E402
+
+
+def build_router():
+    import httpx
+
+    router = APIRouter()
+    client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=3.0))
+
+    async def forward(request: Request, path: str) -> Response:
+        method = request.method.upper()
+        admin = _is_admin(request)
+        if not admin:
+            if method not in ("GET", "HEAD") or not any(p.match(path) for p in _PUBLIC_GET):
+                return JSONResponse({"error": "read-only: open the app with ?token=<SENTINEL_ADMIN_TOKEN> to act",
+                                     "read_only": True}, status_code=403)
+        q = [(k, v) for k, v in request.query_params.multi_items() if k != "token"]
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP} | _arc_headers()
+        if method == "GET" and (path.endswith("/events") or "text/event-stream" in request.headers.get("accept", "")):
+            # SSE (live chat): stream through unbuffered
+            req = client.build_request(method, f"{_arcmate_url()}/{path}", params=q, headers=headers,
+                                       timeout=httpx.Timeout(None, connect=3.0))
+            try:
+                up = await client.send(req, stream=True)
+            except httpx.HTTPError as e:
+                return JSONResponse({"error": f"ArcMate unavailable: {e}"}, status_code=502)
+            from fastapi.responses import StreamingResponse
+            from starlette.background import BackgroundTask
+            hdr = {k: v for k, v in up.headers.items() if k.lower() not in _HOP | {"content-encoding"}}
+            hdr["x-accel-buffering"] = "no"
+            hdr["cache-control"] = "no-cache"
+            return StreamingResponse(up.aiter_raw(), status_code=up.status_code, headers=hdr,
+                                     background=BackgroundTask(up.aclose))
+        body = await request.body() if method not in ("GET", "HEAD") else None
+        if method == "POST" and re.match(r"^v1/teammates/[A-Za-z0-9_-]+/upload$", path):
+            try:
+                off = int(request.query_params.get("offset") or 0)
+            except ValueError:
+                off = 0
+            if off + len(body or b"") > MAX_FILE:
+                return JSONResponse({"error": f"file is over the {MAX_FILE >> 20} MB limit"}, status_code=413)
+        m = re.match(r"^v1/sessions/([A-Za-z0-9_-]+)/messages$", path)
+        if m and method == "POST" and body:
+            try:
+                b = json.loads(body)
+                refs = b.pop("attachment_refs", None) or b.pop("uploads", None)
+                if refs:
+                    b["text"] = (b.get("text") or b.get("content") or "Please analyse the attached files.") \
+                        + attachment_note(refs, m.group(1))
+                    b.pop("content", None)
+                    body = json.dumps(b).encode()
+            except (ValueError, AttributeError):
+                pass
+        try:
+            r = await client.request(method, f"{_arcmate_url()}/{path}", params=q, content=body, headers=headers)
+        except httpx.HTTPError as e:
+            return JSONResponse({"error": f"ArcMate unavailable: {e}"}, status_code=502)
+        out = {k: v for k, v in r.headers.items() if k.lower() not in _HOP | {"content-encoding"}}
+        if path.startswith("app/") and not admin:
+            out["x-sentinel-read-only"] = "1"
+        return Response(r.content, status_code=r.status_code, headers=out)
+
+    @router.get("/", include_in_schema=False)
+    async def root(request: Request):
+        tok = request.query_params.get("token")
+        return RedirectResponse(UI_PATH + (f"?token={tok}" if tok else ""), status_code=302)
+
+    @router.api_route("/app/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def app_files(request: Request, path: str):
+        return await forward(request, "app/" + path)
+
+    @router.api_route("/v1/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+                      include_in_schema=False)
+    async def v1(request: Request, path: str):
+        return await forward(request, "v1/" + path)
+
+    @router.post("/api/arcnave/upload")
+    async def upload(request: Request, session: str, name: str, offset: int = 0):
+        """Raw file bytes (or one chunk of them at ``offset``) for a chat attachment. Admin only."""
+        if not _is_admin(request):
+            return JSONResponse({"error": "read-only: uploads need the admin token"}, status_code=403)
+        data = await request.body()
+        try:
+            return save_chunk(session, name, data, offset)
+        except OverflowError as e:
+            return JSONResponse({"error": str(e)}, status_code=413)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+
+    @router.get("/api/arcnave/uploads")
+    def uploads(session: str):
+        try:
+            d = upload_dir(session)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        files = sorted(d.iterdir()) if d.is_dir() else []
+        return {"session": session, "files": [{"name": f.name, "path": f"attachments/{f.name}", "size": f.stat().st_size,
+                                               "mime": _mime(f.name)} for f in files if f.is_file()],
+                "max_file_mb": MAX_FILE >> 20, "max_session_mb": MAX_SESSION >> 20}
+
+    @router.get("/api/arcnave/files")
+    def files(session: str, path: str = ""):
+        """Files in a chat's workdir: ``path`` empty -> listing (outputs the ArcMate created + attachments); otherwise
+        the file itself as a download. Confined to the session workdir (no .., no symlinks out)."""
+        from fastapi.responses import FileResponse
+        try:
+            root = upload_dir(session).parent.resolve()
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        if not path:
+            out = []
+            if root.is_dir():
+                for f in sorted(root.rglob("*")):
+                    rel = f.relative_to(root).as_posix()
+                    if f.is_file() and not any(part.startswith(".") for part in rel.split("/")) and len(out) < 500:
+                        out.append({"path": rel, "size": f.stat().st_size, "mime": _mime(f.name),
+                                    "modified": f.stat().st_mtime,
+                                    "url": f"/api/arcnave/files?session={session}&path={rel}"})
+            return {"session": session, "files": out}
+        p = (root / path).resolve()
+        if not str(p).startswith(str(root) + os.sep) or not p.is_file() or any(
+                part.startswith(".") for part in p.relative_to(root).parts):
+            return JSONResponse({"error": "no such file"}, status_code=404)
+        return FileResponse(p, filename=p.name, media_type=_mime(p.name))
+
+    @router.get("/api/arcnave/status")
+    def status():
+        code, r = _am("GET", "/v1/teammates", timeout=3)
+        return {"enabled": enabled(), "arcmate_url": _arcmate_url(), "teammates_api": code,
+                "teammates": [t.get("id") for t in (r.get("teammates") or [])] if isinstance(r, dict) else [],
+                "ids": _load_ids(), "mirror": (MIRROR.stats if MIRROR else None),
+                "web_dir": os.environ.get("ARCMATE_WEB_DIR")}
+
+    return router

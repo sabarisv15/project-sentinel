@@ -39,6 +39,11 @@ def engine() -> Engine:
 async def lifespan(app: FastAPI):
     BUS.bind(asyncio.get_running_loop())
     eng = engine()
+    try:  # ArcNave: incident steps -> each ArcMate's chat page
+        from . import arcnave
+        arcnave.install(eng.db, getattr(eng, "fleet", None))
+    except Exception as e:  # never block the API on the front end
+        print(f"[api] arcnave mirror not installed: {e}", flush=True)
     if os.environ.get("SENTINEL_ENGINE", "1") != "0":
         eng.start()
     yield
@@ -709,8 +714,17 @@ def fleet_summary():
 
 
 # ------------------------------------------------------------------------------------------ dashboard
+# ArcNave (the ArcMates app served by `arcmate serve`) is the public front end at "/"; the Sentinel ops dashboard
+# moves to /ops. SENTINEL_UI=ops keeps the dashboard at "/" (no ArcMate).
+from . import arcnave as _arcnave  # noqa: E402
+
+UI = os.environ.get("SENTINEL_UI") or ("arcnave" if _arcnave.enabled() else "ops")
+if UI == "arcnave":
+    app.include_router(_arcnave.build_router())
 if os.path.isdir(DIST):
-    app.mount("/", StaticFiles(directory=DIST, html=True), name="dashboard")
+    app.mount("/ops", StaticFiles(directory=DIST, html=True), name="dashboard-ops")
+    if UI != "arcnave":
+        app.mount("/", StaticFiles(directory=DIST, html=True), name="dashboard")
 else:
     @app.get("/", response_class=HTMLResponse)
     def root() -> Any:
