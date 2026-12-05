@@ -13,6 +13,8 @@ export interface Draft {
   auto_heal: string[];
   needs_human: string[];
   schedule: string;
+  escalation?: string;
+  maintenance_window?: string;
 }
 export interface OnboardState {
   sid: string;
@@ -58,6 +60,17 @@ const str = (v: unknown) => (v == null ? "" : typeof v === "string" ? v : JSON.s
 const list = (v: unknown): string[] =>
   Array.isArray(v) ? v.map((x) => (typeof x === "string" ? x : str((x as any)?.name ?? (x as any)?.action ?? (x as any)?.label ?? x))) : v ? [str(v)] : [];
 
+const pct = (v: unknown) => (typeof v === "number" ? `${+(v * 100).toFixed(2)}%` : str(v));
+
+function inferredList(v: any): string[] {
+  if (Array.isArray(v) || typeof v !== "object" || !v) return list(v);
+  const out: string[] = [];
+  if (Array.isArray(v.services) && v.services.length) out.push(`Services: ${v.services.join(", ")}`);
+  if (Array.isArray(v.deps) && v.deps.length) out.push(`Dependencies: ${v.deps.map((e: any) => `${e.from} → ${e.to}`).join(", ")}`);
+  if (Array.isArray(v.signals) && v.signals.length) out.push(`Signals: ${v.signals.join(", ")}`);
+  return out;
+}
+
 export function normDraft(d: any): Draft {
   d = d ?? {};
   let th: Threshold[] = [];
@@ -66,16 +79,24 @@ export function normDraft(d: any): Draft {
     th = t.map((x: any) => ({ metric: str(x.metric ?? x.name ?? x.key), value: str(x.value ?? x.threshold ?? x.limit), rationale: str(x.rationale ?? x.why ?? "") }));
   } else if (t && typeof t === "object") {
     th = Object.entries(t).map(([k, v]: [string, any]) =>
-      v && typeof v === "object" ? { metric: k, value: str(v.value ?? v.threshold), rationale: str(v.rationale ?? v.why ?? "") } : { metric: k, value: str(v), rationale: "" });
+      v && typeof v === "object"
+        ? { metric: k, rationale: str(v.rationale ?? v.why ?? ""),
+            value: v.value != null || v.threshold != null ? str(v.value ?? v.threshold)
+              : [v.p95_ms != null ? `p95 > ${v.p95_ms} ms` : "", v.error_rate != null ? `errors > ${pct(v.error_rate)}` : ""].filter(Boolean).join(" · ") }
+        : { metric: k, value: str(v), rationale: "" });
   }
   const sched = d.schedule;
   return {
     name: d.name,
-    scope: list(d.scope ?? d.services),
+    scope: list(d.scope && !Array.isArray(d.scope) && typeof d.scope === "object" ? d.scope.services : d.scope ?? d.services),
     thresholds: th,
     auto_heal: list(d.auto_heal ?? d.autoheal ?? d.auto_actions),
-    needs_human: list(d.needs_human ?? d.critical_needs_human ?? d.critical ?? d.requires_approval),
-    schedule: typeof sched === "string" ? sched : sched ? str(sched.cron ?? sched.description ?? sched.every ?? sched) : "",
+    needs_human: list(d.needs_human ?? d.critical_requires_human ?? d.critical_needs_human ?? d.critical ?? d.requires_approval),
+    schedule: typeof sched === "string" ? sched
+      : Array.isArray(sched) ? sched.map((x: any) => (typeof x === "string" ? x : x?.every_s ? `${str(x.job ?? "sweep").replace(/_/g, " ")} every ${Math.round(x.every_s / 60)} min` : str(x))).join("; ")
+      : sched ? str(sched.cron ?? sched.description ?? sched.every ?? sched) : "",
+    escalation: d.escalation ? str(d.escalation) : undefined,
+    maintenance_window: d.maintenance_window ? str(d.maintenance_window) : undefined,
   };
 }
 
@@ -84,13 +105,14 @@ export function normState(r: any, prevSid = ""): OnboardState {
   return {
     sid: str(r.sid ?? r.session_id ?? r.id ?? prevSid),
     reasoning: str(r.reasoning ?? ""),
-    inferred: list(r.inferred),
+    inferred: inferredList(r.inferred),
     questions: (Array.isArray(r.questions) ? r.questions : []).map((q: any, i: number) => ({
       id: str(q.id ?? `q${i}`), text: str(q.text ?? q.question), why: str(q.why ?? q.rationale ?? ""), suggestions: list(q.suggestions ?? q.options),
     })),
     draft: normDraft(r.draft),
     done: Boolean(r.done),
-    summary: r.summary == null ? undefined : str(r.summary),
+    // backend sends summary as a structured object (same shape as draft); only plain strings are shown as prose
+    summary: typeof r.summary === "string" ? r.summary : undefined,
   };
 }
 

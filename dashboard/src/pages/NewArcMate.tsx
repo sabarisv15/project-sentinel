@@ -21,13 +21,15 @@ function QuestionCard({ q, answer, busy, onAnswer }: { q: OnboardQuestion; answe
       <div className="ob-q-text" id={id}>{q.text}</div>
       {q.why && <div className="ob-why"><span>Why I'm asking</span> {q.why}</div>}
       {answer != null ? (
-        <div className="ob-answer"><span className="muted">Your answer</span> {answer}</div>
+        <div className="ob-answer"><span className="muted">Your answer</span> {/^accept$/i.test(answer) ? "Accept as proposed" : answer}</div>
       ) : (
         <>
           {q.suggestions.length > 0 && (
             <div className="ob-chips">
               {q.suggestions.map((s) => (
-                <button key={s} type="button" className="ob-chip" disabled={busy} onClick={() => onAnswer(s)}>{s}</button>
+                <button key={s} type="button" className={`ob-chip${/^accept$/i.test(s) ? " accept" : ""}`} disabled={busy} onClick={() => onAnswer(s)}>
+                  {/^accept$/i.test(s) ? "Accept as proposed" : s}
+                </button>
               ))}
             </div>
           )}
@@ -92,13 +94,14 @@ export function NewArcMatePage() {
   const [err, setErr] = useState<string | null>(null);
   const end = useRef<HTMLDivElement>(null);
   const shownInferred = useRef(new Set<string>());
+  const lastReason = useRef("");
   useEffect(() => { end.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [turns, st?.done, busy]);
 
   const absorb = (s: OnboardState, asked: Set<string>) => {
     const add: Turn[] = [];
     const fresh = s.inferred.filter((x) => !shownInferred.current.has(x));
     fresh.forEach((x) => shownInferred.current.add(x));
-    if (s.reasoning) add.push({ kind: "reason", text: s.reasoning, inferred: fresh });
+    if (s.reasoning && s.reasoning !== lastReason.current) { add.push({ kind: "reason", text: s.reasoning, inferred: fresh }); lastReason.current = s.reasoning; }
     for (const q of s.questions) if (!asked.has(q.id)) add.push({ kind: "question", q });
     setTurns((t) => [...t, ...add]);
     setSt(s);
@@ -109,6 +112,7 @@ export function NewArcMatePage() {
     if (!g.trim() || busy) return;
     setErr(null); setBusy(true);
     shownInferred.current = new Set();
+    lastReason.current = "";
     setTurns([{ kind: "user", text: g.trim() }]);
     setGoal("");
     try { absorb(await onboardApi.start(g.trim()), new Set()); }
@@ -179,12 +183,14 @@ export function NewArcMatePage() {
           {st?.done && !busy && (
             <div className="ob-review" aria-labelledby="ob-rev-h">
               <h3 id="ob-rev-h">Review</h3>
-              <p className="ob-review-sum">{st.summary || "Everything is set. Confirm to create this ArcMate."}</p>
+              <p className="ob-review-sum">{st.summary || `${st.draft.name || "This ArcMate"} goes on duty for ${st.draft.scope.join(", ") || "its services"} as soon as you confirm, starting with a baseline sweep.`}</p>
               <ul className="ob-review-grid">
                 <li><span>Scope</span>{st.draft.scope.join(", ") || "—"}</li>
                 <li><span>Auto-heal</span>{st.draft.auto_heal.join(", ") || "None"}</li>
                 <li><span>Needs a human</span>{st.draft.needs_human.join(", ") || "—"}</li>
                 <li><span>Schedule</span>{st.draft.schedule || "—"}</li>
+                {st.draft.escalation && <li><span>Escalate to</span>{st.draft.escalation}</li>}
+                {st.draft.maintenance_window && <li><span>Maintenance window</span>{st.draft.maintenance_window}</li>}
               </ul>
               <div className="ob-review-foot">
                 <span className="muted">It starts working the moment you confirm.</span>

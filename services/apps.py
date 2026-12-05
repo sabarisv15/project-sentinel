@@ -130,7 +130,8 @@ POOL_TIMEOUT_S = 1.0
 
 
 def register_dbproxy(app: FastAPI, rt: ServiceRuntime) -> None:
-    rt.pool = Limiter(POOL_SIZE)
+    rt.pool_default = POOL_SIZE
+    rt.pool = Limiter(int(rt.config("pool_size", POOL_SIZE)))
     dbfile = VAR / "db" / "app.sqlite"
     dbfile.parent.mkdir(parents=True, exist_ok=True)
     local = threading.local()

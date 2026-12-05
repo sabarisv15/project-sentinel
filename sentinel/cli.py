@@ -14,6 +14,10 @@ autonomous mode), wait for a human approval in the dashboard, or refuse.
     sentinelctl rca submit INC-1 --file rca.json        (or JSON on stdin, or --json '{...}')
     sentinelctl action propose INC-1 --kind restart --svc payments --reason "pool leak; restart frees connections"
     sentinelctl action status 12
+    sentinelctl actions                                  (catalog: kinds, params, bounds, risk, faults fixed)
+    sentinelctl action propose INC-1 --kind resize_pool --svc dbproxy --params '{"size":16}' --reason "..."
+    sentinelctl plan propose INC-1 --svc orders --steps '[{"kind":"set_config","params":{"key":"upstream_timeout_s","value":0.5}},
+                                                        {"kind":"circuit_break","params":{"dep":"payments"}}]'
     sentinelctl verify INC-1 --svc payments
     sentinelctl note INC-1 "metrics analyst: pool_in_use pinned at 20/20 since 12:01:03"
 
@@ -31,7 +35,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ACTIONS = ["restart", "scale", "rollback", "isolate", "unisolate", "clear_cache"]
+ACTIONS = ("restart", "scale", "rollback", "isolate", "unisolate", "clear_cache", "set_config",
+           "toggle_feature_flag", "resize_pool", "shed_load", "circuit_break", "drain", "clear_queue",
+           "traffic_shift", "remediation_plan")
 
 
 # Inside ArcMate's bubblewrap sandbox the only network path is the allowlist proxy, which reaches only Sentinel's agent
@@ -161,6 +167,14 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--params", default="{}", help="extra JSON params")
     c.add_argument("--reason", default="")
     c.add_argument("--wait", type=float, default=0, help="seconds to wait for a final status (succeeded/failed/rejected/blocked)")
+    sub.add_parser("actions", help="catalog of safe actions (params, bounds, risk, undo)")
+    c = sub.add_parser("plan", help="propose a remediation plan: ordered primitives, each policy-checked, reverts on failure")
+    c.add_argument("op", choices=["propose"])
+    c.add_argument("target", help="incident id")
+    c.add_argument("--svc", required=True, help="default service for steps without svc")
+    c.add_argument("--steps", required=True, help='JSON list of {kind, svc?, params}')
+    c.add_argument("--reason", default="")
+    c.add_argument("--wait", type=float, default=0)
     c = sub.add_parser("verify", help="check whether the incident's services recovered (read-only)")
     c.add_argument("incident")
     c.add_argument("--svc")
@@ -217,6 +231,24 @@ def main(argv: list[str] | None = None) -> int:
             params["replicas"] = a.replicas
         r = _req("POST", "/actions/propose", body={"incident_id": a.target, "kind": a.kind, "svc": a.svc,
                                                    "params": params, "reason": a.reason, "proposed_by": _actor()})
+        aid = r.get("action_id") if isinstance(r, dict) else None
+        end = time.time() + a.wait
+        while aid and time.time() < end and str(r.get("status")) in ("pending_approval", "approved", "executing"):
+            time.sleep(2)
+            st = _req("GET", f"/actions/{aid}")
+            r = {**r, **(st if isinstance(st, dict) else {})}
+        _out(r)
+    elif a.cmd == "actions":
+        _out(_req("GET", "/actions/catalog"))
+    elif a.cmd == "plan":
+        try:
+            steps = json.loads(a.steps)
+        except json.JSONDecodeError as e:
+            print(json.dumps({"error": f"--steps must be JSON: {e}"}), file=sys.stderr)
+            return 2
+        r = _req("POST", "/actions/propose", body={"incident_id": a.target, "kind": "remediation_plan", "svc": a.svc,
+                                                   "params": {"steps": steps}, "reason": a.reason,
+                                                   "proposed_by": _actor()})
         aid = r.get("action_id") if isinstance(r, dict) else None
         end = time.time() + a.wait
         while aid and time.time() < end and str(r.get("status")) in ("pending_approval", "approved", "executing"):

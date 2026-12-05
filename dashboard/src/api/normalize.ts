@@ -2,6 +2,7 @@
 // (services_json, rca_json, params_json, ...) and may evolve, so the UI
 // accepts several reasonable shapes and never crashes on missing fields.
 import type {
+  Cause,
   Action, AskResponse, Evidence, Health, Incident, IncidentDetail, KBEntry, Mode,
   Overview, Point, RCA, Risk, Service, Severity, TimelineEntry, Topology, Verification,
 } from "./types";
@@ -131,7 +132,23 @@ export function normRCA(r: unknown): RCA | null {
   if (conf > 1) conf = conf / 100;
   const alerts = x.correlated_alerts ?? x.alerts ?? x.anomalies ?? [];
   const recs = x.recommended_actions ?? x.recommendations ?? x.actions ?? [];
+  const causes: Cause[] = (Array.isArray(x.causes) ? x.causes : [])
+    .filter((c: Any) => c && typeof c === "object")
+    .map((c: Any) => {
+      let cc = num(c.confidence, 0);
+      if (cc > 1) cc = cc / 100;
+      return {
+        svc: str(c.svc ?? c.service),
+        fault: str(c.fault ?? c.fault_type),
+        confidence: cc,
+        why: str(c.why ?? c.reason ?? c.explanation),
+        evidence: (Array.isArray(c.evidence) ? c.evidence : []).map(normEvidence),
+        primary: !!c.primary,
+      };
+    })
+    .sort((a: Cause, b: Cause) => Number(b.primary) - Number(a.primary) || b.confidence - a.confidence);
   return {
+    causes,
     root_cause: str(x.root_cause ?? x.cause ?? x.summary, "Unknown"),
     explanation: str(x.explanation ?? x.reasoning ?? x.narrative ?? x.summary ?? ""),
     confidence: conf,
