@@ -4,6 +4,7 @@ import { isActive, needsApproval } from "../api/normalize";
 import type { Action, IncidentDetail as Detail } from "../api/types";
 import { fmtDur, fmtTime, humanize } from "../lib/format";
 import { usePoll } from "../lib/hooks";
+import { Owners } from "./Fleet";
 import { useApp } from "../state";
 import { RiskBadge, SevBadge, StateBadge } from "./Badges";
 
@@ -18,7 +19,7 @@ function download(name: string, text: string, type = "text/markdown") {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => void; disabled: boolean }) {
+export function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => void; disabled: boolean }) {
   const { operator, toast } = useApp();
   const [busy, setBusy] = useState(false);
   const pending = needsApproval(a);
@@ -101,6 +102,8 @@ export function IncidentDetail({ id }: { id: string }) {
   const [showCorr, setShowCorr] = useState(false);
   const { data, refresh, error } = usePoll<Detail | null>(() => api.incident(id), 2500, [id]);
   useEffect(() => { refresh(); }, [eventTick, refresh]);
+  const needAsg = !!data && !data.owner;
+  const asg = usePoll(() => (needAsg ? api.assignment(id).catch(() => null) : Promise.resolve(null)), 10000, [id, needAsg]);
   if (error && !data) return <div className="panel empty">Could not load incident {id}: {error}</div>;
   if (!data) return <div className="panel empty">Loading incident…</div>;
   const i = data;
@@ -131,6 +134,7 @@ export function IncidentDetail({ id }: { id: string }) {
             {i.closed_ts ? ` · resolved ${fmtTime(i.closed_ts)} (MTTR ${fmtDur(i.closed_ts - i.opened_ts)})` : ` · open for ${fmtDur(Date.now() / 1000 - i.opened_ts)}`}
             {" · impacted: "}{i.services.join(", ") || "—"}
           </div>
+          <Owners owner={i.owner ?? asg.data?.owner ?? null} consulted={i.consulted.length ? i.consulted : asg.data?.consulted ?? []} />
         </div>
         <button type="button" className="btn" onClick={getReport}>⤓ Recovery report (.md)</button>
       </div>

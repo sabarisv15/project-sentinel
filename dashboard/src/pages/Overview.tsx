@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { api } from "../api/client";
 import { isActive } from "../api/normalize";
 import type { Topology } from "../api/types";
+import { FleetStrip } from "../components/Fleet";
 import { ChaosPanel } from "../components/ChaosPanel";
 import { HealthGrid } from "../components/HealthGrid";
 import { IncidentList } from "../components/IncidentList";
@@ -31,6 +32,7 @@ export function OverviewPage() {
 
   return (
     <div className="grid">
+      <FleetStrip />
       <div className="kpis">
         <div className="kpi">
           <div className="label">Services healthy</div>
@@ -43,9 +45,9 @@ export function OverviewPage() {
           <div className="sub">{resolved} resolved</div>
         </div>
         <div className="kpi">
-          <div className="label">Awaiting approval</div>
-          <div className="value" style={{ color: (pending.data?.length ?? 0) ? "var(--warn)" : undefined }}>{pending.data?.length ?? 0}</div>
-          <div className="sub">human-in-the-loop actions</div>
+          <div className="label">Critical: needs you</div>
+          <div className="value" style={{ color: (pending.data?.length ?? 0) ? "var(--bad)" : "var(--ok)" }}>{pending.data?.length ?? 0}</div>
+          <div className="sub">everything else auto-heals</div>
         </div>
         <div className="kpi">
           <div className="label">MTTR</div>

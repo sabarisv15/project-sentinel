@@ -7,6 +7,10 @@ import { KnowledgeBase } from "./components/KnowledgeBase";
 import { useHashRoute } from "./lib/hooks";
 import { OverviewPage } from "./pages/Overview";
 import { AppProvider, useApp } from "./state";
+import { FleetProvider } from "./components/Fleet";
+import { TeammatesPage } from "./pages/Teammates";
+import { TeammatePage } from "./pages/TeammatePage";
+import { NewArcMatePage } from "./pages/NewArcMate";
 
 function IncidentsPage({ id }: { id?: string }) {
   const { incidents } = useApp();
@@ -48,7 +52,8 @@ function Routes() {
       <a href="#main" className="sr-only">Skip to content</a>
       <Header page={page} />
       <main id="main">
-        {page === "incidents" ? <IncidentsPage id={arg} />
+        {page === "teammates" ? (arg === "new" ? <NewArcMatePage /> : arg ? <TeammatePage key={arg} id={arg} /> : <TeammatesPage />)
+          : page === "incidents" ? <IncidentsPage id={arg} />
           : page === "kb" ? <KnowledgeBase />
           : page === "ask" ? <AskSentinel />
           : page === "chaos" ? <ChaosPage />
@@ -59,5 +64,5 @@ function Routes() {
 }
 
 export default function App() {
-  return <AppProvider><Routes /></AppProvider>;
+  return <AppProvider><FleetProvider><Routes /></FleetProvider></AppProvider>;
 }

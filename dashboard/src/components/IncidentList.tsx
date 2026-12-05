@@ -2,6 +2,7 @@ import type { Incident } from "../api/types";
 import { isActive } from "../api/normalize";
 import { fmtAgo, fmtDur, sevRank } from "../lib/format";
 import { SevBadge, StateBadge } from "./Badges";
+import { Owners } from "./Fleet";
 
 export function sortIncidents(list: Incident[]) {
   return [...list].sort((a, b) => {
@@ -31,6 +32,7 @@ export function IncidentList({ incidents, selected, limit }: { incidents: Incide
             {i.services.join(" → ") || "—"} · opened {fmtAgo(i.opened_ts)}
             {i.closed_ts ? ` · resolved in ${fmtDur(i.closed_ts - i.opened_ts)}` : ""}
           </div>
+          <Owners owner={i.owner} consulted={i.consulted} />
         </a>
       ))}
     </div>

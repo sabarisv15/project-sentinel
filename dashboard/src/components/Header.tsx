@@ -2,15 +2,17 @@ import { useEffect, useState } from "react";
 import { api, getToken, setToken } from "../api/client";
 import type { Mode } from "../api/types";
 import { useApp } from "../state";
+import { useFleet } from "./Fleet";
 
 const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: "observe", label: "Observe", hint: "Detect and diagnose only; never act" },
   { id: "assist", label: "Assist", hint: "Propose actions; a human approves each one" },
-  { id: "autonomous", label: "Autonomous", hint: "Auto-execute low-risk actions; medium/high still need approval" },
+  { id: "autonomous", label: "Autonomous", hint: "ArcMates heal and verify on their own; critical actions still need approval" },
 ];
 
 const NAV = [
   { id: "overview", label: "Overview" },
+  { id: "teammates", label: "ArcMates" },
   { id: "incidents", label: "Incidents" },
   { id: "chaos", label: "Chaos lab" },
   { id: "kb", label: "Knowledge base" },
@@ -19,6 +21,7 @@ const NAV = [
 
 export function Header({ page }: { page: string }) {
   const { overview, source, refreshAll, toast, incidents } = useApp();
+  const needs = useFleet().fleet.filter((t) => t.status === "waiting").length;
   const [busy, setBusy] = useState(false);
   const [auth, setAuth] = useState(false);
   const [hasToken, setHasToken] = useState(Boolean(getToken()));
@@ -70,6 +73,7 @@ export function Header({ page }: { page: string }) {
         {NAV.map((n) => (
           <a key={n.id} href={`#/${n.id}`} aria-current={page === n.id ? "page" : undefined}>
             {n.label}
+            {n.id === "teammates" && needs > 0 && <span className="count" aria-label={`${needs} need you`}>{needs}</span>}
             {n.id === "incidents" && active > 0 && <span className="count" aria-label={`${active} active`}>{active}</span>}
           </a>
         ))}

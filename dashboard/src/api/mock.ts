@@ -5,7 +5,7 @@ import type {
   Point, RCA, Risk, SentinelEvent, Service, Severity, TimelineEntry, Topology,
 } from "./types";
 import {
-  initials, inScope, scheduleLabel, scopeLabel, summarize,
+  fmtEvery, initials, inScope, scheduleLabel, scopeLabel, summarize,
   type Autonomy, type ChatReply, type CurrentTask, type FleetSummary, type Teammate, type TeammateActivity,
   type TeammateDetail, type TeammateDraft, type TeammateIncident, type TeammateStats, type TeammateStatus,
 } from "./teammates";
@@ -441,15 +441,16 @@ export class MockBackend {
     const mine = this.incidents.filter((i) => i.owner?.id === tm.id && i.status !== "resolved");
     const pendingActs = mine.flatMap((i) => i.actions.filter((a) => a.status === "pending_approval"));
     const helping = this.incidents.find((i) => i.status !== "resolved" && i.consulted.some((c) => c.id === tm.id));
-    let status: TeammateStatus = !tm.enabled ? "disabled" : tm.paused ? "paused" : pendingActs.length ? "waiting" : mine.length || helping ? "investigating" : "idle";
+    let status: TeammateStatus = !tm.enabled ? "disabled" : tm.paused ? "paused" : pendingActs.length ? "waiting" : mine.length || helping || (tm as any)._sweeping ? "investigating" : "idle";
     const cur = mine[0];
     const pa = pendingActs[0];
     const current_task: CurrentTask | null = status === "paused" || status === "disabled" ? null
       : cur ? { kind: "investigating", incident_id: cur.id, text: pa ? `Critical action needs approval on ${cur.id}` : `${cur.status === "verifying" ? "Verifying recovery on" : "Investigating"} ${cur.id}: ${cur.title}`, since: cur.opened_ts }
       : helping ? { kind: "consulting", incident_id: helping.id, text: `Consulting on ${helping.id}: ${helping.title}`, since: helping.opened_ts }
+      : (tm as any)._sweeping ? { kind: "job", text: "First baseline sweep over its scope", since: tm.created_ts }
       : null;
     const resolved = this.incidents.filter((i) => i.owner?.id === tm.id && i.status === "resolved");
-    if (status === "investigating" && !cur && !helping) status = "idle";
+    if (status === "investigating" && !cur && !helping && !(tm as any)._sweeping) status = "idle";
     return {
       ...tm, status, current_task,
       waiting_reason: pa ? `${pa.risk === "high" ? "High-risk" : "Critical"} ${pa.kind} on ${pa.svc}${pa.svc.includes("db") ? " (database tier)" : ""} needs your approval` : null,
@@ -491,9 +492,27 @@ export class MockBackend {
     };
     this.fleet.push(tm);
     this.act(tid, "created", `${tm.name} joined the workspace (${tm.autonomy})`);
+    this.firstSweep(tm);
     this.act(tid, "reply", `Hi, I'm ${tm.name}. I'm on duty as ${tm.role || "an ArcMate"}, watching ${scopeLabel(tm.scope).join(", ")}${tm.signals.length ? ` for ${tm.signals.join(", ")}` : ""} (${scheduleLabel(tm.schedule)}). Tell me anything else I should know.`, undefined, t + 0.5);
     return this.fleetStatus(tm);
   }
+  /** New ArcMates start working immediately: a baseline sweep over their scope, then their schedule. */
+  private firstSweep(tm: Teammate) {
+    const svcs = this.overview().services.filter((s) => inScope(tm, s.name));
+    tm.status = "investigating";
+    (tm as any)._sweeping = true;
+    this.act(tm.id, "investigating", `Starting first baseline sweep over ${svcs.map((s) => s.name).join(", ")}`, undefined, now() + 1);
+    svcs.forEach((s, i) => setTimeout(() => {
+      this.act(tm.id, "finding", `Baseline ${s.name}: p95 ${s.latency_p95_ms.toFixed(0)}ms, errors ${(s.error_rate * 100).toFixed(2)}%, cpu ${s.cpu.toFixed(0)}%, ${s.replicas} replica(s), ${s.status === "ok" ? "healthy" : s.status}`);
+    }, 900 * (i + 1)));
+    setTimeout(() => {
+      (tm as any)._sweeping = false;
+      const bad = this.overview().services.filter((s) => inScope(tm, s.name) && s.status !== "ok");
+      this.act(tm.id, "insight", bad.length ? `Baseline sweep done: ${bad.map((s) => s.name).join(", ")} need attention; watching closely` : `Baseline sweep done: all ${svcs.length} services healthy. Thresholds armed; next check in ${tm.schedule[0] ? fmtEvery(tm.schedule[0].every_s) : "30s"}`);
+      tm.stats.insights += 1;
+    }, 900 * (svcs.length + 1) + 300);
+  }
+
   updateTeammate(tid: string, d: Partial<TeammateDraft>): Teammate | null {
     const t = this.fleet.find((x) => x.id === tid);
     if (!t) return null;

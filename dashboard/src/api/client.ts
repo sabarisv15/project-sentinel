@@ -2,8 +2,13 @@
 // back to the in-browser MockBackend. Components never know the difference.
 import { MockBackend } from "./mock";
 import {
-  normAction, normAsk, normIncident, normIncidentDetail, normKB, normMode, normOverview, normPoints, normTopology,
+  incidentOwners, normAction, normAsk, normIncident, normIncidentDetail, normKB, normMode, normOverview, normPoints, normTopology,
 } from "./normalize";
+import {
+  normActivity, normInsight, normTeammate, normTeammateDetail, summarize,
+  type ChatReply, type FleetSummary, type Insight, type Teammate, type TeammateActivity, type TeammateDetail, type TeammateDraft,
+} from "./teammates";
+import { LocalOnboarding, normSession, type OnboardSession } from "./onboard";
 import type {
   Action, AskResponse, Fault, Incident, IncidentDetail, KBEntry, Mode, Overview, Point, SentinelEvent, Topology,
 } from "./types";
@@ -105,7 +110,19 @@ async function run<T>(live: () => Promise<T>, fallback: (m: MockBackend) => T | 
   }
 }
 
-const post = (path: string, body: unknown) => http<any>(path, { method: "POST", body: JSON.stringify(body ?? {}) });
+const post = (path: string, body: unknown, timeoutMs = 4000) => http<any>(path, { method: "POST", body: JSON.stringify(body ?? {}) }, timeoutMs);
+const tpath = (id: string) => `/api/teammates/${encodeURIComponent(id)}`;
+
+// Onboarding sessions served by the builtin engine (when /api/teammates/onboard is unavailable).
+const localOnboard = new Map<string, LocalOnboarding>();
+const onboardPrev = new Map<string, OnboardSession>();
+async function onboardLocal(goal: string): Promise<OnboardSession> {
+  const [ov, topo] = await Promise.all([api.overview(), api.topology()]);
+  const o = new LocalOnboarding(ov, topo, goal);
+  localOnboard.set(o.s.sid, o);
+  return o.snapshot();
+}
+const unavailable = (e: unknown) => !(e instanceof ApiError) || e.status === 404 || e.status === 405 || e.status >= 500;
 
 export const api = {
   overview: (): Promise<Overview> => run(async () => normOverview(await http("/api/overview")), (m) => m.overview()),
@@ -149,6 +166,78 @@ export const api = {
       const r: any = await http(`/api/report/${encodeURIComponent(id)}`);
       return typeof r === "string" ? r : r?.markdown ?? r?.report ?? JSON.stringify(r, null, 2);
     }, (m) => m.report(id)),
+  // ---------- ArcMate fleet ----------
+  teammates: (): Promise<{ teammates: Teammate[]; summary: FleetSummary }> =>
+    run(async () => {
+      const r: any = await http("/api/teammates");
+      const list = (Array.isArray(r) ? r : r?.teammates ?? []).map(normTeammate);
+      return { teammates: list, summary: summarize(list, r?.summary) };
+    }, (m) => ({ teammates: m.listTeammates(), summary: m.fleetSummary() })),
+  teammate: (id: string, activity = 40): Promise<TeammateDetail | null> =>
+    run(async () => normTeammateDetail(await http(`${tpath(id)}?activity=${activity}`)), (m) => m.getTeammate(id)),
+  createTeammate: (d: TeammateDraft): Promise<Teammate> =>
+    run(async () => normTeammate(await post("/api/teammates", d)), (m) => m.createTeammate(d)),
+  patchTeammate: (id: string, d: Partial<TeammateDraft>): Promise<Teammate> =>
+    run(async () => normTeammate(await http(tpath(id), { method: "PATCH", body: JSON.stringify(d) })), (m) => m.updateTeammate(id, d)!),
+  deleteTeammate: (id: string) =>
+    run(() => http<any>(tpath(id), { method: "DELETE" }), (m) => m.deleteTeammate(id)),
+  pauseTeammate: (id: string, paused: boolean): Promise<Teammate> =>
+    run(async () => normTeammate(await post(`${tpath(id)}/${paused ? "pause" : "resume"}`, {})), (m) => m.setPaused(id, paused)!),
+  messageTeammate: (id: string, text: string): Promise<ChatReply> =>
+    run(async () => {
+      const r: any = await post(`${tpath(id)}/message`, { text }, 65000);
+      return { reply: String(r?.reply ?? ""), evidence: (r?.evidence ?? []).map((e: any) => (typeof e === "string" ? e : e?.text ?? JSON.stringify(e))), source: String(r?.source ?? "arcmate"), ts: Number(r?.ts ?? Date.now() / 1000) };
+    }, (m) => m.sendMessage(id, text)),
+  teammateActivity: (id: string, limit = 50): Promise<TeammateActivity[]> =>
+    run(async () => {
+      const r: any = await http(`${tpath(id)}/activity?limit=${limit}`);
+      return (Array.isArray(r) ? r : r?.activity ?? []).map(normActivity).sort((a: TeammateActivity, b: TeammateActivity) => b.ts - a.ts);
+    }, (m) => m.teammateActivity(id)),
+  insights: (teammate?: string): Promise<Insight[]> =>
+    run(async () => {
+      const r: any = await http(`/api/insights?limit=50${teammate ? `&teammate=${encodeURIComponent(teammate)}` : ""}`);
+      return (Array.isArray(r) ? r : r?.insights ?? []).map(normInsight);
+    }, () => []),
+  assignment: (iid: string): Promise<{ owner: Incident["owner"]; consulted: Incident["consulted"] } | null> =>
+    run(async () => {
+      try { return incidentOwners(await http(`/api/incidents/${encodeURIComponent(iid)}/assignment`)); }
+      catch (e) { if (e instanceof ApiError && e.status === 404) return null; throw e; }
+    }, (m) => m.assignment(iid)),
+  // ---------- conversational onboarding ----------
+  onboardStart: async (goal: string): Promise<OnboardSession> => {
+    if (FORCE_MOCK) return onboardLocal(goal);
+    try {
+      const s = normSession(await post("/api/teammates/onboard", { goal, text: goal }, 65000));
+      if (!s.turns.some((t) => t.role === "user")) s.turns.unshift({ role: "user", text: goal, reasoning: [], ts: Date.now() / 1000 });
+      onboardPrev.set(s.sid, s);
+      return s;
+    } catch (e) {
+      if (unavailable(e)) return onboardLocal(goal);
+      throw e;
+    }
+  },
+  onboardAnswer: async (sid: string, answers: Record<string, string>, text?: string): Promise<OnboardSession> => {
+    const local = localOnboard.get(sid);
+    if (local) return text && !Object.keys(answers).length ? local.say_free(text) : local.answer(answers);
+    const prev = onboardPrev.get(sid);
+    const said = text ?? Object.values(answers).join(" · ");
+    const base = prev ? { ...prev, turns: [...prev.turns, { role: "user" as const, text: said, reasoning: [], ts: Date.now() / 1000 }] } : undefined;
+    const s = normSession(await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/answer`, { answers, text: said }, 65000), base);
+    onboardPrev.set(sid, s);
+    return s;
+  },
+  onboardConfirm: async (sid: string, d: TeammateDraft): Promise<Teammate> => {
+    if (!localOnboard.has(sid)) {
+      try {
+        const r: any = await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/confirm`, { draft: d });
+        return normTeammate(r?.teammate ?? r);
+      } catch (e) {
+        if (!unavailable(e)) throw e;
+      }
+    }
+    localOnboard.delete(sid);
+    return api.createTeammate(d);
+  },
   ask: (question: string): Promise<AskResponse> =>
     run(async () => normAsk(await http("/api/ask", { method: "POST", body: JSON.stringify({ question }) }, 45000)), (m) => m.ask(question)),
 };
@@ -175,7 +264,7 @@ export function subscribeEvents(fn: (e: SentinelEvent) => void): () => void {
       } catch { /* ignore keepalives */ }
     };
     es.onmessage = handle();
-    for (const t of ["anomaly", "incident", "action", "timeline", "metric"]) es.addEventListener(t, handle(t) as EventListener);
+    for (const t of ["anomaly", "incident", "action", "timeline", "metric", "teammate", "insight"]) es.addEventListener(t, handle(t) as EventListener);
     es.onopen = () => { if (unsubMock) { unsubMock(); unsubMock = null; } };
     es.onerror = () => {
       es?.close();
