@@ -444,27 +444,45 @@ def chaos_catalog():
 
 
 async def chaos_reconcile() -> int:
-    """Auto-clear: an injection whose linked incident resolved gets its fault stopped and resolved_ts set."""
+    """Auto-clear injections: the linked incident resolved, the service recovered on its own with no incident
+    (owner ArcMate gets a plain chat card), or the hard expiry passed. Stops the fault and records why."""
     from . import judge
     n = 0
     try:
-        rows = judge.to_resolve(db())
+        plan = judge.reconcile_plan(db())
     except Exception:
         return 0
-    for r in rows:
+    for r, reason, extra in plan:
         try:
             await _chaos_call("DELETE", f"/chaos/{r['svc']}")
         except httpx.HTTPError:
             continue  # chaos service down: retry on the next pass
-        judge.mark_resolved(db(), r["id"])
+        judge.mark_resolved(db(), r["id"], reason)
         judge.INJECTIONS.clear_id(r["id"])
+        why = {"resolved": f"INC-{extra} resolved", "expired": "hard expiry",
+               "recovered": "recovered on its own"}[reason]
         try:
-            engine().safe.record("chaos", "api", f"auto-cleared {r['fault']} on {r['svc']} "
-                                 f"(INC-{r['incident_id']} resolved)", svc=r["svc"])
+            engine().safe.record("chaos", "api", f"auto-cleared {r['fault']} on {r['svc']} ({why})", svc=r["svc"])
         except Exception:
             pass
+        if reason == "recovered":
+            _chaos_recovered_card(r, float(extra or 0))
         n += 1
     return n
+
+
+def _chaos_recovered_card(r: dict, took: float) -> None:
+    """Plain chat card to the owner ArcMate when a break healed by itself before any incident opened."""
+    from . import judge
+    try:
+        fl = fleet()
+        mem = judge.INJECTIONS.get(r["id"]) or {}
+        owner = mem.get("expected_owner") or judge.expected(fl, r["svc"], r["fault"]).get("expected_owner")
+        if owner and owner.get("id") is not None:
+            fl.activity_add(owner["id"], "chaos_recovered", judge.recovered_text(r, took), "info", None,
+                            {"injection_id": r["id"], "svc": r["svc"], "fault": r["fault"], "took_s": round(took, 1)})
+    except Exception:
+        pass
 
 
 async def _reconcile_loop(stop: asyncio.Event, every_s: float = 5.0) -> None:

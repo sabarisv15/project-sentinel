@@ -721,6 +721,10 @@ class Mirror:
         if tid is None:
             return []
         now = time.time()
+        if a.get("kind") == "chaos_recovered":  # a break healed by itself: always tell the owner, plainly
+            return [(tid, {"kind": "resolved", "step": "resolved", "title": "Recovered on its own",
+                           "body": str(a.get("text") or ""), "severity": "info", "source": "sentinel",
+                           "ts": a.get("ts") or now})]
         if now - self.last_insight.get(str(tid), 0) < INSIGHT_EVERY_S:
             return []
         if a.get("kind") == "sweep" and a.get("severity") != "warn":
