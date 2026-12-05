@@ -386,7 +386,60 @@ def scope_from_text(*texts: str) -> dict:
     return {"services": svcs, "signals": sigs}
 
 
-def import_user_arcmates(api_post, fleet_list: list[dict] | None = None) -> list[str]:
+def harness_autonomy(cur: dict) -> str:
+    """ArcNave autonomy -> Sentinel: only an explicit "auto" acts on its own; anything else (review, ask, unset)
+    means a person approves every fix."""
+    a = str((cur or {}).get("autonomy") or "").strip().lower()
+    return "autonomous" if a in ("auto", "autonomous") else "recommend"
+
+
+def reconcile_imported(api, have: dict[str, dict], fleet_list: list[dict], ids: dict, st: dict) -> list[str]:
+    """For imported ArcMates ArcNave is the source of truth, every cycle: name / role / autonomy are copied to the
+    fleet row, paused -> paused (and back), archived / deleted / missing -> the fleet teammate is removed so it is
+    no longer on duty or owning incidents (they hand off to the next best ArcMate)."""
+    rows = {str(t.get("id")): t for t in fleet_list}
+    changed = []
+    for fid, rec in list(st.items()):
+        if not (isinstance(rec, dict) and rec.get("imported")) or rec.get("state") == "removed":
+            continue
+        row = rows.get(fid)
+        if row is None:
+            continue  # not (yet) in this fleet listing
+        cur = have.get(str(rec.get("arc_id") or ids.get(fid, fid)))
+        state = arc_state(cur)
+        if state in ("deleted", "archived"):
+            c, r = api("DELETE", f"/teammates/{fid}", None)
+            if c in (200, 204, 404):
+                rec["state"] = "removed"
+                changed.append(fid)
+                _log(f"imported ArcMate {rec.get('arc_id')} is {state} in ArcNave: removed fleet teammate {fid}")
+            continue
+        patch = {}
+        for k in ("name", "role"):
+            v = str(cur.get(k) or "")
+            if v and v != str(row.get(k) or ""):
+                patch[k] = v[:80] if k == "name" else v[:200]
+        auto = harness_autonomy(cur)
+        if auto != row.get("autonomy"):
+            patch["autonomy"] = auto
+        if patch:
+            c, r = api("PATCH", f"/teammates/{fid}", patch)
+            if c in (200, 201):
+                changed.append(fid)
+            else:
+                _log(f"PATCH /api/teammates/{fid} {patch} -> {c} {str(r)[:200]}")
+        paused = str(row.get("status") or "") == "paused"
+        if state == "paused" and not paused:
+            api("POST", f"/teammates/{fid}/pause", None)
+            changed.append(fid)
+        elif state == "active" and paused:
+            api("POST", f"/teammates/{fid}/resume", None)
+            changed.append(fid)
+        rec["state"] = state
+    return changed
+
+
+def import_user_arcmates(api, fleet_list: list[dict] | None = None) -> list[str]:
     """ArcMates people created in ArcNave (not Sentinel's) join the Sentinel fleet so they can own incidents.
     Only active/paused ones that watch something Sentinel knows; deleted/archived are never imported; each is
     imported once (mapping kept in arcnave_ids.json); built-ins stay the fallback (routing by scope score)."""
@@ -395,6 +448,7 @@ def import_user_arcmates(api_post, fleet_list: list[dict] | None = None) -> list
         return []
     ids, st = dict(_load_ids()), _load_sync()
     fleet_list = fleet_list or []
+    changed = reconcile_imported(api, have, fleet_list, ids, st)
     mine = set(ids.values()) | {ids.get(str(t.get("id")), str(t.get("id"))) for t in fleet_list}
     names = {str(t.get("name") or "").lower() for t in fleet_list} | {
         plain.display_name(t.get("name")).lower() for t in fleet_list}
@@ -408,8 +462,8 @@ def import_user_arcmates(api_post, fleet_list: list[dict] | None = None) -> list
         if not (scope["services"] or scope["signals"]):
             continue  # watches nothing Sentinel knows (yet): no incidents to route; retried next cycle
         body = {"name": str(cur.get("name") or f"ArcMate {aid}")[:80], "role": str(cur.get("role") or "")[:200],
-                "scope": scope, "meta": {"arcnave_id": aid, "imported": True}}
-        c, r = api_post("/teammates", body)
+                "scope": scope, "autonomy": harness_autonomy(cur), "meta": {"arcnave_id": aid, "imported": True}}
+        c, r = api("POST", "/teammates", body)
         fid = str((r or {}).get("id") or "") if c in (200, 201) and isinstance(r, dict) else ""
         if not fid:
             _log(f"import ArcMate {aid}: POST /api/teammates -> {c} {str(r)[:200]}")
@@ -420,13 +474,15 @@ def import_user_arcmates(api_post, fleet_list: list[dict] | None = None) -> list
         mine.add(aid)
         done.append(aid)
         _log(f"imported user ArcMate {aid} ({body['name']}) as fleet teammate {fid}: {scope}")
-    if done:
+        if arc_state(cur) == "paused":
+            api("POST", f"/teammates/{fid}/pause", None)
+    if done or changed:
         _save_ids(ids)
         _save_sync(st)
-    return done
+    return done + changed
 
 
-def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.0, api_post=None) -> None:
+def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.0, api=None) -> None:
     """Runs next to the supervised ArcMate (arcmate_backend.serve): keeps the ArcNave teammates in step with the fleet
     (onboarding can add teammates at any time). ``api_get(path)`` -> (code, json) against the Sentinel API."""
     last = None
@@ -436,10 +492,10 @@ def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.
         try:
             code, d = api_get("/teammates")
             lst = d.get("teammates") if isinstance(d, dict) else d
-            if (api_post is not None and last is not None and code == 200 and isinstance(lst, list)
+            if (api is not None and last is not None and code == 200 and isinstance(lst, list)
                     and os.environ.get("SENTINEL_ARCNAVE_IMPORT", "1") != "0"):
                 try:
-                    if import_user_arcmates(api_post, lst):
+                    if import_user_arcmates(api, lst):
                         code, d = api_get("/teammates")  # the fleet changed: sync the new teammate now
                         lst = d.get("teammates") if isinstance(d, dict) else d
                 except Exception as e:
