@@ -1,0 +1,154 @@
+# Harness settings for Sentinel's ArcMate (Linux, bubblewrap sandbox; copied from arc-harness arcmate/config.linux.yaml). ArcMate overrides llm.* per model endpoint and
+# routes every call through its model gateway; see arcmate.yaml.
+# Chat UI mode: tools are offered on every model call; independent read-only tool calls run in parallel.
+llm:
+  base_url: https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
+  api_key_file: ""
+  model: qwen3.8-flash
+  template: dashscope
+  # Negative sentinel (-1.0) omits temperature/top_p so the provider uses each model's recommended default.
+  temperature: -1.0
+  top_p: -1.0
+  max_model_len: 1000000
+  default_effort: medium
+  use_thinking_budget: true
+  top_k: 0
+  min_p: 0.0
+  presence_penalty: 0.0
+  nothink_temperature: 0.7
+  nothink_top_p: 0.8
+  nothink_presence_penalty: 1.5
+  max_retries: 10
+
+sandbox:
+  backend: bwrap
+  auto_allow_deletes: false
+  fail_closed: true
+  network: true
+  # the sandbox's only network destination: Sentinel's agent gateway (allowlisted sentinelctl endpoints)
+  web_domains: ["127.0.0.1:8010"]
+  proxy_domains: ["127.0.0.1:8010"]
+
+browser:
+  python: ""
+  allowed_domains: []
+
+budget:
+  max_steps: 0
+  max_wall_s: 0
+  deadline_margin_frac: 0.05
+  deadline_margin_min_s: 15
+  max_total_tokens: 400000
+  # Countdown notes injected into context cause premature wrap-up and skipping verification; rely on final budget_stop.
+  budget_notes: false
+  subagent_max_steps: 30
+  max_tool_calls_per_step: 20
+  parallel_read_only: true
+  tool_output_max_tokens: 8000
+  read_tool_max_tokens: 25000
+  auto_compact: true
+  # Negative sentinel (-1) auto-scales tool-result clearing to 75% of the active model's auto-compact trigger
+  # so 200K-1M cloud models keep their KV-cache prefix intact while smaller local windows still clear safely.
+  clear_tool_results_after_tokens: -1
+  max_verifications: 2
+  max_solve_runs: 0
+  stuck_action_observation: 4
+  stuck_action_error: 3
+  mask_observations_after_tokens: 60000
+  summarize_after_tokens: 85000
+  hard_context_limit_tokens: 100000
+
+default_model: ""
+models: []
+
+efforts:
+  light:    {reasoning_effort: low,    thinking_budget: 2048,  max_tokens: 64000, max_steps: 0, subagents_allowed: 0,  plan_preview: false}
+  standard: {reasoning_effort: medium, thinking_budget: 4000,  max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+  high:     {reasoning_effort: high,   thinking_budget: 8000,  max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+  xhigh:    {reasoning_effort: xhigh,  thinking_budget: 16000, max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+  ultra:    {reasoning_effort: max,    thinking_budget: 24000, max_tokens: 81920, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+
+ingest:
+  vlm_parallel: 6
+  vlm_long_side_px: 2800
+  scan_route: image
+  layout_text: true
+  auto_rotate: true
+  attach_pdf_pages: 20
+  attach_max_window_frac: 0.5
+  attach_max_tokens: 60000
+
+web:
+  fetch_enabled: false
+  search_url: http://127.0.0.1:8888
+  search_start_cmd: []
+  search_stop_cmd: []
+
+gates:
+  pii_enabled: true
+  injection_scan_enabled: true
+  require_approval_for: [delete, send]
+
+permissions:
+  default_mode: default
+  allow: []
+  ask: []
+  deny: []
+  additional_directories: []
+
+fixes:
+  defer_tools: true
+  # Disabled on DashScope / Model Studio: explicit cache_control disables free automatic implicit caching,
+  # adds a 125% write surcharge, and stalls across role="tool" turns. Implicit cache hits 256-token blocks across all roles.
+  explicit_cache: false
+  claude_tools_only: true
+  todo_reminder: true
+  progress_reminder: true
+  file_changed_reminder: true
+  grep_totals: true
+  denial_stop: true
+  job_end_notice: true
+  keep_partial_stream: true
+  reply_style_note: true
+  system_rewrite: true
+  memory_tool: true
+  env_probe: false
+  # Allow adaptive step-down to low effort on follow-up tool turns (orchestrator.rs) so routine steps stay fast
+  # and avoid unbounded thinking marathons that hit upstream 100s streaming timeouts.
+  medium_effort: false
+  truncation_guard: true
+  repetition_trigger: true
+  background_exec: true
+  spill_steering: true
+  clear_tool_results: true
+  progress_draft: false
+  soft_budget: true
+  completion_gate: false
+  bash_benign_exit1: true
+  keep_loop_thinking: true
+  keep_prior_thinking: false
+  clear_warning: true
+  stream_retry: true
+  prompt_reflect: false
+  prompt_output_limit: true
+  prompt_visual_explain: true
+  # Role-free desktop harness: school-tutor student_safety rules opt in per school deployment; universal safety lives in prompts_rw.
+  prompt_student_safety: false
+  picture_job: true
+  prompt_claim_check: false
+  patch_in_place: false
+  scan_check: true
+  budget_context_fixes: true
+  container_paths: true
+  container_env_line: true
+  keep_services: true
+  bash_shell: true
+  # Claude Effort & Thinking docs: thinking tokens count toward max_tokens; stream with full max_tokens
+  # instead of choking max_tokens to wall-time estimates (which starves thinking models of output tokens).
+  time_capped_calls: false
+  full_trace: true
+
+port: 47971
+host: 127.0.0.1
+offline_mode: false
+workspace_files: true
