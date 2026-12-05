@@ -100,7 +100,7 @@ def test_mirror_routes_steps_consults_and_approvals(tmp_path, monkeypatch, var):
     kinds = [e["kind"] for e in owner]
     assert kinds.count("root_cause") == 1 and "approval" in kinds and "info" in kinds
     rc = next(e for e in owner if e["kind"] == "root_cause")
-    assert "[E1]" in rc["body"] and rc["incident_id"] == f"INC-{iid}" and rc["dedupe_key"].startswith(f"INC-{iid}")
+    assert "[E1]" in rc["data"]["full"] and rc["incident_id"] == f"INC-{iid}" and rc["dedupe_key"].startswith(f"INC-{iid}")
     ap = next(e for e in owner if e["kind"] == "approval")
     assert ap["approval"]["approve_url"].startswith("/api/actions/") and ap["approval"]["decline_url"].endswith(
         "/reject") and ap["severity"] == "critical"
@@ -113,6 +113,20 @@ def test_insights_rate_limited(tmp_path):
     m = arcnave.Mirror(None, post_fn=lambda a, e: (201, {}))
     a = {"teammate_id": 5, "kind": "insight", "text": "replicas could shrink", "severity": "info", "ts": 1}
     assert len(m.translate_activity(a)) == 1 and m.translate_activity(a) == []
+
+
+def test_card_summary_complete_sentences():
+    raw = ("Errors on payments jumped right after deploy v2.3 at 12:01. The dependency ledger is healthy, so the "
+           "errors are payments' own. own_error_excess=0.5385 == error_excess, latency_ms=1830. Rollback is the "
+           "safest fix. Extra sentence here.")
+    e = arcnave.to_event({"step": "finding", "title": "INC-1: finding", "body": raw, "incident_id": 1})
+    head = e["body"].split("\n\n")[0]
+    assert "==" not in e["body"] and head.endswith("…") and e["data"]["full"] == raw
+    assert "own error excess 0.5385" in e["body"] and "latency ms 1830" in e["body"]
+    only = arcnave.to_event({"step": "finding", "body": "svc: a_x=1 == b_y=2, c_z=3", "incident_id": 1})
+    assert only["body"].startswith("Key metrics:") and only["data"]["full"]
+    short = arcnave.to_event({"step": "finding", "body": "All good.", "incident_id": 1})
+    assert short["body"] == "All good." and "full" not in short["data"]
 
 
 def test_resync_requires_admin(monkeypatch, var):
