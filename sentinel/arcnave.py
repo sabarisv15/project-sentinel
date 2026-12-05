@@ -415,6 +415,15 @@ STEP = {  # timeline kind -> (step, title template); None = not mirrored
 }
 
 
+PLAIN_TITLE = {  # card titles in plain words (the incident chip carries the id)
+    "detected": "Problem spotted", "assigned": "I'm on it", "finding": "What I found", "rca": "Why it happened",
+    "next_cause": "Another possible cause", "rediagnosed": "Second look at the cause",
+    "action_proposed": "Suggested fix", "action_executed": "Fix applied", "action_failed": "Fix didn't work",
+    "replanned": "Trying another fix", "verified": "Healthy again", "verification_failed": "Still not healthy",
+    "approval_timeout": "No answer in time", "fallback": "Switched to built-in checks", "unowned": "Needs an owner",
+}
+
+
 COLLAPSE = ("delegated", "escalation", "spawn", "helper_done")  # folded into one "investigating with N helpers" card
 COLLAPSE_WAIT_S = float(os.environ.get("ARCNAVE_COLLAPSE_WAIT_S", "8"))
 BATCH_S = 0.4
@@ -426,6 +435,7 @@ class Mirror:
     def __init__(self, db=None, post_fn=None):
         self.db = db
         self.post_fn = post_fn or post_event
+        self.said: dict[int, set] = {}  # incident -> plain finding bodies already posted
         self.once: set = set()  # (incident, kind) already posted: detected / assigned
         self.final: dict[int, dict] = {}  # incident -> the one final card (owner, plain body, original time)
         self.notes: dict[int, list[str]] = {}  # incident -> the ArcMate's own wrap-up texts (merged into Show more)
@@ -552,6 +562,8 @@ class Mirror:
             self._collect(int(iid), kind, text, float(e.get("ts") or time.time()))
             return []
         step, title = STEP[kind]
+        if is_noise(text) or kind == "executing":
+            return []  # harness bookkeeping / "Executing …" (the "Done" card follows right after)
         if kind == "report" and text.strip().lower() in {"[interrupted]", "interrupted", "[cancelled]", "[canceled]", ""}:
             text = "Incident report pending…"  # a cut-off ArcMate reply is never shown raw
         inc = self._incident(int(iid))
@@ -564,18 +576,15 @@ class Mirror:
         cur = str(inc.get("title") or "")
         prev = self.titles.get(int(iid))
         self.titles[int(iid)] = cur or prev or ""
-        if prev and cur and prev != cur and owner is not None:
-            out.append((owner, base | {"kind": "incident_step", "step": "info", "title": f"INC-{iid}: retitled",
-                                       "body": f"INC-{iid} is now \"{cur}\" (was \"{prev}\").",
-                                       "dedupe_key": f"INC-{iid}-title-" + __import__("hashlib").sha1(cur.encode()).hexdigest()[:10]}))
+        # retitles ("INC-1 is now …") are internal: the cards already say what's wrong in plain words
         if kind == "consult":
             m = re.match(r"consulting (.+)$", text)
             tid = (e.get("evidence") or {}).get("teammate_id") if isinstance(e.get("evidence"), dict) else None
             tid = tid or (self._teammate_by_name(m.group(1)) if m else None)
             if tid is not None:
                 own = self._name(owner)
-                out.append((tid, base | {"kind": "consult_request", "title": f"Consult request: INC-{iid}",
-                                         "body": f"{own or 'The owner'} asked for my view on INC-{iid}: "
+                out.append((tid, base | {"kind": "consult_request", "title": "Asked for my view",
+                                         "body": f"{own or 'The owner'} asked for my view: "
                                                  f"{plain.incident_line(inc)}."}))
             return out
         if kind == "consult_reply":
@@ -585,10 +594,10 @@ class Mirror:
             body = plain.rewrite(full, self.db, int(iid))
             base = base | {"full": full}
             if tid is not None:
-                out.append((tid, base | {"kind": "consult_reply", "title": f"My reply on INC-{iid}", "body": body}))
+                out.append((tid, base | {"kind": "consult_reply", "title": "My reply", "body": body}))
             if owner is not None and owner != tid:
                 out.append((owner, base | {"kind": "consult_reply",
-                                           "title": f"{plain.display_name(m.group(1)) if m else 'An ArcMate'} replied on INC-{iid}",
+                                           "title": f"{plain.display_name(m.group(1)) if m else 'An ArcMate'} replied",
                                            "body": body}))
             return out
         if owner is None:
@@ -601,7 +610,7 @@ class Mirror:
             self.rca_posted[int(iid)] = sig
             ev = _fmt_evidence(e.get("evidence"))
             full = text + (f"\n\nEvidence:\n{ev}" if ev else "")
-            out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: root cause",
+            out.append((owner, base | {"kind": "incident_step", "title": "Why it happened",
                                        "body": plain.rewrite(text, self.db, int(iid)), "full": full}))
         elif kind == "report" and actor == "reporter":
             return []  # "report written; KB entry #n": the resolved card carries the download instead
@@ -634,7 +643,7 @@ class Mirror:
                 f = self.final[int(iid)]
                 owner, body, replace = f["owner"], f["body"], True
                 base = base | {"ts": f["ts"]}
-            out.append((owner, base | pm | {"kind": "incident_step", "step": "resolved", "title": f"INC-{iid}: resolved",
+            out.append((owner, base | pm | {"kind": "incident_step", "step": "resolved", "title": "Fixed",
                                             "body": body, "full": full, "dedupe_key": f"INC-{iid}-final",
                                             "replace": replace}))
         else:
@@ -649,8 +658,23 @@ class Mirror:
             elif kind == "assigned":
                 body, full = "I'm the owner of this incident.", text
             elif actor.startswith("arcmate") or kind == "finding":
+                if int(iid) in self.final or str(inc.get("status") or "") == "resolved":
+                    # late helper findings after the fix: incident report notes only, never a chat card
+                    self.notes.setdefault(int(iid), [])
+                    if text.strip() not in self.notes[int(iid)]:
+                        self.notes[int(iid)].append(text.strip())
+                    return out
                 body, full = plain.rewrite(text, self.db, int(iid)), text
-            out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: {title.lower()}",
+                said = self.said.setdefault(int(iid), set())
+                sig = re.sub(r"\W+", " ", body.lower()).strip()[:120]
+                if sig in said:
+                    return out  # the same finding again (two helpers, same words)
+                said.add(sig)
+            else:
+                line = plain.step_line(kind, text, actor, inc)
+                if line:
+                    body, full = line, text
+            out.append((owner, base | {"kind": "incident_step", "title": PLAIN_TITLE.get(kind, title),
                                        "body": body, "full": full}))
         out.extend(self._approval_cards(int(iid), owner, base))
         return out
@@ -687,8 +711,7 @@ class Mirror:
                 "incident_id": i, "step": "investigating", "kind": "incident_step", "severity": inc.get("severity"),
                 "status": inc.get("status"), "incident_title": inc.get("title"),
                 "source": "sentinel", "ts": p["ts"], "helpers": hs,
-                "title": f"INC-{i}: investigating with {n} helper{'s' if n != 1 else ''}" if n else
-                         f"INC-{i}: investigating",
+                "title": "Looking into it",
                 "body": f"{plain.incident_line(inc)}. " + (f"I'm checking with {n} helper{'s' if n != 1 else ''}."
                                                            if n else "I'm looking into it."),
                 "full": f"Helpers: {', '.join(hs)}." if n else None,
@@ -714,8 +737,8 @@ class Mirror:
             aid = a.get("id")
             out.append((owner, base | {
                 "kind": "approval", "step": "approval", "action_id": aid,
-                "title": f"Approval needed: {a.get('kind')} {a.get('svc')} (risk {a.get('risk')})",
-                "body": f"I'd like to {plain.action_text(a.get('kind'), a.get('svc'))} to fix INC-{iid}. "
+                "title": f"Your OK needed: {plain.action_text(a.get('kind'), a.get('svc'))}",
+                "body": f"I'd like to {plain.action_text(a.get('kind'), a.get('svc'))} to fix this. "
                         f"ArcNave's safety rules need your OK first.",
                 "full": f"ArcNave's policy needs a human for {a.get('kind')} {a.get('svc')} on INC-{iid} "
                         f"(risk {a.get('risk')}). {str(a.get('reason') or a.get('detail') or '')[:600]}",
@@ -846,12 +869,12 @@ def summarise(text: str, max_sentences: int = 3, max_len: int = SUMMARY_MAX) -> 
     return summary, shortened
 
 
-_NOISE = re.compile(r"^\s*(Delivered to [^:]+:|\[interrupted\]|interrupted\s*$|Incident report pending)", re.I)
+_NOISE = plain.NOISE
 
 
 def is_noise(text: str | None) -> bool:
     """Harness bookkeeping that never belongs in chat ("Delivered to Sentinel operator: ...", cut-off turns)."""
-    return bool(_NOISE.match(text or ""))
+    return plain.is_noise(text)
 
 
 def to_event(ev: dict) -> dict:
@@ -872,7 +895,7 @@ def to_event(ev: dict) -> dict:
     out = {"kind": kind, "title": title, "body": body, "severity": sev, "source": "sentinel",
            "status": {"open": "open", "investigating": "investigating", "mitigating": "mitigated",
                       "resolved": "resolved"}.get(str(ev.get("status") or ""), str(ev.get("status") or "")) or None,
-           "data": {k: ev[k] for k in ("step", "incident_title", "severity", "report_url", "report_label", "helpers",
+           "data": {k: ev[k] for k in ("step", "incident_title", "report_url", "report_label", "helpers",
                                      "details_plain")
                     if ev.get(k) is not None}}
     ts = float(ev.get("ts") or time.time())  # the ORIGINAL Sentinel event time, not the mirror post time

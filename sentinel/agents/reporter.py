@@ -51,73 +51,90 @@ class Reporter:
             summary = plain.template(self.db, incident_id)
         except Exception:
             summary = resolution_summary(self.db, incident_id)
-        lines = [f"# Incident report: INC-{inc['id']}", "", f"**{inc['title']}**", "",
-                 "| Status | Severity | Opened | Closed | Time to fix | Services |", "|---|---|---|---|---|---|",
-                 f"| {inc['status']} | {inc['severity']} | {when(inc['opened_ts'])} | {when(inc['closed_ts'])} | "
-                 f"{plain.mmss(dur)} | {', '.join(inc['services'])} |", "",
+        sev = {"sev1": "High", "sev2": "Medium", "sev3": "Low"}.get(str(inc.get("severity")), str(inc.get("severity")))
+        status = {"resolved": "Fixed", "mitigating": "Being fixed"}.get(str(inc["status"]), "Still open")
+        svcs = ", ".join(plain._cap(plain.svc_name(x)) for x in inc["services"])
+        lines = [f"# Incident report: INC-{inc['id']}", "", f"**{plain.incident_line(inc)}**", "",
+                 "| Status | Priority | Started | Fixed at | Time to fix | Affected |", "|---|---|---|---|---|---|",
+                 f"| {status} | {sev} | {when(inc['opened_ts'])} | {when(inc['closed_ts'])} | "
+                 f"{plain.mmss(dur)} | {svcs} |", "",
                  "## Summary", "", summary, ""]
         lines += ["## Timeline", "", f"All times {tzlabel}.", ""]
-        skip = ("update", "agent", "helper_done", "spawn")
+        seen = set()
         for e in tl:
-            if (e["kind"] in skip and not str(e.get("actor", "")).startswith("human")) or (
-                    e["kind"] == "report" and str(e.get("actor", "")).startswith("arcmate")):
-                continue
-            text = " ".join(str(e["text"]).replace("**", "").split())[:300]
-            lines.append(f"- **{clock(e['ts'], tz)}** {text}")
+            line = plain.step_line(e["kind"], e["text"], e.get("actor", ""), inc)
+            if not line or line in seen:
+                continue  # internal bookkeeping (sessions, models, policy ids) or a repeat (refined RCA)
+            seen.add(line)
+            lines.append(f"- **{clock(e['ts'], tz)}** {line}")
         lines += ["", "## Root cause", ""]
         if rca:
-            lines += [str(rca.get("summary") or "RCA summary not available."), "",
-                      f"- **Service:** `{rca.get('root_cause_service')}`",
-                      f"- **Fault:** `{rca.get('fault')}` ({plain.FAULT_PLAIN.get(str(rca.get('fault')), 'unclassified')})",
-                      f"- **Confidence:** {rca.get('confidence')} (source: {rca.get('source')})"]
+            fault = plain.FAULT_PLAIN.get(str(rca.get("fault")), "something went wrong")
+            lines += [f"{plain._cap(plain.svc_name(rca.get('root_cause_service')))}: {fault}.", "",
+                      "What the investigation saw:", "", str(rca.get("summary") or "No details recorded.")]
             if rca.get("alternatives"):
-                lines += ["- **Alternatives considered:** " + ", ".join(
-                    f"{a['fault']} on {a['svc']} ({a['confidence']})" for a in rca["alternatives"])]
+                lines += ["", "Other causes that were checked and ruled out: " + ", ".join(
+                    f"{plain.FAULT_PLAIN.get(a['fault'], a['fault'])} in {plain.svc_name(a['svc'])}"
+                    for a in rca["alternatives"]) + "."]
         else:
-            lines.append("RCA not available.")
+            lines.append("The cause was not recorded.")
         lines += ["", "## What was done", ""]
         if acts:
-            lines += ["| # | Action | Risk | Status | Approved by | Result |", "|---|---|---|---|---|---|"]
+            lines += ["| # | Fix | Risk | Outcome | Approved by | Result |", "|---|---|---|---|---|---|"]
             for a in acts:
                 res = (a.get("result") or {})
                 ver = res.get("verification", {}) if isinstance(res, dict) else {}
-                detail = (res.get("detail", "") if isinstance(res, dict) else str(res))[:80]
+                detail = (res.get("detail", "") if isinstance(res, dict) else str(res))
                 if ver:
-                    detail += f" / verify: {ver.get('detail', '')[:60]}"
-                lines.append(f"| {a['id']} | {a['kind']} {a['svc']} | {a['risk']} | {a['status']} | "
-                             f"{a.get('approved_by') or '-'} | {detail.replace('|', '/')} |")
-            lines += ["", "Rollback plans recorded before execution:", ""]
-            lines += [f"- #{a['id']}: {(a.get('params') or {}).get('rollback_plan', '-')}" for a in acts]
+                    detail += f"; check afterwards: {ver.get('detail', '')}"
+                ok = {"succeeded": "Worked", "failed": "Didn't work", "pending_approval": "Waiting for OK",
+                      "denied": "Not allowed", "blocked": "Not allowed", "reverted": "Undone"}.get(a["status"],
+                                                                                              a["status"])
+                by = a.get("approved_by") or "-"
+                by = "Automatically (safe step)" if str(by).startswith("policy:") else by
+                lines.append(f"| {a['id']} | {plain._cap(plain.action_text(a['kind'], a['svc']))} | {a['risk']} | "
+                             f"{ok} | {by} | {' '.join(str(detail).split()).replace('|', '/')} |")
+            lines += ["", "How each fix could be undone (recorded before it ran):", ""]
+            lines += [f"- {a['id']}: {(a.get('params') or {}).get('rollback_plan', '-')}" for a in acts]
         else:
-            lines.append("No actions were needed.")
+            lines.append("No fix was needed.")
         lines += ["", "## Evidence", ""]
         for e in rca.get("evidence", []) if rca else []:
             if e.get("type") == "metric":
-                lines.append(f"- metric `{e['svc']}.{e.get('name')}` = {e.get('value')}"
-                             + (f" (baseline {e['baseline']})" if e.get("baseline") is not None else "")
-                             + (f" at {clock(e['ts'], tz)}" if e.get("ts") else ""))
+                lines.append(f"- {plain._cap(plain.svc_name(e['svc']))} {plain.metric_name(e.get('name'))}: "
+                             f"{e.get('value')}" + (f" (normal: {e['baseline']})" if e.get("baseline") is not None
+                                                    else "") + (f" at {clock(e['ts'], tz)}" if e.get("ts") else ""))
             elif e.get("type") == "log":
-                lines.append(f"- log `{e['svc']}`: `{(e.get('msg') or e.get('text') or '')[:160]}`")
+                lines.append(f"- {plain._cap(plain.svc_name(e['svc']))} log: \"{(e.get('msg') or e.get('text') or '')}\"")
             else:
-                lines.append(f"- event `{e.get('svc')}`: {e.get('msg') or e.get('text') or e.get('name')}")
-        notes = [e for e in tl if str(e.get("actor", "")).startswith("arcmate") and e["kind"] in ("report", "finding")]
+                lines.append(f"- {plain._cap(plain.svc_name(e.get('svc')))}: {e.get('msg') or e.get('text') or e.get('name')}")
+        notes = [e for e in tl if str(e.get("actor", "")).startswith("arcmate") and e["kind"] in ("report", "finding")
+                 and not plain.is_noise(e["text"])]
         if notes:
-            lines += ["", "### ArcMate's notes", ""]
+            lines += ["", "### ArcMate's notes", "", "The ArcMates' own technical notes, unedited.", ""]
+            done = set()
             for e in notes:
-                lines += [f"**{clock(e['ts'], tz)} · {e['actor'].split(':', 1)[-1]}**", "", str(e["text"]).strip(), ""]
+                t = str(e["text"]).strip()
+                if t in done:
+                    continue
+                done.add(t)
+                who = e["actor"].split(":", 1)[-1].rsplit("/", 1)[-1].replace("_", " ") or "lead"
+                who = "Lead ArcMate" if who in ("root", "arcmate") else plain._cap(who)
+                lines += [f"**{clock(e['ts'], tz)} · {who}**", "", t, ""]
         lines += ["", "## Follow-ups", ""]
         fault = rca.get("fault")
         follow = {
-            "memory_leak": "Profile allocations in the affected service; add a memory limit + alert on RSS slope.",
-            "bad_deploy": "Add canary analysis / automated rollback gate to the deploy pipeline.",
-            "db_pool_exhaustion": "Audit connection lifecycle (leaks); add pool timeouts and saturation alerts.",
-            "cpu_spike": "Find the hot path (profiling); consider autoscaling on CPU.",
-            "dependency_timeout": "Tune client timeouts / add circuit breakers and retries with jitter.",
-            "crash": "Investigate the fatal error; ensure liveness probes restart the service.",
-            "error_burst": "Inspect stack traces; add tests for the failing route.",
-            "latency": "Trace slow requests; set latency SLO alerts.",
-        }.get(fault or "", "Review detector thresholds and runbooks for this pattern.")
+            "memory_leak": "Ask the team to find what keeps using more memory, and add an alert when memory climbs.",
+            "bad_deploy": "Test new releases on a small share of traffic first, with automatic undo.",
+            "db_pool_exhaustion": "Check why database connections are not being given back, and alert before they run out.",
+            "cpu_spike": "Find what is using the CPU, and add capacity automatically when it gets busy.",
+            "dependency_timeout": "Make calls to other services give up sooner and pause when the other side is down.",
+            "crash": "Find why it crashed, and make sure it restarts on its own.",
+            "error_burst": "Look at the failing requests and add tests for them.",
+            "latency": "Find the slow requests and alert when pages get slow.",
+        }.get(fault or "", "Review how this kind of problem is spotted and handled.")
         lines.append(f"- {follow}")
         if rca.get("similar_incidents"):
-            lines.append(f"- Similar past incidents (KB): {', '.join('#' + str(i) for i in rca['similar_incidents'])}")
+            lines.append(f"- This has happened before ({len(rca['similar_incidents'])} similar past incident(s)); "
+                         "consider a permanent fix.")
         return "\n".join(lines) + "\n"

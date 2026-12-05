@@ -82,7 +82,7 @@ def test_mirror_retitle_and_interrupted_report(tmp_path, monkeypatch):
         m._send(tid, ev)
     evs = [ev for _, ev in sent]
     assert all(e["incident_id"] == f"INC-{iid}" for e in evs)
-    assert any(e["title"].endswith("retitled") and "payments: memory growth" in e["body"] for e in evs)
+    assert not any("retitled" in e["title"] or " is now " in e["body"] for e in evs)  # retitles are internal
     # a cut-off ArcMate reply is never shown, and the ArcMate's own wrap-up is not a card of its own
     assert all("[interrupted]" not in e["body"] for e in evs) and not [e for e in evs if e["kind"] == "resolved"]
     sent.clear()
