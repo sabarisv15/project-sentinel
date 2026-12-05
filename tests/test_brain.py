@@ -819,3 +819,22 @@ def test_leak_verification_requires_flat_rss_slope(db):
         write(t1 + 2 * i, 55 + (0.1 if i % 2 else 0))
     r = v.check(["inventory"], "inventory", "memory_leak", since=t1 - 1)
     assert r["ok"], r
+
+
+def test_detection_on_already_diagnosed_service_updates_open_incident():
+    """QA MED #7: INC-1 opened on orders latency, its RCA moved to dbproxy bad_deploy; a later dbproxy detection
+    (after the correlation window, while INC-1 is still remediating) must update INC-1, not open INC-2."""
+    c = Correlator(window_s=90)
+    t = 1000.0
+    g, new = c.ingest({"svc": "orders", "metric": "latency_p95_ms", "kind": "threshold", "ts": t, "value": 900})
+    assert new
+    g.incident_id = 1
+    g.diagnosed = ["dbproxy"]
+    later = {"svc": "dbproxy", "metric": "error_rate", "kind": "threshold", "ts": t + 130, "value": 0.4,
+             "independent_root": "deploy 3.0.7->3.0.8"}
+    g2, new2 = c.ingest(later)
+    assert g2 is g and not new2 and "dbproxy" in g.services and "dbproxy" in g.roots
+    # an unrelated independent root still gets its own incident (#55 split logic is kept)
+    g3, new3 = c.ingest({"svc": "gateway", "metric": "error_rate", "kind": "threshold", "ts": t + 131, "value": 0.4,
+                         "independent_root": "deploy 2.1.0->2.1.1"})
+    assert new3 and g3 is not g
