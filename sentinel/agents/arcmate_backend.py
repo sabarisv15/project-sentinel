@@ -60,6 +60,10 @@ _session_locks: dict[str, threading.Lock] = {}
 # Persistent sessions (tm-<id>) are shared by a teammate's incidents: the newest incident owns the session's output,
 # so an older incident's stream never posts the next incident's messages/helpers (or its "[interrupted]") as its own.
 SESSION_OWNER: dict[str, str] = {}
+# helper (sid, path, task) -> the incident it was spawned for: a shared session can run two incidents at once, and a
+# helper's late finding must land on ITS incident, never on whichever incident owns the session now
+HELPER_INC: dict[tuple, str] = {}
+_INC_RE = re.compile(r"\b(?:INC-|incident (?:id )?)(\d+)\b", re.I)
 PENDING_REPORT: dict[str, list[str]] = {}  # sid -> incident ids whose final report was cut off (retried once)
 BUSY_WAIT_S = float(os.environ.get("SENTINEL_ARCMATE_BUSY_WAIT_S", "30"))
 # after Sentinel resolves an incident, ArcMate gets this long for its short report (then it is cut off)
@@ -570,6 +574,22 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
     # helpers / mail that already exist belong to earlier work in this (persistent) session
     for a in _agents(sid):
         seen_agents[(a.get("path"), str(a.get("task") or "")[:200])] = str(a.get("status") or "")
+    helper_inc: dict[str, str | None] = {}  # helper path -> its incident (latest task wins)
+
+    def incident_of(text: str, path: str | None = None) -> str | None:
+        """The incident a helper / message is about: the helper's spawn record, else an INC-n it names."""
+        ids = set(_INC_RE.findall(str(text or "")))
+        named = ids.pop() if len(ids) == 1 else None
+        if path and path in helper_inc:
+            return named if helper_inc[path] == "?" and named else helper_inc[path]
+        return named
+
+    def emit_for(other: str | None, text: str, actor: str, kind: str) -> None:
+        """Post to the incident it belongs to: ours via emit, another one straight to its own timeline."""
+        if other is None or incident_id is None or str(other) == str(incident_id):
+            emit(text, actor, kind)
+        elif kind in ("finding", "report"):
+            timeline(other, text, actor, kind)  # resolved incidents keep it as an incident-report note
     code, tr0 = _am("GET", f"/v1/sessions/{sid}/trace")
     seen_mail = len((tr0.get("mail") or []) if code == 200 and isinstance(tr0, dict) else [])
 
@@ -626,7 +646,10 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
                     _pending(sid, incident_id)
                 emit(final, "arcmate:/root", "report")
             else:
-                emit(m.get("text") or "", "arcmate:/root", "update")
+                other = incident_of(m.get("text") or "")
+                if other is None or str(other) == str(incident_id):
+                    emit(m.get("text") or "", "arcmate:/root", "update")
+                # an update about another incident is not ours (that incident's own stream / report covers it)
         agents = _agents(sid)
         _watch_model_calls(sid, agents, retried, emit)
         busy_now = any(str(a.get("status") or "") in BUSY for a in agents)
@@ -654,6 +677,14 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
             if p == "/root":
                 continue
             k = (p, str(a.get("task") or "")[:200])
+            hk = (sid, p, k[1])
+            if hk not in HELPER_INC:
+                named = _INC_RE.findall(k[1])
+                if k in seen_agents:  # existed before this stream: earlier work, only what its task names
+                    HELPER_INC[hk] = named[0] if named else ""
+                else:
+                    HELPER_INC[hk] = named[0] if named else str(incident_id or "")
+            helper_inc[p] = HELPER_INC[hk] or "?"
             if k not in seen_agents:
                 emit(f"spawned helper {p}: {str(a.get('task') or '')[:160]}", "arcmate:/root", "spawn")
             elif seen_agents[k] in BUSY and st not in BUSY:
@@ -669,7 +700,10 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
                 continue
             if frm and frm.startswith("/root/") and to == "/root" and "without a report" not in str(text):
                 who = frm.rsplit("/", 1)[-1].replace("_", " ").capitalize()
-                emit(f"{who}: {str(text)[:1200]}", f"arcmate:{frm}", "finding")
+                inc_of = incident_of(text, frm)
+                if inc_of == "?":
+                    continue  # a helper from earlier work that never said which incident: never misfile it
+                emit_for(inc_of, f"{who}: {str(text)[:1200]}", f"arcmate:{frm}", "finding")
         seen_mail = len(mail)
         busy = any(str(a.get("status") or "") in BUSY for a in agents)
         if final is not None and not busy:
