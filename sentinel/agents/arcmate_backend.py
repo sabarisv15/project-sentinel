@@ -477,7 +477,9 @@ def _brief(incident_id, context: dict | None) -> str:
         "Chat style: everything you write here is shown to people in a chat. Each message is 1-3 short plain-English "
         "sentences (what is wrong, what you are doing, the result): no epoch timestamps, metric dumps, JSON or slopes "
         "(put evidence in the RCA). Helpers report in at most 5 plain lines. Your final reply is 2-4 sentences: "
-        "cause, fix, time to resolve; Sentinel writes the full incident report file.",
+        "cause, fix, time to resolve; Sentinel writes the full incident report file. Write scratch files (rca json, "
+        "notes) under /tmp only, never attach files to your replies and do not call deliver_work: the incident "
+        "report .md is the only file people get.",
         "Evidence rules: signals.<svc>.dependency_verdicts tells you whether each 'timeout calling Y' is caller-side "
         "(Y healthy by its own signals; its rps/in-flight drop because requests never reach it, so blame the caller) "
         "or callee-side. A pool or latency spike that has already drained (pool_util_now low, latency_recovered) "
@@ -513,6 +515,14 @@ def _last_message_id(sid: str) -> int:
     if code != 200 or not isinstance(msgs, list):
         return 0
     return max([int(m.get("id") or 0) for m in msgs] or [0])
+
+
+def work_session(sid: str | None) -> str | None:
+    """Incident work runs in a hidden session next to the ArcMate's chat (tm-<id> -> work-tm-<id>), so the brief,
+    its context JSON, helper briefs, scratch files and raw replies never show in chat."""
+    if sid and sid.startswith("tm-"):
+        return "work-" + sid
+    return sid
 
 
 def wrapup_prompt(incident_id: str, summary: str) -> str:
@@ -725,6 +735,7 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
     scope across incidents; ``brief_prefix`` carries the teammate's role/scope/instructions."""
     incident_id = str(incident_id)
     timeout_s = timeout_s or TIMEOUT_S
+    session_id = work_session(session_id)  # never the visible chat session
     t0 = time.time()
     try:
         if not ensure_running():

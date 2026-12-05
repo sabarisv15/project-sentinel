@@ -274,7 +274,9 @@ class Engine:
         if agent_backend() != "arcmate":
             return None
         owner = (self._fleet("assignment", b.incident_id) or {}).get("owner")
-        sid = self.fleet.session_id(owner["id"]) if owner and self.fleet is not None else (f"tm-{owner['id']}" if owner else None)
+        # the hidden work session: the brief, context JSON, helpers and scratch files never show in the ArcMate chat
+        sid = self.fleet.work_session_id(owner["id"]) if owner and self.fleet is not None else (
+            f"work-tm-{owner['id']}" if owner else None)
         who = f" ({owner['name']}, session {sid})" if owner else ""
         what = "re-diagnosis" if rediagnose else "investigation"
         self.board.post(b.incident_id, "engine", "delegated", f"Delegating {what} to ArcMate agents{who}")

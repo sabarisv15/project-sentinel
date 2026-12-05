@@ -23,8 +23,8 @@ def test_original_time_and_stable_keys(tmp_path, monkeypatch):
     for tid, ev in m.translate(e):
         m._send(tid, ev)
     ev = sent[-1]
-    assert ev["data"]["ts"] == 1796499000.25 and ev["data"]["created_at"].startswith("2026-")
-    assert ev["created_at"] == ev["data"]["created_at"]
+    assert ev["ts"] == 1796499000.25 and ev["created_at"].startswith("2026-")
+    assert "ts" not in ev["data"] and "created_at" not in ev["data"]  # time shows in the card header, not a field
     # a fresh mirror (instance restart / resync) produces the same idempotency key for the same Sentinel event
     m2 = arcnave.Mirror(db, post_fn=lambda aid, ev: sent.append(ev) or (201, {}))
     for tid, ev2 in m2.translate(dict(e)):
@@ -62,8 +62,8 @@ def test_helper_noise_collapses_and_order_is_kept(tmp_path, monkeypatch):
     assert "metrics analyst, logs analyst and deps analyst" in inv[0]["body"]
     assert not any("Helper" in x or "helper finished" in e["body"] for x, e in zip(titles, mine))
     assert "session tm-1" not in " ".join(e["body"] for e in mine)
-    ts = [e["data"]["ts"] for e in mine]
-    assert ts == sorted(ts) and inv[0]["data"]["ts"] == t  # card time = when the investigation started
+    ts = [e["ts"] for e in mine]
+    assert ts == sorted(ts) and inv[0]["ts"] == t  # card time = when the investigation started
 
 
 def test_worker_posts_in_original_time_order(tmp_path, monkeypatch):
@@ -76,5 +76,5 @@ def test_worker_posts_in_original_time_order(tmp_path, monkeypatch):
     end = time.time() + 5
     while time.time() < end and len([e for e in sent if e.get("incident_id") == f"INC-{iid}"]) < 2:
         time.sleep(0.05)
-    mine = [e["data"]["ts"] for e in sent if e.get("incident_id") == f"INC-{iid}"]
+    mine = [e["ts"] for e in sent if e.get("incident_id") == f"INC-{iid}"]
     assert mine[:2] == [t + 1, t + 5]

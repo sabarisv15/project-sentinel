@@ -83,9 +83,26 @@ def test_mirror_retitle_and_interrupted_report(tmp_path, monkeypatch):
     evs = [ev for _, ev in sent]
     assert all(e["incident_id"] == f"INC-{iid}" for e in evs)
     assert any(e["title"].endswith("retitled") and "payments: memory growth" in e["body"] for e in evs)
+    # a cut-off ArcMate reply is never shown, and the ArcMate's own wrap-up is not a card of its own
+    assert all("[interrupted]" not in e["body"] for e in evs) and not [e for e in evs if e["kind"] == "resolved"]
+    sent.clear()
+    db.update_incident(iid, status="resolved", closed_ts=db.get_incident(iid)["opened_ts"] + 125)
+    for e in ({"incident_id": iid, "actor": "engine", "kind": "reporting", "text": "Incident resolved", "ts": 4.0},
+              {"incident_id": iid, "actor": "arcmate:/root", "kind": "report", "ts": 5.0,
+               "text": "INC-1 resolved. Cause: payments-side memory_leak, rss_mb=900; restart payments, confidence 0.86"},
+              {"incident_id": iid, "actor": "arcmate:/root", "kind": "update", "ts": 5.5,
+               "text": "Delivered to Sentinel operator: INC-1 report"},
+              {"incident_id": iid, "actor": "engine", "kind": "reporting", "text": "Incident resolved", "ts": 6.0}):
+        for tid, ev in m.translate(e):
+            m._send(tid, ev)
+    evs = [ev for _, ev in sent]
     pm = [e for e in evs if e["kind"] == "resolved"]
-    assert pm and all("[interrupted]" not in e["body"] for e in evs) and "Incident report pending" in pm[-1]["body"]
-    assert pm[-1]["data"]["incident_title"] == "payments: memory growth"
+    assert len({e["dedupe_key"] for e in pm}) == 1 and len(pm) == 2 and pm[1].get("replace") is True
+    assert pm[0]["data"]["incident_title"] == "payments: memory growth"
+    assert "rss_mb" not in pm[-1]["body"] and "confidence" not in pm[-1]["body"] and "Fixed in 02:05" in pm[-1]["body"]
+    assert "rss_mb=900" in pm[-1]["data"]["full"] and pm[-1]["ts"] == pm[0]["ts"]
+    assert not any("Delivered to" in e["body"] for e in evs)
+    assert "created_at" not in pm[0]["data"] and "ts" not in pm[0]["data"] and pm[0]["created_at"]
 
 
 def test_user_chat_after_report_is_not_mirrored_as_incident(monkeypatch):
