@@ -585,6 +585,7 @@ class Mirror:
         self.q: queue.Queue = queue.Queue(maxsize=2000)
         self.seen: set = set()
         self.carded: set = set()
+        self.withdrawn: set = set()
         self.rca_posted: dict[int, str] = {}
         self.titles: dict[int, str] = {}
         self.pending: dict[int, dict] = {}
@@ -657,7 +658,12 @@ class Mirror:
         if tid == UNOWNED:
             code, r = post_unowned(to_event(ev), self.post_fn)
         else:
-            code, r = self.post_fn(arc_id(tid), to_event(ev))
+            out = to_event(ev)
+            if isinstance(iid, int) and not self._owns(tid, iid):
+                # a consulted / helping ArcMate is told about the incident, but only the owner carries it: no
+                # incident chip, so it never shows "Working on Incident n" or gets "Last incident" credit for it
+                out.pop("incident_id", None)
+            code, r = self.post_fn(arc_id(tid), out)
         if code in (200, 201, 202):
             self.stats["posted"] += 1
         else:
@@ -665,6 +671,13 @@ class Mirror:
             self.stats["last_error"] = f"{code} {str(r)[:200]}"
 
     # -- routing helpers
+    def _owns(self, tid, iid: int) -> bool:
+        try:
+            owner = self._assign(iid)[0]
+        except Exception:
+            return True
+        return owner is None or str(owner) == str(tid)
+
     def _assign(self, iid: int) -> tuple[int | None, list[int]]:
         owner, consults = None, []
         if self.db is None:
@@ -715,6 +728,7 @@ class Mirror:
                 "status": inc.get("status"), "incident_title": inc.get("title"),
                 "source": "sentinel", "ts": e.get("ts") or time.time()}
         out: list[tuple[int, dict]] = self.flush(int(iid), force=True)  # keep the incident's order
+        out.extend(self._withdrawn_cards(int(iid), owner, base))
         # one id source (the Sentinel incident id) and the incident's current title: announce retitles once
         cur = str(inc.get("title") or "")
         prev = self.titles.get(int(iid))
@@ -866,6 +880,30 @@ class Mirror:
             return None
         rows = self.db.q("SELECT name FROM teammates WHERE id=?", (tid,))
         return plain.display_name(rows[0]["name"]) if rows else None
+
+    def _withdrawn_cards(self, iid: int, owner, base: dict) -> list[tuple[int, dict]]:
+        """An approval card whose question went away (the incident resolved first) is updated in place to say
+        "No longer needed", so nobody is left looking at a live Approve button for a closed incident."""
+        if owner is None or self.db is None:
+            return []
+        out = []
+        try:
+            acts = self.db.list_actions(iid)
+        except Exception:
+            return []
+        for a in acts:
+            aid = a.get("id")
+            if a.get("status") != "cancelled" or aid not in self.carded or aid in self.withdrawn:
+                continue
+            self.withdrawn.add(aid)
+            what = plain.action_text(a.get("kind"), a.get("svc"))
+            out.append((owner, base | {
+                "kind": "approval", "step": "approval", "action_id": aid, "replace": True,
+                "dedupe_key": f"INC-{iid}-approval-{aid}", "title": f"No longer needed: {what}",
+                "body": "The problem was fixed before anyone answered, so this step isn't needed any more. "
+                        "Nothing was changed.",
+                "full": f"Approval for {a.get('kind')} {a.get('svc')} on INC-{iid} withdrawn: the incident is resolved."}))
+        return out
 
     def _approval_cards(self, iid: int, owner: int, base: dict) -> list[tuple[int, dict]]:
         out = []
