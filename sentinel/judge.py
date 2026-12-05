@@ -230,3 +230,116 @@ class Injections:
 
 
 INJECTIONS = Injections()
+
+
+# ------------------------------------------------------------------------------------------ random break
+def services_for(fid: str) -> list[str]:
+    """Services a fault can sensibly be injected on (db pool always lands on dbproxy; a dependency timeout
+    needs a service that has a downstream dependency)."""
+    if fid == "db_pool_exhaustion":
+        return ["dbproxy"]
+    if fid == "dependency_timeout":
+        return [s for s in SERVICES if TOPOLOGY.deps(s)]
+    return list(SERVICES)
+
+
+class RandomBreaker:
+    """Non-repetitive random faults: a shuffled bag of all 8 faults (every fault before any repeat), a random
+    valid service, never the previous (fault, svc) pair; sometimes a compound pair or a custom fault."""
+
+    LOG_LINES = ["upstream TLS handshake failed: certificate expired", "cache stampede: 4k misses/s on hot key",
+                 "feature flag service returned malformed payload", "disk quota exceeded writing audit log",
+                 "clock skew detected: token not yet valid", "thread pool saturated: 64/64 workers busy",
+                 "serialization error: unexpected field 'qty_v2'", "rate limiter misconfigured: burst=0"]
+
+    def __init__(self, rnd=None, p_compound: float = 0.15, p_custom: float = 0.15):
+        import random
+        self.rnd = rnd or random.Random()
+        self.p_compound, self.p_custom = p_compound, p_custom
+        self.bag: list[str] = []
+        self.last: set[tuple[str, str]] = set()
+        self._lock = threading.Lock()
+
+    def _next_fault(self) -> str:
+        if not self.bag:
+            self.bag = list(FAULT_IDS)
+            self.rnd.shuffle(self.bag)
+        return self.bag.pop()
+
+    def _one(self, avoid_pairs: set, avoid_svcs: set) -> dict:
+        fid = self._next_fault()
+        svcs = [s for s in services_for(fid) if (fid, s) not in avoid_pairs and s not in avoid_svcs] or \
+            [s for s in services_for(fid) if (fid, s) not in avoid_pairs] or services_for(fid)
+        return {"svc": self.rnd.choice(svcs), "fault": fid, "duration_s": float(self.rnd.choice([120, 180, 300]))}
+
+    def _custom(self, avoid_svcs: set) -> dict:
+        r = self.rnd
+        c = {"log_line": r.choice(self.LOG_LINES), "error_rate": round(r.uniform(0.15, 0.6), 2),
+             "latency_ms": float(r.choice([0, 300, 600, 1200])), "rss_growth_mb_s": float(r.choice([0, 0, 1, 3]))}
+        svcs = [s for s in SERVICES if s not in avoid_svcs and ("custom", s) not in self.last] or list(SERVICES)
+        return {"svc": r.choice(svcs), "fault": "custom", "duration_s": 120.0, "custom": c}
+
+    def pick(self, busy: set[str] | None = None) -> list[dict]:
+        """-> 1 or 2 normalised injections. ``busy``: services with a live fault (avoided when possible)."""
+        with self._lock:
+            busy = set(busy or ())
+            x = self.rnd.random()
+            if x < self.p_custom:
+                out = [self._custom(busy)]
+            else:
+                out = [self._one(self.last, busy)]
+                if x < self.p_custom + self.p_compound:
+                    second = self._one(self.last, busy | {out[0]["svc"], target_of(out[0]["svc"], out[0]["fault"])})
+                    if target_of(second["svc"], second["fault"]) != target_of(out[0]["svc"], out[0]["fault"]):
+                        out.append(second)
+            self.last = {(i["fault"], i["svc"]) for i in out}
+            return out
+
+
+BREAKER = RandomBreaker()
+
+
+def label_of(items: list[dict]) -> str:
+    parts = []
+    for i in items:
+        f = fault(i["fault"])
+        name = f["label"] if f else "Custom fault"
+        parts.append(f"{name} on {target_of(i['svc'], i['fault'])}")
+    return " + ".join(parts)
+
+
+# ------------------------------------------------------------------------------------------ durable history
+_HIST_DDL = ("CREATE TABLE IF NOT EXISTS chaos_history(id TEXT PRIMARY KEY, ts REAL, fault TEXT, svc TEXT, "
+             "duration_s REAL, params_json TEXT, source TEXT, ok INTEGER, incident_id TEXT)")
+
+
+def history_add(db, it: dict, source: str) -> None:
+    import json
+    db.x(_HIST_DDL)
+    db.x("INSERT OR REPLACE INTO chaos_history(id, ts, fault, svc, duration_s, params_json, source, ok, incident_id) "
+         "VALUES(?,?,?,?,?,?,?,?,?)", (it["id"], it["started_at"], it["fault"], it["service"], it["duration_s"],
+                                       json.dumps(it.get("custom") or {}), source, 1 if it.get("ok") else 0, None))
+
+
+def history(db, since: float | None = None, until: float | None = None, limit: int = 500) -> list[dict]:
+    """Chaos history, newest first; incident_id is linked lazily to the first incident on that service opened
+    within 10 minutes after the injection."""
+    import json
+    db.x(_HIST_DDL)
+    rows = db.q("SELECT * FROM chaos_history WHERE ts>=? AND ts<=? ORDER BY ts DESC LIMIT ?",
+                (since or 0, until or 1e12, limit))
+    incs = None
+    for r in rows:
+        r["params"] = json.loads(r.pop("params_json") or "{}")
+        r["ok"] = bool(r["ok"])
+        if r["incident_id"] is None and r["ok"]:
+            if incs is None:
+                incs = db.list_incidents(limit=500)
+            m = [i for i in incs if r["svc"] in (i.get("services") or [])
+                 and r["ts"] - 5 <= (i.get("opened_ts") or 0) <= r["ts"] + 600]
+            if m:
+                iid = min(m, key=lambda i: i["opened_ts"])["id"]
+                r["incident_id"] = str(iid)
+                db.x("UPDATE chaos_history SET incident_id=? WHERE id=?", (str(iid), r["id"]))
+        r["label"] = label_of([{"svc": r["svc"], "fault": r["fault"]}])
+    return rows

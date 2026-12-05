@@ -364,7 +364,7 @@ def _fleet_or_none():
         return None
 
 
-async def _inject_many(items: list[dict]) -> list[dict]:
+async def _inject_many(items: list[dict], source: str = "api") -> list[dict]:
     from . import judge
     fl = _fleet_or_none()
     out = []
@@ -379,6 +379,11 @@ async def _inject_many(items: list[dict]) -> list[dict]:
         exp = judge.expected(fl, req["svc"], req["fault"])
         res = {**res, "ok": bool(res.get("ok", 200 <= code < 300)) and 200 <= code < 300}
         it = judge.INJECTIONS.add(req, res, exp)
+        it["source"] = source
+        try:
+            judge.history_add(db(), it, source)
+        except Exception:
+            pass
         what = "custom fault" if req["fault"] == "custom" else req["fault"]
         try:
             engine().safe.record("chaos", "api", f"injected {what} on {it['service']}", svc=it["service"])
@@ -461,6 +466,39 @@ async def chaos_inject(body: dict = Body(...)):
     code = 200 if all(r["ok"] for r in res) else max(r["status_code"] for r in res)
     return JSONResponse(out[0] if "compound" not in body else {"ok": code == 200, "injections": out},
                         status_code=code if "compound" not in body else (200 if code == 200 else 207))
+
+
+@app.post("/api/chaos/random", dependencies=JUDGE_AUTH)
+async def chaos_random():
+    """Break something at random, right away: a shuffled bag of the 8 faults (all used before any repeats), a
+    random valid service, never the previous (fault, svc); sometimes a compound pair or a custom fault. A still
+    active random fault is cleared first so the next break never collides with it (no 409)."""
+    from . import judge
+    prev = [i for i in judge.INJECTIONS.active() if i.get("source") == "random"]
+    for svc in sorted({i["service"] for i in prev}):
+        try:
+            await _chaos_call("DELETE", f"/chaos/{svc}")
+        except httpx.HTTPError as e:
+            raise HTTPException(502, f"chaos service unavailable: {e}")
+        judge.INJECTIONS.clear(svc)
+    busy = {i["service"] for i in judge.INJECTIONS.active()}
+    items = judge.BREAKER.pick(busy)
+    res = await _inject_many(items, source="random")
+    ok = all(r["ok"] for r in res)
+    first = res[0]
+    out = {"id": first["id"], "ids": [r["id"] for r in res], "fault": first["fault"], "svc": first["svc"],
+           "duration_s": first["duration_s"], "label": judge.label_of(items), "ok": ok,
+           "compound": len(res) > 1, "custom": first.get("custom"), "cleared_previous": len(prev),
+           "owner_arcmate": (first["expected_owner"] or {}).get("slug"),
+           "owner_name": (first["expected_owner"] or {}).get("name"), "injections": res}
+    return JSONResponse(out, status_code=200 if ok else max(r["status_code"] for r in res))
+
+
+@app.get("/api/chaos/history")
+def chaos_history(since: float | None = None, until: float | None = None, limit: int = 500):
+    """Durable chaos history (ts, fault, svc, params, incident_id once linked), newest first."""
+    from . import judge
+    return {"history": judge.history(db(), since, until, max(1, min(limit, 2000)))}
 
 
 @app.post("/api/chaos/clear", dependencies=JUDGE_AUTH)

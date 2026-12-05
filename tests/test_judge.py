@@ -93,3 +93,46 @@ def test_compound_custom_and_clear(client):
     assert r.json()["cleared"] == 1 and c.calls[-1][1] == "/chaos/inventory"
     r = c.post("/api/chaos/clear", headers=J)
     assert r.status_code == 200 and c.calls[-1][1] == "/chaos/all" and c.get("/api/chaos/active").json()["active"] == []
+
+
+def test_breaker_bag_and_no_repeat():
+    import random
+    from sentinel import judge
+    b = judge.RandomBreaker(random.Random(1), p_compound=0, p_custom=0)
+    picks = [b.pick()[0] for _ in range(16)]
+    assert sorted(p["fault"] for p in picks[:8]) == sorted(judge.FAULT_IDS)
+    assert sorted(p["fault"] for p in picks[8:]) == sorted(judge.FAULT_IDS)
+    assert all((a["fault"], a["svc"]) != (c["fault"], c["svc"]) for a, c in zip(picks, picks[1:]))
+    assert all(p["svc"] in judge.services_for(p["fault"]) for p in picks)
+    mixed = judge.RandomBreaker(random.Random(3), p_compound=0.3, p_custom=0.3)
+    kinds = [mixed.pick() for _ in range(40)]
+    assert any(len(k) == 2 for k in kinds) and any(k[0]["fault"] == "custom" for k in kinds)
+    for k in kinds:
+        if k[0]["fault"] == "custom":
+            assert judge.normalise(k[0])["custom"]["log_line"]
+        if len(k) == 2:
+            assert judge.target_of(k[0]["svc"], k[0]["fault"]) != judge.target_of(k[1]["svc"], k[1]["fault"])
+
+
+def test_random_endpoint_and_history(client):
+    c = client
+    assert c.post("/api/chaos/random").status_code == 401
+    seen = []
+    for _ in range(6):
+        r = c.post("/api/chaos/random", headers=J)
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert {"id", "fault", "svc", "duration_s", "label"} <= set(d) and d["label"]
+        seen.append(d)
+        # only the latest random break is live: the previous one was cleared first
+        live = c.get("/api/chaos/active").json()["active"]
+        assert {a["id"] for a in live} == set(d["ids"])
+    assert all((a["fault"], a["svc"]) != (b["fault"], b["svc"]) for a, b in zip(seen, seen[1:]))
+    assert any(m == "DELETE" for m, _, _ in c.calls)
+    import sentinel.api as api
+    inc = api.db().create_incident(f"{seen[-1]['svc']}: anomaly", "sev2", [seen[-1]["svc"]], 50)
+    h = c.get("/api/chaos/history").json()["history"]
+    assert len(h) >= 6 and all({"ts", "fault", "svc", "params", "incident_id"} <= set(x) for x in h)
+    latest = [x for x in h if x["id"] in seen[-1]["ids"] and x["svc"] == seen[-1]["svc"]]
+    assert latest and latest[0]["incident_id"] == str(inc)
+    assert c.get("/api/chaos/history", params={"since": h[0]["ts"] + 1}).json()["history"] == []
