@@ -37,6 +37,20 @@ def agent_backend() -> str:
     return os.environ.get("SENTINEL_AGENT_BACKEND", "builtin").lower()
 
 
+def failure_reason(v: dict, need: int, window_s: float, res: dict) -> str:
+    """Why verification failed. Never just echo the latest sample: it can be healthy (recovery came too late or was
+    flapping), which produced the contradictory "did not restore health: all checks healthy"."""
+    best = int(v.get("best_streak", v.get("healthy", 0)))
+    parts = [f"only {best}/{need} consecutive healthy samples within {window_s:.0f}s"]
+    if v.get("last_bad"):
+        parts.append(f"last failing check: {v['last_bad']}")
+    elif not res.get("ok"):
+        parts.append(res.get("detail", ""))
+    if res.get("ok"):
+        parts.append("latest sample healthy (recovery late or flapping)")
+    return "; ".join(p for p in parts if p)
+
+
 class Engine:
     def __init__(self, db: BrainDB | None = None, bus: Bus = BUS, executor=None, policy: dict | None = None,
                  tick_s: float = 1.0, settle_s: float | None = None):
@@ -317,6 +331,13 @@ class Engine:
     def _store_rca(self, b: IncidentBoard, rca: dict, actor: str | None = None) -> None:
         b.rca = rca
         fields = {"rca": rca}
+        for c in rca.get("causes") or []:
+            cs = c.get("svc")
+            if cs and cs != rca.get("root_cause_service") and cs not in b.services and (
+                    cs in self.topo.nodes) and any(self.topo.related(cs, s) for s in b.services):
+                b.services.append(cs)
+                fields["services"] = b.services
+                self.board.post(b.incident_id, "investigator", "scope", f"Incident scope extended to {cs} (cause)")
         root = rca.get("root_cause_service")
         if root and root not in b.services and any(self.topo.related(root, s) for s in b.services):
             # RCA found the origin downstream of the symptomatic services: extend the incident scope to it
@@ -404,8 +425,19 @@ class Engine:
         res = self.remediator.execute(aid)
         act = self.db.get_action(aid)
         if res.get("ok"):
+            batch = b.notes.setdefault("batch", [])
+            batch.append(aid)
+            if b.options and b.options[0].get("batch"):
+                # compound incident: fix every cause before judging recovery
+                nxt = b.options[0]
+                self.board.post(b.incident_id, "remediator", "next_cause",
+                                f"Also remediating {nxt.get('cause')}: {nxt['kind']} {nxt['svc']}")
+                self._set_phase(b, "remediating")
+                return
+            b.notes["batch"] = []
             b.verification = {"status": "pending", "detail": "watching recovery", "ts": time.time(), "action_id": aid,
-                              "start": time.time(), "healthy": 0, "last_sample": 0.0}
+                              "action_ids": batch, "start": time.time(), "healthy": 0, "last_sample": 0.0,
+                              "best_streak": 0, "last_bad": None}
             self._set_phase(b, "verifying", f"Verifier watching {', '.join(b.services)} for up to "
                                             f"{self.verify_window:.0f}s", "verifier")
         else:
@@ -489,33 +521,43 @@ class Engine:
         if res["newest_sample_ts"] > v.get("last_sample", 0):
             v["last_sample"] = res["newest_sample_ts"]
             v["healthy"] = v.get("healthy", 0) + 1 if res["ok"] else 0
+            v["best_streak"] = max(v.get("best_streak", 0), v["healthy"])
+            if not res["ok"]:
+                v["last_bad"] = res["detail"]
         v["detail"] = res["detail"]
         v["checks"] = res["checks"]
         aid = v["action_id"]
         act = self.db.get_action(aid)
+        ids = v.get("action_ids") or [aid]
+        acts = [self.db.get_action(i) or act for i in ids]
+        what = " + ".join(f"{a['kind']} {a['svc']}" for a in acts)
         if v["healthy"] >= self.verify_n:
             v["status"] = "success"
-            self.db.update_action(aid, status="succeeded", result={**(act.get("result") or {}),
-                                                                   "verification": {"ok": True, **res}})
-            b.tried.append({"action_id": aid, "kind": act["kind"], "svc": act["svc"], "outcome": "succeeded"})
-            self.bus.publish("action", self.db.get_action(aid))
+            for a in acts:
+                self.db.update_action(a["id"], status="succeeded", result={**(a.get("result") or {}),
+                                                                           "verification": {"ok": True, **res}})
+                b.tried.append({"action_id": a["id"], "kind": a["kind"], "svc": a["svc"], "outcome": "succeeded"})
+                self.bus.publish("action", self.db.get_action(a["id"]))
             self.board.post(b.incident_id, "verifier", "verified",
-                            f"Recovery verified after {act['kind']} {act['svc']}: {res['detail']}", res["checks"])
-            return self._resolve(b, f"resolved by {act['kind']} {act['svc']}", outcome="success")
+                            f"Recovery verified after {what}: {res['detail']}", res["checks"])
+            return self._resolve(b, f"resolved by {what}", outcome="success")
         if now - v["start"] > self.verify_window + self.verify_grace:
             v["status"] = "failed"
-            self.db.update_action(aid, status="failed", result={**(act.get("result") or {}),
-                                                                "verification": {"ok": False, **res}})
-            b.tried.append({"action_id": aid, "kind": act["kind"], "svc": act["svc"], "outcome": "failed"})
-            if self.safe.policy.get("auto_revert", True):
-                try:
-                    self.remediator.revert(aid)
-                except Exception as e:  # pragma: no cover
-                    log.warning("auto-revert failed: %s", e)
-            self.bus.publish("action", self.db.get_action(aid))
+            reason = failure_reason(v, self.verify_n, self.verify_window, res)
+            v["detail"] = reason
+            for a in acts:
+                self.db.update_action(a["id"], status="failed", result={**(a.get("result") or {}), "verification": {
+                    "ok": False, **res, "detail": reason}})
+                b.tried.append({"action_id": a["id"], "kind": a["kind"], "svc": a["svc"], "outcome": "failed"})
+                if self.safe.policy.get("auto_revert", True):
+                    try:
+                        self.remediator.revert(a["id"])
+                    except Exception as e:  # pragma: no cover
+                        log.warning("auto-revert failed: %s", e)
+                self.bus.publish("action", self.db.get_action(a["id"]))
             self.board.post(b.incident_id, "verifier", "verification_failed",
-                            f"{act['kind']} {act['svc']} did not restore health: {res['detail']} - re-diagnosing "
-                            f"with the new evidence", res["checks"])
+                            f"{what} did not restore health: {reason} - re-diagnosing with the new evidence",
+                            res["checks"])
             self._start_rediagnosis(b)
 
     def _resolve(self, b: IncidentBoard, why: str, outcome: str) -> None:
