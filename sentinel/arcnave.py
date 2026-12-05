@@ -163,37 +163,176 @@ def _profile(t: dict) -> dict:
             "template": "sentinel", "connectors": ["sentinel"]}
 
 
-def sync_teammates(fleet_list: list[dict]) -> dict:
-    """Create/update one ArcMate teammate per Sentinel fleet teammate. Returns {fleet_id: arc_id}."""
-    ids = dict(_load_ids())
-    code, r = _am("GET", "/v1/teammates")
+SYNC_FIELDS = ("name", "role", "instructions", "scope")
+
+
+def _sync_file() -> Path:
+    return _var() / "arcnave_sync.json"
+
+
+def _load_sync() -> dict:
+    try:
+        return json.loads(_sync_file().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_sync(st: dict) -> None:
+    try:
+        _var().mkdir(parents=True, exist_ok=True)
+        tmp = _sync_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, default=str))
+        tmp.replace(_sync_file())
+    except OSError:
+        pass
+
+
+def arc_state(t: dict | None) -> str:
+    """active | paused | archived | deleted for one ArcMate record from GET /v1/teammates (None = gone)."""
+    if t is None or t.get("deleted") or str(t.get("status") or "").lower() == "deleted":
+        return "deleted"
+    st = str(t.get("status") or t.get("state") or "").lower()
+    if t.get("archived") or st == "archived":
+        return "archived"
+    if t.get("paused") or st == "paused":
+        return "paused"
+    return "active"
+
+
+def _list_arcmates() -> tuple[int, dict[str, dict]]:
+    code, r = _am("GET", "/v1/teammates?all=1&archived=1")
     if code != 200 or not isinstance(r, dict):
-        return {"ok": False, "error": f"GET /v1/teammates: {code} {str(r)[:200]}", "ids": ids}
-    have = {str(t.get("id")): t for t in (r.get("teammates") or []) if isinstance(t, dict)}
+        code, r = _am("GET", "/v1/teammates")
+    if code != 200 or not isinstance(r, dict):
+        return code, {}
+    return code, {str(t.get("id")): t for t in (r.get("teammates") or []) if isinstance(t, dict)}
+
+
+def sync_teammates(fleet_list: list[dict]) -> dict:
+    """Create/update one ArcMate per Sentinel fleet teammate, respecting what people did in ArcNave:
+    - an ArcMate Sentinel created earlier that is now gone (deleted) or archived is never recreated or touched;
+    - a field the user edited in ArcNave (name, role, instructions, scope) is never overwritten: Sentinel only
+      patches a field whose current value is still the one Sentinel wrote last time (or that the API marks
+      ``user_edited``), so fleet changes flow through while user renames stick;
+    - paused ArcMates keep their profile in sync but get no incidents (see :func:`available`)."""
+    ids = dict(_load_ids())
+    st = _load_sync()
+    code, have = _list_arcmates()
+    if code != 200:
+        return {"ok": False, "error": f"GET /v1/teammates: {code}", "ids": ids}
+    results = {}
     for t in fleet_list:
         fid = str(t.get("id"))
         aid = ids.get(fid, fid)
         prof = _profile(t)
-        if aid in have:
-            code, c = _am("PATCH", f"/v1/teammates/{aid}", {k: prof[k] for k in ("name", "role", "instructions",
-                                                                                  "scope")})
-            if code not in (200, 201):
-                _log(f"PATCH /v1/teammates/{aid} -> {code} {str(c)[:300]}")
+        rec = st.get(fid) or {}
+        cur = have.get(aid)
+        state = arc_state(cur)
+        if rec.get("created") and state == "deleted":
+            results[fid] = "deleted (not recreated)"
+            rec["state"] = "deleted"
+            st[fid] = rec
+            continue
+        if cur is not None:
             ids[fid] = aid
+            rec.setdefault("created", rec.get("created") or time.time())
+            rec["state"] = state
+            if state == "archived":
+                results[fid] = "archived (left alone)"
+                st[fid] = rec
+                continue
+            written = rec.get("written") or {}
+            edited = set(cur.get("user_edited") or cur.get("edited_fields") or [])
+            patch = {}
+            for k in SYNC_FIELDS:
+                if prof[k] == cur.get(k) or k in edited:
+                    continue
+                if k in written:
+                    if cur.get(k) != written[k]:
+                        continue  # the user changed it in ArcNave: theirs wins
+                elif k == "name" and cur.get(k) not in (None, "", prof[k]):
+                    continue  # first sync after upgrade: an unexpected name is a user rename
+                elif k != "name" and written == {} and cur.get("name") != prof["name"]:
+                    continue  # renamed ArcMate, no record of what Sentinel wrote: keep the user's profile
+                patch[k] = prof[k]
+            if patch:
+                code, c = _am("PATCH", f"/v1/teammates/{aid}", patch)
+                if code not in (200, 201):
+                    _log(f"PATCH /v1/teammates/{aid} -> {code} {str(c)[:300]}")
+                    patch = {}
+            for k in SYNC_FIELDS:  # remember what Sentinel's value is now on the ArcMate
+                if k in patch or cur.get(k) == prof[k]:
+                    written[k] = prof[k]
+                elif k not in written and cur.get(k) is not None and k not in edited and cur.get("name") == prof["name"]:
+                    written[k] = cur.get(k)
+            rec["written"] = written
+            st[fid] = rec
+            results[fid] = f"{state}, patched {sorted(patch)}" if patch else state
             continue
         code, c = _am("POST", "/v1/teammates", prof | {"id": fid})
         if code in (200, 201) and isinstance(c, dict):
             got = str((c.get("teammate") or {}).get("id") or fid)
             ids[fid] = got
+            st[fid] = {"created": time.time(), "state": "active", "written": {k: prof[k] for k in SYNC_FIELDS}}
+            results[fid] = "created"
             _log(f"created ArcMate {got} ({prof['name']})")
         else:
+            results[fid] = f"create failed {code}"
             _log(f"POST /v1/teammates id={fid} -> {code} {str(c)[:300]}")
     code, c = _am("PUT", "/v1/workspace/name", {"workspace": WORKSPACE, "name": WORKSPACE_NAME})
     if code not in (200, 201):
         _log(f"PUT /v1/workspace/name -> {code} {str(c)[:200]}")
     _save_ids(ids)
-    _log(f"sync done: {len(fleet_list)} fleet teammates -> ArcMates {sorted(ids.values())}")
-    return {"ok": True, "ids": ids}
+    _save_sync(st)
+    _log(f"sync done: {results}")
+    return {"ok": True, "ids": ids, "results": results}
+
+
+# ---- availability for routing (API process): paused / archived / deleted ArcMates get no incidents
+_STATES: dict = {"ts": 0.0, "map": None}
+STATE_TTL_S = 10.0
+
+
+def arc_states(force: bool = False) -> dict[str, str] | None:
+    """{fleet_id: state} from ArcNave (cached a few seconds); None when ArcMate is unreachable."""
+    if not force and _STATES["map"] is not None and time.time() - _STATES["ts"] < STATE_TTL_S:
+        return _STATES["map"]
+    code, have = _list_arcmates()
+    if code != 200:
+        _STATES.update(ts=time.time(), map=None)
+        return None
+    ids, st = _load_ids(), _load_sync()
+    out = {}
+    for fid in set(ids) | set(st):
+        aid = ids.get(fid, fid)
+        if aid in have:
+            out[fid] = arc_state(have[aid])
+        elif (st.get(fid) or {}).get("created") or fid in ids:
+            out[fid] = "deleted"
+    _STATES.update(ts=time.time(), map=out)
+    return out
+
+
+def available(tid: int | str) -> bool:
+    m = arc_states()
+    if m is None:
+        return True  # ArcMate down: routing must keep working (the builtin backend takes over)
+    return m.get(str(tid), "active") == "active"
+
+
+def _availability_loop(fleet, stop: threading.Event | None = None, every_s: float = 15.0) -> None:
+    last = None
+    while not (stop and stop.is_set()):
+        try:
+            m = arc_states(force=True)
+            if m is not None and m != last:
+                moved = fleet.handoff_unavailable()
+                if moved:
+                    _log(f"handed off incidents from unavailable ArcMates: {moved}")
+                last = m
+        except Exception as e:
+            _log(f"availability check error: {e}")
+        (stop or threading.Event()).wait(every_s)
 
 
 def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.0) -> None:
@@ -259,6 +398,7 @@ STEP = {  # timeline kind -> (step, title template); None = not mirrored
     "report": ("resolved", "Incident report"),
     "reporting": ("resolved", "Incident closed"),
     "consult": ("consult", "Consult requested"),
+    "unowned": ("detected", "Unowned incident"),
     "consult_reply": ("consult", "Consult reply"),
 }
 
@@ -336,7 +476,10 @@ class Mirror:
                 self.stats["last_error"] = str(e)[:300]
 
     def _send(self, tid, ev: dict) -> None:
-        code, r = self.post_fn(arc_id(tid), to_event(ev))
+        if tid == UNOWNED:
+            code, r = post_unowned(to_event(ev), self.post_fn)
+        else:
+            code, r = self.post_fn(arc_id(tid), to_event(ev))
         if code in (200, 201, 202):
             self.stats["posted"] += 1
         else:
@@ -422,7 +565,7 @@ class Mirror:
                                            "body": body}))
             return out
         if owner is None:
-            return []
+            owner = UNOWNED  # no available ArcMate: the card goes to the Overview, marked unowned
         if kind == "rca":
             # the RCA is re-posted as it is refined; only post when it changes
             sig = text[:300]
@@ -477,7 +620,7 @@ class Mirror:
             del self.pending[i]
             owner, _ = self._assign(i)
             if owner is None:
-                continue
+                owner = UNOWNED
             inc = self._incident(i)
             hs = p["helpers"]
             n = len(hs)
@@ -665,6 +808,26 @@ def to_event(ev: dict) -> dict:
     return {k: v for k, v in out.items() if v is not None}
 
 
+UNOWNED = "unowned"
+
+
+def post_unowned(ev: dict, post_fn=None) -> tuple[int, Any]:
+    """An incident no available ArcMate owns: post it on the ArcNave Overview (workspace feed). Falls back to the
+    first active ArcMate's chat with ``data.unowned = true`` when the workspace feed endpoint is not there."""
+    ev = dict(ev, data=dict(ev.get("data") or {}, unowned=True))
+    if not str(ev.get("title") or "").lower().startswith("unowned"):
+        ev["title"] = ("Unowned: " + str(ev.get("title") or ""))[:200]
+    code, r = _am("POST", "/v1/workspace/events", ev | {"workspace": WORKSPACE}, timeout=8)
+    if code not in (404, 405, 501):
+        return code, r
+    m = arc_states() or {}
+    ids = _load_ids()
+    for fid in sorted(m, key=lambda x: (not str(x).isdigit(), int(x) if str(x).isdigit() else 0, x)):
+        if m[fid] == "active":
+            return (post_fn or post_event)(ids.get(fid, fid), ev)
+    return code, r
+
+
 def post_event(aid: str, ev: dict) -> tuple[int, Any]:
     """POST one chat event to the ArcMate teammate (arc-harness arc/teammates-ui: POST /v1/teammates/{id}/events)."""
     return _am("POST", f"/v1/teammates/{aid}/events", ev, timeout=8)
@@ -685,6 +848,10 @@ def install(db, fleet=None) -> Mirror | None:
             hooks.append(MIRROR.on_timeline)
         if fleet is not None and hasattr(fleet, "activity_hooks"):
             fleet.activity_hooks.append(MIRROR.on_activity)
+        if fleet is not None and hasattr(fleet, "availability_fn"):
+            fleet.availability_fn = available
+            threading.Thread(target=_availability_loop, args=(fleet,), name="arcnave-availability",
+                             daemon=True).start()
     return MIRROR
 
 
