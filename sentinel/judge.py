@@ -307,6 +307,11 @@ class Injections:
     def get(self, iid: str) -> dict | None:
         return self.items.get(iid)
 
+    def clear_id(self, iid: str) -> None:
+        with self._lock:
+            if iid in self.items:
+                self.items[iid]["cleared"] = True
+
     def clear(self, svc: str | None = None) -> int:
         n = 0
         with self._lock:
@@ -401,9 +406,18 @@ _HIST_DDL = ("CREATE TABLE IF NOT EXISTS chaos_history(id TEXT PRIMARY KEY, ts R
              "duration_s REAL, params_json TEXT, source TEXT, ok INTEGER, incident_id TEXT)")
 
 
+def _ensure_hist(db) -> None:
+    db.x(_HIST_DDL)
+    for col in ("resolved_ts", "cleared_ts"):
+        try:
+            db.x(f"ALTER TABLE chaos_history ADD COLUMN {col} REAL")
+        except Exception:
+            pass  # already there
+
+
 def history_add(db, it: dict, source: str) -> None:
     import json
-    db.x(_HIST_DDL)
+    _ensure_hist(db)
     db.x("INSERT OR REPLACE INTO chaos_history(id, ts, fault, svc, duration_s, params_json, source, ok, incident_id) "
          "VALUES(?,?,?,?,?,?,?,?,?)", (it["id"], it["started_at"], it["fault"], it["service"], it["duration_s"],
                                        json.dumps(it.get("custom") or {}), source, 1 if it.get("ok") else 0, None))
@@ -413,7 +427,7 @@ def history(db, since: float | None = None, until: float | None = None, limit: i
     """Chaos history, newest first; incident_id is linked lazily to the first incident on that service opened
     within 10 minutes after the injection."""
     import json
-    db.x(_HIST_DDL)
+    _ensure_hist(db)
     rows = db.q("SELECT * FROM chaos_history WHERE ts>=? AND ts<=? ORDER BY ts DESC LIMIT ?",
                 (since or 0, until or 1e12, limit))
     incs = None
@@ -429,5 +443,54 @@ def history(db, since: float | None = None, until: float | None = None, limit: i
                 iid = min(m, key=lambda i: i["opened_ts"])["id"]
                 r["incident_id"] = str(iid)
                 db.x("UPDATE chaos_history SET incident_id=? WHERE id=?", (str(iid), r["id"]))
+        if r["incident_id"] is not None:
+            r["incident_id"] = str(r["incident_id"])
         r["label"] = label_of([{"svc": r["svc"], "fault": r["fault"]}])
     return rows
+
+
+def mark_cleared(db, svc: str | None = None, hid: str | None = None) -> None:
+    """Manual clear: history rows on ``svc`` (or all, or one id) stop counting as active."""
+    _ensure_hist(db)
+    now = time.time()
+    if hid:
+        db.x("UPDATE chaos_history SET cleared_ts=? WHERE id=? AND cleared_ts IS NULL", (now, hid))
+    elif svc in (None, "all"):
+        db.x("UPDATE chaos_history SET cleared_ts=? WHERE cleared_ts IS NULL", (now,))
+    else:
+        db.x("UPDATE chaos_history SET cleared_ts=? WHERE svc=? AND cleared_ts IS NULL", (now, svc))
+
+
+def to_resolve(db) -> list[dict]:
+    """History rows whose linked incident has resolved but the fault was not cleared yet."""
+    rows = history(db, limit=2000)  # also links incident ids
+    out = []
+    for r in rows:
+        if r.get("resolved_ts") or r.get("cleared_ts") or not r.get("incident_id") or not r["ok"]:
+            continue
+        inc = db.get_incident(int(r["incident_id"])) if str(r["incident_id"]).isdigit() else \
+            db.get_incident(r["incident_id"])
+        if inc and inc.get("status") in ("resolved", "closed"):
+            out.append(r)
+    return out
+
+
+def mark_resolved(db, hid: str) -> None:
+    now = time.time()
+    db.x("UPDATE chaos_history SET resolved_ts=?, cleared_ts=COALESCE(cleared_ts, ?) WHERE id=?", (now, now, hid))
+
+
+def active(db, now: float | None = None) -> list[dict]:
+    """Unresolved, still-active injections (durable): not resolved, not cleared, not expired."""
+    now = now or time.time()
+    out = []
+    for r in history(db, limit=2000):
+        if r.get("resolved_ts") or r.get("cleared_ts") or not r["ok"]:
+            continue
+        persists = (fault(r["fault"]) or {}).get("persists", False)
+        if not persists and r["ts"] + (r.get("duration_s") or 0) <= now:
+            continue
+        out.append({"id": r["id"], "fault": r["fault"], "svc": r["svc"], "label": r["label"],
+                    "incident_id": r["incident_id"], "ts": r["ts"],
+                    "expires_at": None if persists else r["ts"] + (r.get("duration_s") or 0)})
+    return sorted(out, key=lambda i: i["ts"])  # oldest first

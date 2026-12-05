@@ -46,7 +46,13 @@ async def lifespan(app: FastAPI):
         print(f"[api] arcnave mirror not installed: {e}", flush=True)
     if os.environ.get("SENTINEL_ENGINE", "1") != "0":
         eng.start()
+    stop = asyncio.Event()
+    rec = asyncio.create_task(_reconcile_loop(stop)) if os.environ.get("SENTINEL_CHAOS_AUTOCLEAR", "1") != "0" \
+        else None
     yield
+    stop.set()
+    if rec:
+        rec.cancel()
     if os.environ.get("SENTINEL_ENGINE", "1") != "0":
         eng.stop()
 
@@ -437,12 +443,52 @@ def chaos_catalog():
     return judge.catalog(_fleet_or_none())
 
 
+async def chaos_reconcile() -> int:
+    """Auto-clear: an injection whose linked incident resolved gets its fault stopped and resolved_ts set."""
+    from . import judge
+    n = 0
+    try:
+        rows = judge.to_resolve(db())
+    except Exception:
+        return 0
+    for r in rows:
+        try:
+            await _chaos_call("DELETE", f"/chaos/{r['svc']}")
+        except httpx.HTTPError:
+            continue  # chaos service down: retry on the next pass
+        judge.mark_resolved(db(), r["id"])
+        judge.INJECTIONS.clear_id(r["id"])
+        try:
+            engine().safe.record("chaos", "api", f"auto-cleared {r['fault']} on {r['svc']} "
+                                 f"(INC-{r['incident_id']} resolved)", svc=r["svc"])
+        except Exception:
+            pass
+        n += 1
+    return n
+
+
+async def _reconcile_loop(stop: asyncio.Event, every_s: float = 5.0) -> None:
+    while not stop.is_set():
+        await chaos_reconcile()
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=every_s)
+        except asyncio.TimeoutError:
+            pass
+
+
 @app.get("/api/chaos/active")
 async def chaos_active():
-    """UI shape: injections made through this API that are still live (ids map to the chaos service's faults)."""
+    """Unresolved, still-active injections for the Break badge: {count, items:[{id, fault, svc, label,
+    incident_id, ts}]}; ``active`` keeps the older shape for the panel."""
     from . import judge
-    return {"active": [{k: i[k] for k in ("id", "service", "fault", "expires_at", "owner_arcmate", "owner_name",
-                                          "started_at", "custom")} for i in judge.INJECTIONS.active()]}
+    await chaos_reconcile()
+    items = judge.active(db())
+    mem = {i["id"]: i for i in judge.INJECTIONS.active()}
+    legacy = [{"id": it["id"], "service": it["svc"], "fault": it["fault"], "expires_at": it["expires_at"],
+               "owner_arcmate": (mem.get(it["id"]) or {}).get("owner_arcmate"),
+               "owner_name": (mem.get(it["id"]) or {}).get("owner_name"), "started_at": it["ts"],
+               "custom": (mem.get(it["id"]) or {}).get("custom")} for it in items]
+    return {"count": len(items), "items": items, "active": legacy}
 
 
 @app.get("/api/chaos")
@@ -495,6 +541,7 @@ async def chaos_random():
         except httpx.HTTPError as e:
             raise HTTPException(502, f"chaos service unavailable: {e}")
         judge.INJECTIONS.clear(svc)
+        judge.mark_cleared(db(), svc)
     busy = {i["service"] for i in judge.INJECTIONS.active()}
     items = judge.BREAKER.pick(busy)
     res = await _inject_many(items, source="random")
@@ -533,6 +580,7 @@ async def chaos_clear(body: dict | None = Body(None)):
     except httpx.HTTPError as e:
         raise HTTPException(502, f"chaos service unavailable: {e}")
     n = judge.INJECTIONS.clear(svc)
+    judge.mark_cleared(db(), svc)
     return JSONResponse({"ok": 200 <= code < 300, "cleared": n, "service": svc or "all",
                          "detail": res.get("detail")}, status_code=code)
 
@@ -547,6 +595,7 @@ async def chaos_delete(svc: str):
     except httpx.HTTPError as e:
         raise HTTPException(502, f"chaos service unavailable: {e}")
     judge.INJECTIONS.clear(svc)
+    judge.mark_cleared(db(), svc)
     try:
         engine().safe.record("chaos", "api", f"cleared chaos on {svc}", svc=None if svc == "all" else svc)
     except Exception:
