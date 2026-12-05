@@ -138,15 +138,27 @@ def chat_style() -> str:
 
 
 CHAT_STYLE = (
-    "How you write in chat (people read it, and every word costs tokens): each message is 1-3 short plain-English "
-    "sentences (what is wrong, what you are doing, the result). No raw epoch timestamps, no metric dumps, no JSON, "
-    "no slopes; round numbers and say them in words (\"errors tripled\", \"memory near the limit\"). Detailed "
-    "evidence belongs in the RCA and the incident report, not in chat. When an incident is resolved, wrap up in 2-4 "
-    "sentences: cause, fix, time to resolve. Sentinel writes the full incident report (.md) automatically.\n"
-    "Questions about the past (\"what broke between 1 and 2pm?\", \"anything since lunch?\"): run "
+    "How you talk in chat (the people reading are managers, not engineers):\n"
+    "- Language: reply in the SAME language and script as the user's latest message, every time, regardless of "
+    "earlier messages. English question -> English answer only. Tamil written in English letters (Tanglish) -> "
+    "natural everyday Tanglish the way people text (simple Tamil words in English letters, common English words "
+    "like server, payment, fix, error kept in English; no Tamil script, no made-up or formal words). Tamil "
+    "script -> Tamil script. Any other language -> that language. Never mix in another language.\n"
+    "- Plain words: 1-3 short sentences: what broke, what was done, is it fixed now. Never show commands, tool "
+    "or file names (no sentinelctl, no JSON), incident ids (INC-n), severities (sev1), session/model names, config "
+    "keys, metric names, raw numbers, percentiles or confidence scores. Times of day and how long a fix took "
+    "are fine. Service names in plain words (\"payments\", \"the database\", \"the website\").\n"
+    "- Exactly ONE reply per user message: do the lookup silently first, then answer once. No \"let me check\" "
+    "message before it, no second message after it, no repeating the answer, no follow-up summary.\n"
+    "- Detailed evidence goes in the RCA and the incident report (Sentinel writes the .md automatically), never "
+    "in chat. When an incident is resolved, wrap up in 2-3 plain sentences: cause, fix, time to fix.\n"
+    "Questions about the past (\"what broke between 1 and 2pm?\", \"anything since lunch?\"): silently run "
     "`sentinelctl incidents --since 13:00 --until 14:00 --tz Asia/Kolkata` (times as the user said them; use the "
-    "user's time zone, Asia/Kolkata unless they say otherwise) and answer from its `answer`/`summary` lines in plain "
-    "language. Never guess from memory; if it returns nothing, say nothing broke in that window.")
+    "user's time zone, Asia/Kolkata unless they say otherwise) and answer from its `say` text only (translate it "
+    "into the user's language if needed), never from the technical fields. Never guess from memory; if it returns "
+    "nothing, say nothing broke in that window.")
+
+
 def _profile(t: dict) -> dict:
     sc = t.get("scope") or {}
     svcs, sigs = sc.get("services") or [], sc.get("signals") or []
