@@ -47,7 +47,7 @@ export function AskSentinel() {
             )}
           </div>
         ))}
-        {busy && <div className="msg bot muted">Thinking…</div>}
+        {busy && <div className="msg bot muted thinking">Thinking…</div>}
         <div ref={end} />
       </div>
       <div>

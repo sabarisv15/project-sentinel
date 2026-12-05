@@ -23,7 +23,12 @@ function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => void; dis
   const [busy, setBusy] = useState(false);
   const pending = needsApproval(a);
   const plan = (a.params as any)?.rollback_plan;
-  const params = Object.entries(a.params ?? {}).filter(([k]) => k !== "rollback_plan" && k !== "dry_run");
+  const P = (a.params ?? {}) as any;
+  const META = new Set(["rollback_plan", "dry_run", "rationale", "proposer", "runbook", "reasons", "blast_radius", "evidence", "pre_state", "reason"]);
+  const params = Object.entries(P).filter(([k, v]) => !META.has(k) && (typeof v !== "object" || v === null));
+  const checks: string[] = Array.isArray(P.dry_run?.checks) ? P.dry_run.checks : [];
+  const reasons: string[] = Array.isArray(P.reasons) ? P.reasons : [];
+  const blast: string[] = Array.isArray(P.blast_radius) ? P.blast_radius : [];
   const act = async (approve: boolean) => {
     let reason = "";
     if (!approve) {
@@ -49,11 +54,19 @@ function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => void; dis
           <RiskBadge risk={a.risk} />
           <StateBadge state={a.status} />
         </div>
+        {P.rationale && <div className="sub" style={{ color: "#cbd5e1" }}>{String(P.rationale)}</div>}
         <div className="sub">
-          {plan ? `Rollback plan: ${plan}. ` : ""}
+          {plan ? `Rollback plan: ${plan} ` : ""}
           {a.approved_by ? `Approved by ${a.approved_by}. ` : ""}
           {detail}
         </div>
+        {(reasons.length > 0 || blast.length > 0 || checks.length > 0) && (
+          <div className="sub">
+            {reasons.length > 0 && <>Policy: {reasons.join("; ")}. </>}
+            {blast.length > 0 && <>Blast radius: {blast.join(", ")}. </>}
+            {checks.length > 0 && <>Dry run{P.dry_run?.ok === false ? " FAILED" : " ok"}: {checks.join("; ")}.</>}
+          </div>
+        )}
       </div>
       {pending && (
         <div style={{ display: "flex", gap: 8 }}>
@@ -66,14 +79,33 @@ function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => void; dis
   );
 }
 
+function Collapsible<T>({ items, limit, render }: { items: T[]; limit: number; render: (x: T, k: number) => JSX.Element }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? items : items.slice(0, limit);
+  return (
+    <>
+      {shown.map(render)}
+      {items.length > limit && (
+        <li style={{ display: "block", listStyle: "none" }}>
+          <button type="button" className="btn sm ghost" onClick={() => setAll(!all)} aria-expanded={all}>
+            {all ? "Show fewer" : `Show all ${items.length}`}
+          </button>
+        </li>
+      )}
+    </>
+  );
+}
+
 export function IncidentDetail({ id }: { id: string }) {
   const { eventTick, refreshAll, overview, toast } = useApp();
+  const [showCorr, setShowCorr] = useState(false);
   const { data, refresh, error } = usePoll<Detail | null>(() => api.incident(id), 2500, [id]);
   useEffect(() => { refresh(); }, [eventTick, refresh]);
   if (error && !data) return <div className="panel empty">Could not load incident {id}: {error}</div>;
   if (!data) return <div className="panel empty">Loading incident…</div>;
   const i = data;
   const rca = i.rca;
+  const nCorr = i.timeline.filter((t) => t.kind === "correlated").length;
   const kill = overview?.killswitch ?? false;
   const onDone = () => { refresh(); refreshAll(); };
   const getReport = async () => {
@@ -91,7 +123,7 @@ export function IncidentDetail({ id }: { id: string }) {
             <StateBadge state={i.status} />
             {i.phase && isActive(i.status) && <StateBadge state={i.phase} />}
             <span className="prio">P{Math.round(i.priority_score)}</span>
-            <span className="muted mono">{i.id}</span>
+            <span className="muted mono">{/^\d+$/.test(i.id) ? `INC-${i.id}` : i.id}</span>
           </div>
           <h2 id="inc-title">{i.title}</h2>
           <div className="muted">
@@ -142,9 +174,9 @@ export function IncidentDetail({ id }: { id: string }) {
         <div className="section">
           <h3>Correlated alerts ({rca.correlated_alerts.length})</h3>
           <ul className="ev">
-            {rca.correlated_alerts.map((a, k) => (
+            <Collapsible items={rca.correlated_alerts} limit={6} render={(a, k) => (
               <li key={k}><span className="k metric">{a.svc || "alert"}</span><code>{a.text}{a.ts ? ` @ ${fmtTime(a.ts)}` : ""}</code></li>
-            ))}
+            )} />
           </ul>
         </div>
       )}
@@ -178,15 +210,22 @@ export function IncidentDetail({ id }: { id: string }) {
       </div>
 
       <div className="section">
-        <h3>Timeline</h3>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+          <h3 style={{ margin: 0 }}>Agent timeline</h3>
+          {nCorr > 0 && (
+            <button type="button" className="btn sm ghost" onClick={() => setShowCorr(!showCorr)} aria-pressed={showCorr}>
+              {showCorr ? "Hide" : "Show"} {nCorr} correlation entries
+            </button>
+          )}
+        </div>
         <ol className="timeline">
-          {i.timeline.map((t, k) => (
+          <Collapsible items={showCorr ? i.timeline : i.timeline.filter((t) => t.kind !== "correlated")} limit={400} render={(t, k) => (
             <li key={k} className={`k-${t.kind}`}>
               <span className="when">{fmtTime(t.ts)}</span>
               <span className="actor">{t.actor}</span>
               <span>{t.text}</span>
             </li>
-          ))}
+          )} />
           {!i.timeline.length && <li>No timeline entries yet.</li>}
         </ol>
       </div>

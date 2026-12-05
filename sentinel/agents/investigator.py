@@ -123,7 +123,8 @@ def build_context(db: BrainDB | str, incident_id: int, now: float | None = None,
             st = _series_stats(db, s, m, start, end)
             if st:
                 metrics.setdefault(s, {})[m] = st
-    logs_raw = db.logs_between(start - 30, end, min_level="WARN", limit=400)
+    # only logs around this incident: older lines (e.g. from a previous, already-fixed fault) would mislead RCA
+    logs_raw = db.logs_between(inc["opened_ts"] - 15, end, min_level="WARN", limit=400)
     seen: dict[tuple[str, str], dict] = {}
     for lg in reversed(logs_raw):  # oldest first
         key = (lg["svc"], _template(lg["msg"]))
@@ -149,7 +150,8 @@ def build_context(db: BrainDB | str, incident_id: int, now: float | None = None,
     logs.sort(key=lambda e: e["ts"])
     for i, e in enumerate(logs, 1):
         e["ref"] = f"L{i}"
-    events = [e for e in db.events_between(start - 600, end) if e["kind"] not in ("chaos", "audit", "anomaly")]
+    events = [e for e in db.events_between(start - 600, end) if e["kind"] not in ("chaos", "audit", "anomaly")
+              and (e["kind"] in ("deploy", "action") or e["ts"] >= inc["opened_ts"] - 20)]
     events = [{"ref": f"E{i}", "ts": round(e["ts"], 2), "svc": e["svc"], "kind": e["kind"],
                "detail": sanitize(e["detail"], 160)} for i, e in enumerate(events[-30:], 1)]
     ctx = {
@@ -189,6 +191,21 @@ def _excess(ctx: dict, svc: str, name: str) -> float:
     return max(0.0, max(st.get("max", 0), st.get("now", 0)) - st.get("baseline", 0))
 
 
+def _recent_deploys(ctx: dict, svc: str, horizon_s: float = 180) -> list[str]:
+    """Deploys of ``svc`` shortly before/during the incident that were not already undone by a rollback."""
+    opened = (ctx.get("incident") or {}).get("opened_ts") or 0
+    evs = ctx.get("events", [])
+    out = []
+    for e in evs:
+        if e["svc"] != svc or e["kind"] != "deploy" or e["ts"] < opened - horizon_s:
+            continue
+        undone = any(x["svc"] == svc and x["ts"] >= e["ts"] - 5 and "rollback" in x["detail"].lower()
+                     and x["kind"] in ("action", "audit") for x in evs)
+        if not undone:
+            out.append(e["detail"])
+    return out
+
+
 def signals(ctx: dict, topo=TOPOLOGY) -> dict:
     """Deterministic per-service features (also given to the LLM as pre-computed facts)."""
     out = {}
@@ -223,7 +240,7 @@ def signals(ctx: dict, topo=TOPOLOGY) -> dict:
             "rss_growth_mb": round(max(0.0, rss.get("max", 0) - rss.get("baseline", 0)), 1) if rss else 0.0,
             "rss_slope_mb_s": rss.get("slope_per_s", 0.0) if rss else 0.0,
             "pool_util_max": _m(ctx, s, "pool_util").get("max"),
-            "deploy_events": [e["detail"] for e in ctx.get("events", []) if e["svc"] == s and e["kind"] == "deploy"],
+            "deploy_events": _recent_deploys(ctx, s),
             "deploy": ctx.get("deploy", {}).get(s, {}),
             "timeouts_calling": timeouts,
             "upstream_errors_from": upstream_err,
