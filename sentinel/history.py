@@ -135,27 +135,19 @@ def digest(db, inc: dict, tz: tzinfo) -> dict:
             "fix": _fix_text(acts), "summary": line}
 
 
-def chaos_in(since: float, until: float, tz: tzinfo) -> list[dict]:
-    try:
-        from . import judge
-    except Exception:
-        return []
-    items: list[dict] = []
-    hist = getattr(judge, "history", None)
-    try:
-        items = list(hist(since=since, until=until)) if callable(hist) else list(judge.INJECTIONS.items.values())
-    except TypeError:
-        items = list(hist()) if callable(hist) else []
-    except Exception:
-        items = []
+def chaos_in(db, since: float, until: float, tz: tzinfo) -> list[dict]:
+    """Chaos tests active in the window, from the durable chaos_history table (sentinel.judge.history)."""
+    from . import judge
     out = []
-    for i in items:
-        st = float(i.get("started_at") or i.get("ts") or 0)
-        end = i.get("cleared_at") or i.get("expires_at") or time.time()
-        if st <= until and float(end) >= since:
-            out.append({"at": clock(st, tz, True), "service": i.get("service") or i.get("svc"), "fault": i.get("fault"),
-                        "summary": f"{clock(st, tz)}: chaos test injected {FAULT_TEXT.get(i.get('fault') or '', i.get('fault'))}"
-                                   f" into {i.get('service') or i.get('svc')}."})
+    for r in reversed(judge.history(db, since - 3600, until, 500)):  # oldest first; 1 h look-back for long faults
+        st, dur = float(r.get("ts") or 0), float(r.get("duration_s") or 0)
+        if not r.get("ok") or st > until or (dur and st + dur < since) or (not dur and st < since):
+            continue
+        what = FAULT_TEXT.get(r.get("fault") or "", str(r.get("fault") or "a fault").replace("_", " "))
+        inc = f" (it became INC-{r['incident_id']})" if r.get("incident_id") else ""
+        out.append({"at": clock(st, tz, True), "service": r.get("svc"), "fault": r.get("fault"),
+                    "label": r.get("label"), "incident_id": r.get("incident_id"), "source": r.get("source"),
+                    "summary": f"{clock(st, tz)}: chaos test injected {what} into {r.get('svc')}{inc}."})
     return out
 
 
@@ -174,7 +166,7 @@ def window(db, since: Any = "-1h", until: Any = "now", tz_name: str | None = Non
             if i["opened_ts"] <= t1 and (i.get("closed_ts") or time.time()) >= t0]
     rows.sort(key=lambda i: i["opened_ts"])
     incs = [digest(db, i, tz) for i in rows[:limit]]
-    chaos = chaos_in(t0, t1, tz)
+    chaos = chaos_in(db, t0, t1, tz)
     head = (f"{len(incs)} incident(s) between {clock(t0, tz, True)} and {clock(t1, tz, True)} "
             f"({getattr(tz, 'key', None) or tz_name or default_tz()})" + (f", {len(chaos)} chaos test(s)." if chaos else "."))
     return {"window": {"since": clock(t0, tz, True), "until": clock(t1, tz, True),

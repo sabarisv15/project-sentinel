@@ -126,3 +126,17 @@ def test_card_scrubs_epochs(monkeypatch):
     body, _ = arcnave.summarise("payments deployed 3.0.8 (deploy_ts 1796499151.18) and health dropped. "
                                 "error_rate=0.66 deploy_ts=1796499151.18")
     assert "1796499151" not in body and "deploy ts" not in body and "error rate 0.66" in body
+
+
+def test_window_includes_chaos_history(tmp_path, monkeypatch):
+    from sentinel import judge
+    db = BrainDB(str(tmp_path / "c.db"))
+    a, _, _ = _seed(db)
+    judge.history_add(db, {"id": "inj-1", "started_at": _at(13, 9), "fault": "memory_leak", "service": "payments",
+                           "duration_s": 120, "ok": True}, "judge")
+    judge.history_add(db, {"id": "inj-2", "started_at": _at(9, 0), "fault": "crash", "service": "gateway",
+                           "duration_s": 60, "ok": True}, "judge")
+    w = h.window(db, _at(13, 0), _at(14, 0), "Asia/Kolkata")
+    assert [c["fault"] for c in w["chaos"]] == ["memory_leak"]
+    assert "13:09" in w["chaos"][0]["summary"] and f"INC-{a}" in w["chaos"][0]["summary"]
+    assert "1 chaos test" in w["answer"]
