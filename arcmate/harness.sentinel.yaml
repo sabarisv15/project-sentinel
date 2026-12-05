@@ -25,11 +25,13 @@ sandbox:
   auto_allow_deletes: false
   fail_closed: true
   network: true
-  web_domains: ["*"]
+  # the sandbox's only network destination: Sentinel's agent gateway (allowlisted sentinelctl endpoints)
+  web_domains: ["127.0.0.1:8010"]
+  proxy_domains: ["127.0.0.1:8010"]
 
 browser:
   python: ""
-  allowed_domains: ["*"]
+  allowed_domains: []
 
 budget:
   max_steps: 0

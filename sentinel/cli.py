@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """sentinelctl: the only interface ArcMate (or a human on-call) uses to touch Sentinel.
 
 Every command is a thin HTTP call to the Sentinel API. Nothing here executes infrastructure actions directly:
@@ -33,8 +34,14 @@ import urllib.request
 ACTIONS = ["restart", "scale", "rollback", "isolate", "unisolate", "clear_cache"]
 
 
+# Inside ArcMate's bubblewrap sandbox the only network path is the allowlist proxy, which reaches only Sentinel's agent
+# gateway (sentinel/agents/arcmate_backend.py, :8010) -- never the full API, the services or the chaos injector.
+IN_SANDBOX = os.path.isdir("/run/arcnave-proxy")
+
+
 def _base() -> str:
-    return os.environ.get("SENTINEL_API_URL", "http://127.0.0.1:8000").rstrip("/")
+    default = "http://127.0.0.1:%s" % os.environ.get("SENTINEL_AGENT_GATEWAY_PORT", "8010") if IN_SANDBOX else "http://127.0.0.1:8000"
+    return os.environ.get("SENTINEL_API_URL", default).rstrip("/")
 
 
 def _req(method: str, path: str, params: dict | None = None, body: dict | None = None, timeout: float = 30.0):
@@ -49,8 +56,13 @@ def _req(method: str, path: str, params: dict | None = None, body: dict | None =
     tok = os.environ.get("SENTINEL_API_TOKEN")
     if tok:
         req.add_header("authorization", f"Bearer {tok}")
-    # never route localhost API calls through an egress proxy
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # outside the sandbox never route localhost API calls through an egress proxy; inside it the proxy is the only way out
+    # (explicit handler: the sandbox's NO_PROXY lists 127.0.0.1, which would make urllib bypass the proxy)
+    px = os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY") or "http://127.0.0.1:3128"
+    if IN_SANDBOX:
+        for k in ("no_proxy", "NO_PROXY"):
+            os.environ.pop(k, None)  # urllib consults no_proxy even for explicit proxies
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": px} if IN_SANDBOX else {}))
     try:
         with opener.open(req, timeout=timeout) as r:
             raw = r.read().decode() or "null"
