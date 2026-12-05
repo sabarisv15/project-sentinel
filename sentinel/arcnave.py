@@ -360,7 +360,7 @@ class Mirror:
             if kind == "detected":
                 body = f"{text}\n\nSeverity {inc.get('severity', '?')}, services {', '.join(inc.get('services') or [])}."
             out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: {title.lower()}",
-                                       "body": body[:4000]}))
+                                       "body": body}))
         out.extend(self._approval_cards(int(iid), owner, base))
         return out
 
@@ -403,13 +403,77 @@ class Mirror:
             return []  # quiet sweeps stay out of the chat
         self.last_insight[str(tid)] = now
         return [(tid, {"kind": "insight", "step": "insight", "title": "Proactive check",
-                       "body": str(a.get("text") or "")[:2000], "severity": a.get("severity"),
+                       "body": str(a.get("text") or ""), "severity": a.get("severity"),
                        "source": "sentinel", "ts": a.get("ts") or now})]
 
 
 _KIND = {"detected": "detected", "assigned": "info", "investigating": "investigating", "finding": "finding",
          "rca": "root_cause", "action": "action", "verified": "verified", "failed": "error", "resolved": "resolved",
          "consult": "info", "insight": "info", "approval": "approval"}
+
+
+_METRIC = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{2,40})\s*=\s*(-?\d+(?:\.\d+)?%?)(?!\w|\.\d)")
+SUMMARY_MAX = 360
+
+
+def _cut(s: str, n: int) -> str:
+    """Shorten to <= n chars at a clause/word boundary, ending with an ellipsis."""
+    if len(s) <= n:
+        return s
+    w = s[:n]
+    for sep in (". ", "; ", ", ", " "):
+        i = w.rfind(sep)
+        if i > n // 2:
+            w = w[:i + (1 if sep == ". " else 0)]
+            break
+    return w.rstrip(" ,;:=-") + "…"
+
+
+def summarise(text: str, max_sentences: int = 3, max_len: int = SUMMARY_MAX) -> tuple[str, bool]:
+    """Card text: 1-3 complete sentences (raw key=value helper dumps skipped) plus a 'Key metrics' line.
+    Returns (summary, shortened); when shortened the full text belongs in data.full."""
+    full = (text or "").strip()
+    if not full:
+        return "", False
+    head = re.split(r"\n\s*(?:Evidence|Details|Raw|Helper[^\n]*):\s*\n", full, maxsplit=1)[0]
+    prose = re.sub(r"\s+", " ", head.replace("**", "")).strip()
+    sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", prose) if x.strip()]
+    raw = lambda x: x.count("=") >= 2 or len(_METRIC.findall(x)) >= 3  # noqa: E731
+    keep = []
+    for x in sents:
+        if not raw(x):
+            keep.append(x)
+            continue
+        m = _METRIC.search(x)  # keep a prose lead-in ("Errors rose after the deploy: own_error_excess=...")
+        lead = x[:m.start()].rstrip(" ,;:=-(") if m else ""
+        if len(lead.split()) >= 4:
+            keep.append(lead + ".")
+    out: list[str] = []
+    for x in keep:
+        if len(out) >= max_sentences or (out and len(" ".join(out + [x])) > max_len):
+            break
+        out.append(x)
+    summary = " ".join(out)
+    if len(summary) > max_len:
+        summary = _cut(summary, max_len)
+    elif summary and summary[-1] not in ".!?…)\"'`":  # source itself stopped mid-sentence
+        summary = summary.rstrip(" ,;:=-") + "…"
+    metrics, seen = [], set()
+    for k, v in _METRIC.findall(full):
+        if k.lower() not in seen and not k.isdigit():
+            seen.add(k.lower())
+            metrics.append(f"{k.replace('_', ' ')} {v}")
+        if len(metrics) >= 4:
+            break
+    if metrics:
+        summary = (summary + "\n\n" if summary else "") + "Key metrics: " + ", ".join(metrics)
+    elif not summary:
+        summary = _cut(prose, max_len)
+    shortened = re.sub(r"\s+", " ", full) != re.sub(r"\s+", " ", summary)
+    if shortened and out and not summary.split("\n\n")[0].endswith("…") and len(out) < len(sents):
+        first, *rest = summary.split("\n\n", 1)
+        summary = first + " …" + ("\n\n" + rest[0] if rest else "")
+    return summary, shortened
 
 
 def to_event(ev: dict) -> dict:
@@ -422,18 +486,21 @@ def to_event(ev: dict) -> dict:
     sev = sev or ("warning" if ev.get("severity") == "warn" else "info")
     iid = ev.get("incident_id")
     title = str(ev.get("title") or kind)[:200]
-    body = str(ev.get("body") or "")[:19000]
+    full = str(ev.get("full") or ev.get("body") or "")[:19000]
+    body, shortened = (full, False) if kind == "approval" else summarise(full)
     out = {"kind": kind, "title": title, "body": body, "severity": sev, "source": "sentinel",
            "status": {"open": "open", "investigating": "investigating", "mitigating": "mitigated",
                       "resolved": "resolved"}.get(str(ev.get("status") or ""), str(ev.get("status") or "")) or None,
            "data": {k: ev[k] for k in ("step", "incident_title", "severity") if ev.get(k) is not None}}
+    if shortened:
+        out["data"]["full"] = full  # "Open details" / "Show more" in the ArcNave card
     if iid is not None:
         out["incident_id"] = f"INC-{iid}"
         out["link"] = ev.get("link") or f"/ops/#/incidents/{iid}"
     import hashlib
     out["dedupe_key"] = ev.get("dedupe_key") or (
-        f"INC-{iid}-{kind}-" + hashlib.sha1((title + body).encode()).hexdigest()[:12] if iid is not None
-        else f"{kind}-" + hashlib.sha1((title + body).encode()).hexdigest()[:12])
+        f"INC-{iid}-{kind}-" + hashlib.sha1((title + full).encode()).hexdigest()[:12] if iid is not None
+        else f"{kind}-" + hashlib.sha1((title + full).encode()).hexdigest()[:12])
     if kind == "approval":
         aid = ev.get("action_id")
         acts = {a["label"]: a["url"] for a in ev.get("actions") or []}
