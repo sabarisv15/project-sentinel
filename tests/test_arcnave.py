@@ -127,3 +127,24 @@ def test_card_summary_complete_sentences():
     assert only["body"].startswith("Key metrics:") and only["data"]["full"]
     short = arcnave.to_event({"step": "finding", "body": "All good.", "incident_id": 1})
     assert short["body"] == "All good." and "full" not in short["data"]
+
+
+def test_resync_requires_admin(monkeypatch, var):
+    c = _client(monkeypatch, var)
+    assert c.post("/api/arcnave/resync").status_code == 401
+
+
+def test_sync_logs_failed_create(monkeypatch, capsys, var):
+    calls = []
+
+    def fake(method, path, body=None, timeout=10.0):
+        calls.append((method, path))
+        if method == "GET":
+            return 200, {"teammates": []}
+        if method == "POST":
+            return 400, {"error": "name: give the teammate a name"}
+        return 200, {}
+    monkeypatch.setattr(arcnave, "_am", fake)
+    res = arcnave.sync_teammates([{"id": 1, "name": "Payments On-call", "scope": {"services": ["payments"]}}])
+    out = capsys.readouterr().out
+    assert res["ok"] and "POST /v1/teammates id=1 -> 400" in out and "sync done" in out
