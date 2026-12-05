@@ -19,6 +19,7 @@ class Group:
     anomalies: list[dict] = field(default_factory=list)
     incident_id: int | None = None
     closed: bool = False
+    roots: list[str] = field(default_factory=list)  # services with their own independent root signal (e.g. deploy)
 
     def active_anomalies(self) -> list[dict]:
         recovered = {(a["svc"], a["metric"]) for a in self.anomalies if a["kind"] == "recovered"}
@@ -89,13 +90,41 @@ class Correlator:
         ad = a.to_dict() if isinstance(a, Anomaly) else dict(a)
         ts = ad.get("ts") or time.time()
         svc = ad["svc"]
+        independent = bool(ad.get("independent_root"))
         best: Group | None = None
-        for g in self.open_groups():
-            if ts - g.last_ts > self.window_s:
-                continue
-            if any(self.topo.related(svc, s) for s in g.services):
-                if best is None or g.last_ts > best.last_ts:
-                    best = g
+        live = [g for g in self.open_groups() if ts - g.last_ts <= self.window_s]
+        own = [g for g in live if svc in g.roots or (g.services and g.services[0] == svc)]
+        if own:  # this service already has its own incident: its symptoms belong there
+            best = max(own, key=lambda g: g.last_ts)
+            if independent and svc not in best.roots:
+                best.roots.append(svc)
+        elif not independent:
+            for g in live:
+                # symptoms propagate UPSTREAM: a group rooted at R only explains anomalies on R's callers
+                if g.roots and not any(svc == r or svc in self.topo.upstream(r) for r in g.roots):
+                    continue
+                if any(self.topo.related(svc, s) for s in g.services):
+                    if best is None or g.last_ts > best.last_ts:
+                        best = g
+        if best is None and independent:
+            # svc can be the origin of a live group when everything in it is svc or upstream of svc (a cascade it
+            # caused): adopt that group and mark svc as its root
+            for g in live:
+                if svc in g.services or any(self.topo.related(svc, s) for s in g.services):
+                    if all(s == svc or s in self.topo.upstream(svc) for s in g.services):
+                        if best is None or g.last_ts > best.last_ts:
+                            best = g
+            if best is not None:
+                best.roots.append(svc)
+        # independent root signal (deploy/version change on svc) not explained by another group's root: new incident
+        if best is None and independent:
+            for g in live:
+                if svc in g.services and svc not in g.roots:
+                    g.services.remove(svc)  # it was folded in as "impacted"; it is a root of its own
+            g = Group(self._next, ts, ts, [svc], [ad], roots=[svc])
+            self._next += 1
+            self.groups[g.key] = g
+            return g, True
         if best is not None:
             best.anomalies.append(ad)
             best.last_ts = max(best.last_ts, ts)

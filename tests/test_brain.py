@@ -738,3 +738,59 @@ def test_compound_second_fault_found_after_pool_drains(db):
     rca = investigate(build_context(db, iid, now=end), use_llm=False)
     assert rca["root_cause_service"] == "payments", rca
     assert rca["fault"] in ("latency", "dependency_timeout"), rca
+
+
+# ------------------------------------------------------------------ compound: independent roots -> separate incidents
+def test_compound_bad_deploy_gateway_and_pool_dbproxy_two_incidents(db, clock):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sentinel.bus import Bus
+    from sentinel.engine import Engine
+    from sentinel.synth import TOPOLOGY as TP, apply_fault, normal
+    ex = HealingExecutor({"fault": None, "target": None, "fixes": set()})
+    pol = load_policy()
+    pol["verification"] = {"grace_s": 0, "window_s": 20, "healthy_samples": 3, "max_attempts": 3}
+    eng = Engine(db=db, bus=Bus(), executor=ex, policy=pol, settle_s=2)
+    rnd = random.Random(9)
+    t = clock["now"]
+
+    def tick(faults, ft):
+        m = {s: normal(s, rnd) for s in TP.nodes}
+        logs: list = []
+        for f, tgt in faults:
+            apply_fault(f, tgt, ft, m, logs, rnd, t)
+        db.add_metrics([(t, s, k, float(v)) for s, vals in m.items() for k, v in vals.items()])
+        for lts, svc, level, msg, extra in logs:
+            db.add_log(svc, level, msg, {"msg": msg, **extra}, ts=lts)
+
+    for _ in range(60):
+        tick([], 0)
+        t += 2
+        clock["now"] = t
+    eng.tick(t)
+    fstart = t
+    db.add_event("gateway", "deploy", "2.1.0->2.1.1", ts=t)
+    for _ in range(25):
+        t += 2
+        clock["now"] = t
+        tick([("db_pool_exhaustion", "dbproxy"), ("bad_deploy", "gateway")], t - fstart)
+        eng.tick(t)
+        eng.pool.shutdown(wait=True)
+        eng.pool = ThreadPoolExecutor(max_workers=2)
+    incs = db.list_incidents()
+    assert len(incs) == 2, [(i["title"], i["services"]) for i in incs]
+    first = {}
+    for i in incs:  # the first RCA of each incident
+        e = [e for e in db.timeline(i["id"]) if e["kind"] == "rca"][0]
+        first[i["id"]] = e["text"]
+    by_root = {("gateway" if "bad_deploy on gateway" in t else "dbproxy" if "db_pool_exhaustion on dbproxy" in t
+                else t): iid for iid, t in first.items()}
+    assert set(by_root) == {"gateway", "dbproxy"}, first
+    gw = db.get_incident(by_root["gateway"])
+    dbi = db.get_incident(by_root["dbproxy"])
+    assert "gateway" not in dbi["services"], dbi["services"]
+    assert gw["services"][0] == "gateway"
+    # each incident remediates its own root: no duplicate dbproxy action from the gateway incident
+    assert all(a["svc"] != "dbproxy" for a in db.list_actions(gw["id"])), db.list_actions(gw["id"])
+    assert any(a["svc"] == "dbproxy" for a in db.list_actions(dbi["id"]))
+    assert any(a["svc"] == "gateway" and a["kind"] == "rollback" for a in db.list_actions(gw["id"]))
