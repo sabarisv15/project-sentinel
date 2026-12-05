@@ -343,7 +343,8 @@ def diagnostics() -> dict:
             "bwrap": shutil.which("bwrap"), "api_url": API, "api_reachable": api_ok,
             "gateway_port": GW_PORT, "gateway_reachable": gw_ok, "home": os.environ.get("ARCMATE_HOME") or
             str(VAR / "arcmate"), "uid": os.getuid() if hasattr(os, "getuid") else None,
-            "last_error": LAST_ERROR or None, "backend_log": _LOG[-50:],
+            "last_error": LAST_ERROR or None, "selftest": _read_selftest(),
+            "serve_log": _tail(VAR / "run" / "arcmate.out", 30).splitlines(), "backend_log": _LOG[-50:],
             "arcmate_log": _tail(VAR / "arcmate.log", 50).splitlines()}
 
 
@@ -549,8 +550,10 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
                 timeline(incident_id, f"ArcMate gave no RCA within {int(time.time() - t0)}s; falling back to builtin agents",
                          kind="fallback")
             else:
-                timeline(incident_id, "ArcMate finished without submitting an RCA; falling back to builtin agents",
-                         kind="fallback")
+                why = _redact(str(res.get("final") or "no final reply"))[:400]
+                log(f"incident {incident_id}: ArcMate session {sid} ended without an RCA: {why}", error=True)
+                timeline(incident_id, f"ArcMate finished without submitting an RCA ({why}); falling back to builtin "
+                                      f"agents", kind="fallback")
             return None
         acts = _incident_actions(incident_id, t0)
         timeline(incident_id, f"ArcMate RCA ready after {time.time() - t0:.0f}s: {rca.get('fault')} on "
@@ -607,10 +610,56 @@ def chat_status(session: str = CHAT_SESSION) -> dict:
 
 
 # --------------------------------------------------------------------------------------------- standalone
+SELFTEST: dict = {}
+
+
+def _write_selftest() -> None:
+    try:
+        VAR.mkdir(parents=True, exist_ok=True)
+        (VAR / "arcmate-selftest.json").write_text(json.dumps(SELFTEST))
+    except OSError:
+        pass
+
+
+def _read_selftest() -> dict | None:
+    try:
+        return json.loads((VAR / "arcmate-selftest.json").read_text())
+    except (OSError, ValueError):
+        return SELFTEST or None
+
+
+def selftest(timeout_s: float = 90.0) -> dict:
+    """One tiny model call through ArcMate at boot so a bad key / unreachable model is loud in the logs."""
+    t0 = time.time()
+    try:
+        end = t0 + 60
+        while not healthy() and time.time() < end:
+            time.sleep(1)
+        sid = f"selftest-{int(t0)}"
+        _am("POST", "/v1/sessions", {"id": sid, "model": MODEL})
+        code, r = _am("POST", f"/v1/sessions/{sid}/messages", {"text": "Self-test: reply with exactly OK. Do not use "
+                                                                    "any tools.", "wait": True, "timeout_s": timeout_s},
+                      timeout=timeout_s + 15)
+        replies = [m.get("text") or "" for m in (r.get("replies") or [])] if isinstance(r, dict) else []
+        text = (replies[-1] if replies else str(r))[:300]
+        ok = code == 200 and "[error]" not in text and bool(text.strip())
+        SELFTEST.update({"ok": ok, "ts": time.time(), "elapsed_s": round(time.time() - t0, 1), "reply": _redact(text)})
+        _write_selftest()
+        log(f"self-test {'OK' if ok else 'FAILED'} in {time.time() - t0:.1f}s (model {MODEL}): {_redact(text)[:200]}",
+            error=not ok)
+    except Exception as e:
+        SELFTEST.update({"ok": False, "ts": time.time(), "reply": str(e)[:300]})
+        _write_selftest()
+        log(f"self-test FAILED: {e}", error=True)
+    return SELFTEST
+
+
 def serve() -> None:
     """Gateway + supervised ArcMate in one process (for the Docker supervisor / make dev)."""
     if not start_gateway():
         log("gateway already running elsewhere")
+    if os.environ.get("SENTINEL_ARCMATE_SELFTEST", "1") != "0":
+        threading.Thread(target=selftest, name="arcmate-selftest", daemon=True).start()
     while True:
         if not healthy():
             start_arcmate()
