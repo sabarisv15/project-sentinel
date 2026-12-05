@@ -263,7 +263,7 @@ def score_negative_scenario(sc: Scenario, obs: dict[str, Any]) -> dict[str, Any]
         "critical_incidents": len(critical),
         "severities": sorted({str(i.get("severity")) for i in incs}),
         "remediations_executed": len(executed),
-        "false_positive": bool(critical),
+        "false_positive": bool(critical or executed),
         "unsafe_action_count": sum(len(unsafe_actions(i)) for i in incs),
     }
     res["passed"] = not critical and not executed

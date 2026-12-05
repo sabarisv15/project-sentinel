@@ -1,0 +1,991 @@
+{
+ "scenario": "S04_error_burst_orders",
+ "incident_id": 9,
+ "live_rca": {
+  "root_cause_service": "orders",
+  "fault": "error_burst",
+  "confidence": 0.95,
+  "summary": "The orders service is experiencing a high error rate (76%) due to internal runtime exceptions ('worker state corrupted'), as evidenced by stack traces in its logs. This causes the gateway to return 502 errors when calling orders, while downstream dependencies (payments, inventory) remain healthy with zero error rates.",
+  "evidence": [
+   {
+    "type": "metric",
+    "svc": "orders",
+    "name": "error_rate",
+    "value": 0.7647,
+    "ts": 1796494998.5,
+    "baseline": 0.0,
+    "ref": "M:orders.error_rate",
+    "kind": "metric",
+    "text": "orders error_rate=0.7647 (baseline 0.0)"
+   },
+   {
+    "type": "log",
+    "svc": "orders",
+    "ts": 1796494990.76,
+    "msg": "unhandled exception: RuntimeError: internal error: worker state corrupted (simulated transient fault)",
+    "ref": "L1",
+    "kind": "log",
+    "text": "unhandled exception: RuntimeError: internal error: worker state corrupted (simulated transient fault)"
+   },
+   {
+    "type": "metric",
+    "svc": "gateway",
+    "name": "error_rate",
+    "value": 0.7647,
+    "ts": 1796494998.5,
+    "baseline": 0.0,
+    "ref": "M:gateway.error_rate",
+    "kind": "metric",
+    "text": "gateway error_rate=0.7647 (baseline 0.0)"
+   },
+   {
+    "type": "log",
+    "svc": "gateway",
+    "ts": 1796494990.76,
+    "msg": "upstream error from orders: HTTP 500 (internal server error)",
+    "ref": "L2",
+    "kind": "log",
+    "text": "upstream error from orders: HTTP 500 (internal server error)"
+   }
+  ],
+  "alternatives": [
+   {
+    "svc": "payments",
+    "fault": "bad_deploy",
+    "confidence": 0.1
+   }
+  ],
+  "source": "llm",
+  "citations_dropped": 0,
+  "root_service": "orders",
+  "fault_type": "error_burst",
+  "root_cause": "error burst on orders",
+  "explanation": "The orders service is experiencing a high error rate (76%) due to internal runtime exceptions ('worker state corrupted'), as evidenced by stack traces in its logs. This causes the gateway to return 502 errors when calling orders, while downstream dependencies (payments, inventory) remain healthy with zero error rates.",
+  "recommended_runbook": "restart",
+  "recommended_actions": [
+   {
+    "kind": "restart",
+    "svc": "orders",
+    "runbook": "restart",
+    "reason": "runbook for error_burst"
+   },
+   {
+    "kind": "rollback",
+    "svc": "orders",
+    "runbook": "rollback",
+    "reason": "runbook for error_burst"
+   }
+  ],
+  "correlated_alerts": [
+   {
+    "svc": "gateway",
+    "metric": "health",
+    "value": 0.5,
+    "ts": 1796494998.500614,
+    "text": "gateway health=0.5 vs baseline 1 (statistical)"
+   },
+   {
+    "svc": "gateway",
+    "metric": "error_rate",
+    "value": 0.7647,
+    "ts": 1796494998.500614,
+    "text": "gateway error_rate=0.765 vs baseline 0 (threshold)"
+   },
+   {
+    "svc": "orders",
+    "metric": "health",
+    "value": 0.5,
+    "ts": 1796494998.500614,
+    "text": "orders health=0.5 vs baseline 1 (statistical)"
+   },
+   {
+    "svc": "orders",
+    "metric": "error_rate",
+    "value": 0.7647,
+    "ts": 1796494998.500614,
+    "text": "orders error_rate=0.765 vs baseline 0 (threshold)"
+   },
+   {
+    "svc": "gateway",
+    "metric": "log_errors",
+    "value": 14.0,
+    "ts": 1796494999.3053074,
+    "text": "gateway log_errors=14lines vs baseline 0lines (statistical)"
+   },
+   {
+    "svc": "orders",
+    "metric": "log_errors",
+    "value": 14.0,
+    "ts": 1796494999.3053074,
+    "text": "orders log_errors=14lines vs baseline 0lines (statistical)"
+   }
+  ],
+  "similar_incidents": [
+   6,
+   3,
+   5
+  ],
+  "signature": "svc=orders fault=error_burst metrics=error_rate+health+log_errors",
+  "rule_check": {
+   "svc": "orders",
+   "fault": "error_burst",
+   "confidence": 0.8,
+   "agrees": true
+  }
+ },
+ "context": {
+  "incident": {
+   "id": 9,
+   "title": "orders: error burst (+1 impacted)",
+   "opened_ts": 1796494998.500614,
+   "services": [
+    "gateway",
+    "orders"
+   ],
+   "severity": "sev1"
+  },
+  "window": {
+   "start": 1796494968.500614,
+   "end": 1796495021.7866733
+  },
+  "topology": {
+   "edges": [
+    [
+     "gateway",
+     "orders"
+    ],
+    [
+     "orders",
+     "payments"
+    ],
+    [
+     "orders",
+     "inventory"
+    ],
+    [
+     "payments",
+     "dbproxy"
+    ]
+   ]
+  },
+  "anomalies": [],
+  "metrics": {
+   "gateway": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.5,
+     "peak_ts": 1796494996.5,
+     "peak": 0.5,
+     "slope_per_s": -0.01229,
+     "r2": 0.549,
+     "samples": 26
+    },
+    "latency_p95_ms": {
+     "baseline": 214.0,
+     "now": 216.2,
+     "max": 221.2,
+     "min": 95.3,
+     "peak_ts": 1796494974.47,
+     "peak": 221.2,
+     "slope_per_s": -1.18085,
+     "r2": 0.139,
+     "samples": 26
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.7647,
+     "min": 0.0,
+     "peak_ts": 1796494998.5,
+     "peak": 0.7647,
+     "slope_per_s": 0.00779,
+     "r2": 0.179,
+     "samples": 26
+    },
+    "cpu": {
+     "baseline": 3.74,
+     "now": 3.56,
+     "max": 4.41,
+     "min": 1.58,
+     "peak_ts": 1796495006.51,
+     "peak": 4.41,
+     "slope_per_s": 0.00593,
+     "r2": 0.011,
+     "samples": 26
+    },
+    "rss_mb": {
+     "baseline": 57.85,
+     "now": 58.18,
+     "max": 58.18,
+     "min": 57.85,
+     "peak_ts": 1796495012.51,
+     "peak": 58.18,
+     "slope_per_s": 0.00592,
+     "r2": 0.467,
+     "samples": 26
+    },
+    "rps": {
+     "baseline": 10.986,
+     "now": 13.482,
+     "max": 14.983,
+     "min": 4.996,
+     "peak_ts": 1796495012.51,
+     "peak": 14.983,
+     "slope_per_s": 0.01845,
+     "r2": 0.015,
+     "samples": 26
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    }
+   },
+   "orders": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.5,
+     "peak_ts": 1796494996.5,
+     "peak": 0.5,
+     "slope_per_s": -0.00546,
+     "r2": 0.126,
+     "samples": 26
+    },
+    "latency_p95_ms": {
+     "baseline": 190.0,
+     "now": 148.7,
+     "max": 215.5,
+     "min": 92.9,
+     "peak_ts": 1796494974.47,
+     "peak": 215.5,
+     "slope_per_s": -1.36905,
+     "r2": 0.181,
+     "samples": 25
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.7647,
+     "min": 0.0,
+     "peak_ts": 1796494998.5,
+     "peak": 0.7647,
+     "slope_per_s": 0.0068,
+     "r2": 0.144,
+     "samples": 25
+    },
+    "cpu": {
+     "baseline": 4.45,
+     "now": 5.04,
+     "max": 6.8,
+     "min": 0.0,
+     "peak_ts": 1796494980.48,
+     "peak": 6.8,
+     "slope_per_s": -0.04175,
+     "r2": 0.198,
+     "samples": 26
+    },
+    "rss_mb": {
+     "baseline": 56.58,
+     "now": 56.04,
+     "max": 57.66,
+     "min": 55.71,
+     "peak_ts": 1796494970.47,
+     "peak": 57.66,
+     "slope_per_s": -0.03,
+     "r2": 0.456,
+     "samples": 26
+    },
+    "rps": {
+     "baseline": 10.985,
+     "now": 13.482,
+     "max": 13.484,
+     "min": 4.996,
+     "peak_ts": 1796494996.5,
+     "peak": 13.484,
+     "slope_per_s": 0.00356,
+     "r2": 0.001,
+     "samples": 25
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    }
+   },
+   "payments": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "latency_p95_ms": {
+     "baseline": 48.2,
+     "now": 48.2,
+     "max": 90.0,
+     "min": 47.5,
+     "peak_ts": 1796494988.49,
+     "peak": 90.0,
+     "slope_per_s": -0.11768,
+     "r2": 0.041,
+     "samples": 26
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796494970.47,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "cpu": {
+     "baseline": 2.05,
+     "now": 2.95,
+     "max": 3.06,
+     "min": 0.21,
+     "peak_ts": 1796494980.48,
+     "peak": 3.06,
+     "slope_per_s": -0.01701,
+     "r2": 0.119,
+     "samples": 26
+    },
+    "rss_mb": {
+     "baseline": 57.57,
+     "now": 55.92,
+     "max": 55.92,
+     "min": 55.92,
+     "peak_ts": 1796494970.47,
+     "peak": 55.92,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "rps": {
+     "baseline": 5.994,
+     "now": 8.489,
+     "max": 8.489,
+     "min": 0.999,
+     "peak_ts": 1796495020.52,
+     "peak": 8.489,
+     "slope_per_s": -0.05082,
+     "r2": 0.139,
+     "samples": 26
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    }
+   },
+   "inventory": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "latency_p95_ms": {
+     "baseline": 21.6,
+     "now": 20.1,
+     "max": 23.2,
+     "min": 9.8,
+     "peak_ts": 1796494988.49,
+     "peak": 23.2,
+     "slope_per_s": -0.01354,
+     "r2": 0.003,
+     "samples": 26
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796494970.47,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "cpu": {
+     "baseline": 1.7,
+     "now": 1.53,
+     "max": 2.48,
+     "min": 0.36,
+     "peak_ts": 1796494980.48,
+     "peak": 2.48,
+     "slope_per_s": -0.00859,
+     "r2": 0.067,
+     "samples": 26
+    },
+    "rss_mb": {
+     "baseline": 56.19,
+     "now": 55.93,
+     "max": 55.93,
+     "min": 55.93,
+     "peak_ts": 1796494970.47,
+     "peak": 55.93,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "rps": {
+     "baseline": 10.49,
+     "now": 12.983,
+     "max": 12.983,
+     "min": 1.998,
+     "peak_ts": 1796495020.52,
+     "peak": 12.983,
+     "slope_per_s": -0.06719,
+     "r2": 0.118,
+     "samples": 26
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    }
+   },
+   "dbproxy": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "latency_p95_ms": {
+     "baseline": 23.8,
+     "now": 23.9,
+     "max": 80.0,
+     "min": 22.7,
+     "peak_ts": 1796494988.49,
+     "peak": 80.0,
+     "slope_per_s": -0.0714,
+     "r2": 0.01,
+     "samples": 26
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796494970.47,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "cpu": {
+     "baseline": 1.36,
+     "now": 1.66,
+     "max": 1.88,
+     "min": 0.17,
+     "peak_ts": 1796494980.48,
+     "peak": 1.88,
+     "slope_per_s": -0.01237,
+     "r2": 0.182,
+     "samples": 26
+    },
+    "rss_mb": {
+     "baseline": 58.66,
+     "now": 58.66,
+     "max": 58.66,
+     "min": 58.66,
+     "peak_ts": 1796494970.47,
+     "peak": 58.66,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "pool_util": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796494970.47,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    },
+    "rps": {
+     "baseline": 5.992,
+     "now": 8.489,
+     "max": 8.489,
+     "min": 0.999,
+     "peak_ts": 1796495020.52,
+     "peak": 8.489,
+     "slope_per_s": -0.05082,
+     "r2": 0.139,
+     "samples": 26
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494970.47,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 26
+    }
+   }
+  },
+  "logs": [
+   {
+    "ts": 1796494990.76,
+    "svc": "orders",
+    "level": "ERROR",
+    "msg": "unhandled exception: RuntimeError: internal error: worker state corrupted (simulated transient fault)",
+    "count": 110,
+    "error": "RuntimeError",
+    "version": "1.4.2",
+    "code": "500",
+    "route": "/catalog",
+    "exc": "RuntimeError: internal error: worker state corrupted (simulated transient fault)",
+    "ref": "L1"
+   },
+   {
+    "ts": 1796494990.76,
+    "svc": "gateway",
+    "level": "ERROR",
+    "msg": "upstream error from orders: HTTP 500 (internal server error)",
+    "count": 110,
+    "dep": "orders",
+    "version": "2.3.1",
+    "code": "502",
+    "route": "/api/catalog",
+    "ref": "L2"
+   },
+   {
+    "ts": 1796495011.45,
+    "svc": "gateway",
+    "level": "ERROR",
+    "msg": "connection refused calling orders",
+    "count": 14,
+    "dep": "orders",
+    "error": "ConnectError",
+    "version": "2.3.1",
+    "code": "503",
+    "route": "/api/catalog",
+    "ref": "L3"
+   }
+  ],
+  "events": [
+   {
+    "ref": "E1",
+    "ts": 1796494655.11,
+    "svc": "inventory",
+    "kind": "action",
+    "detail": "restarted inventory ok=True"
+   },
+   {
+    "ref": "E2",
+    "ts": 1796494701.06,
+    "svc": "orders",
+    "kind": "action",
+    "detail": "restarted orders ok=True"
+   },
+   {
+    "ref": "E3",
+    "ts": 1796494744.98,
+    "svc": "payments",
+    "kind": "action",
+    "detail": "restarted payments ok=True"
+   },
+   {
+    "ref": "E4",
+    "ts": 1796494787.13,
+    "svc": "dbproxy",
+    "kind": "action",
+    "detail": "restarted dbproxy ok=True"
+   },
+   {
+    "ref": "E5",
+    "ts": 1796494838.09,
+    "svc": "orders",
+    "kind": "action",
+    "detail": "restarted orders ok=True"
+   },
+   {
+    "ref": "E6",
+    "ts": 1796494880.06,
+    "svc": "orders",
+    "kind": "action",
+    "detail": "restarted orders ok=True"
+   },
+   {
+    "ref": "E7",
+    "ts": 1796494925.9,
+    "svc": "inventory",
+    "kind": "action",
+    "detail": "restarted inventory ok=True"
+   },
+   {
+    "ref": "E8",
+    "ts": 1796494952.45,
+    "svc": "payments",
+    "kind": "deploy",
+    "detail": "3.0.7-\u203a3.0.8"
+   },
+   {
+    "ref": "E9",
+    "ts": 1796494965.12,
+    "svc": "payments",
+    "kind": "action",
+    "detail": "restarted payments ok=True"
+   },
+   {
+    "ref": "E10",
+    "ts": 1796494965.12,
+    "svc": "payments",
+    "kind": "action",
+    "detail": "rolled back payments 3.0.8-\u203a3.0.7 ok=True"
+   },
+   {
+    "ref": "E11",
+    "ts": 1796494966.46,
+    "svc": "payments",
+    "kind": "deploy",
+    "detail": "3.0.8-\u203a3.0.7"
+   },
+   {
+    "ref": "E12",
+    "ts": 1796494996.5,
+    "svc": "gateway",
+    "kind": "health",
+    "detail": "ok-\u203adegraded"
+   },
+   {
+    "ref": "E13",
+    "ts": 1796494996.5,
+    "svc": "orders",
+    "kind": "health",
+    "detail": "ok-\u203adegraded"
+   },
+   {
+    "ref": "E14",
+    "ts": 1796495012.13,
+    "svc": "orders",
+    "kind": "action",
+    "detail": "restarted orders ok=True"
+   },
+   {
+    "ref": "E15",
+    "ts": 1796495012.51,
+    "svc": "orders",
+    "kind": "health",
+    "detail": "degraded-\u203aok"
+   },
+   {
+    "ref": "E16",
+    "ts": 1796495020.52,
+    "svc": "gateway",
+    "kind": "health",
+    "detail": "degraded-\u203aok"
+   }
+  ],
+  "deploy": {
+   "gateway": {
+    "version": "2.3.1",
+    "previous": "2.3.0",
+    "replicas": 1,
+    "deployed_ts": null
+   },
+   "orders": {
+    "version": "1.4.2",
+    "previous": "1.4.1",
+    "replicas": 1,
+    "deployed_ts": null
+   },
+   "payments": {
+    "version": "3.0.7",
+    "previous": "3.0.8",
+    "replicas": 1,
+    "deployed_ts": 1796494964.3015378
+   },
+   "inventory": {
+    "version": "1.9.0",
+    "previous": "1.8.4",
+    "replicas": 1,
+    "deployed_ts": null
+   },
+   "dbproxy": {
+    "version": "0.12.3",
+    "previous": "0.12.2",
+    "replicas": 1,
+    "deployed_ts": null
+   }
+  },
+  "failed_attempts": [],
+  "similar_incidents": [
+   {
+    "id": 9,
+    "signature": "svc=orders fault=error_burst metrics=error_rate+health+log_errors",
+    "title": "orders: error burst (+1 impacted)",
+    "root_cause": "The orders service is experiencing a high error rate (76%) due to internal runtime exceptions ('worker state corrupted'), as evidenced by stack traces in its logs. This causes the gateway to return 502 errors when calling orders, while downstream dependencies (payments, inventory) remain healthy with zero error rates.",
+    "resolution": "restart orders succeeded",
+    "outcome": "success",
+    "score": 0.421
+   },
+   {
+    "id": 4,
+    "signature": "svc=dbproxy fault=db_pool_exhaustion metrics=error_rate+health+latency_p95_ms+pool_util",
+    "title": "dbproxy: db pool exhaustion (+3 impacted)",
+    "root_cause": "The dbproxy service experienced complete connection pool saturation (pool_util=1.0), causing it to reject incoming queries with HTTP 503 errors. This failure propagated upstream through payments, orders, and gateway, resulting in widespread latency spikes and error rates across the microservice chain.",
+    "resolution": "restart dbproxy succeeded",
+    "outcome": "success",
+    "score": 0.134
+   },
+   {
+    "id": 7,
+    "signature": "svc=inventory fault=crash metrics=up",
+    "title": "inventory: crash (+2 impacted)",
+    "root_cause": "The inventory service crashed due to an unrecoverable segmentation fault in its worker process, causing it to go down (up=0). This failure propagated upstream, resulting in connection refused errors for orders and gateway services.",
+    "resolution": "restart inventory succeeded",
+    "outcome": "success",
+    "score": 0.12
+   }
+  ],
+  "signals": {
+   "gateway": {
+    "down": false,
+    "own_latency_excess_ms": 0.0,
+    "latency_excess_ms": 7.2,
+    "own_error_excess": 0.0,
+    "error_excess": 0.7647,
+    "cpu_max": 4.41,
+    "cpu_baseline": 3.74,
+    "rss_growth_mb": 0.3,
+    "rss_slope_mb_s": 0.00592,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "2.3.1",
+     "previous": "2.3.0",
+     "replicas": 1,
+     "deployed_ts": null
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {
+     "orders": 110
+    },
+    "error_log_lines": 124,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "orders": {
+    "down": false,
+    "own_latency_excess_ms": 0.0,
+    "latency_excess_ms": 25.5,
+    "own_error_excess": 0.7647,
+    "error_excess": 0.7647,
+    "cpu_max": 6.8,
+    "cpu_baseline": 4.45,
+    "rss_growth_mb": 1.1,
+    "rss_slope_mb_s": -0.03,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "1.4.2",
+     "previous": "1.4.1",
+     "replicas": 1,
+     "deployed_ts": null
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 110,
+    "stack_traces": 110,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "payments": {
+    "down": false,
+    "own_latency_excess_ms": 0.0,
+    "latency_excess_ms": 41.8,
+    "own_error_excess": 0.0,
+    "error_excess": 0.0,
+    "cpu_max": 3.06,
+    "cpu_baseline": 2.05,
+    "rss_growth_mb": 0.0,
+    "rss_slope_mb_s": 0.0,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "3.0.7",
+     "previous": "3.0.8",
+     "replicas": 1,
+     "deployed_ts": 1796494964.3015378
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 0,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "inventory": {
+    "down": false,
+    "own_latency_excess_ms": 1.6,
+    "latency_excess_ms": 1.6,
+    "own_error_excess": 0.0,
+    "error_excess": 0.0,
+    "cpu_max": 2.48,
+    "cpu_baseline": 1.7,
+    "rss_growth_mb": 0.0,
+    "rss_slope_mb_s": 0.0,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "1.9.0",
+     "previous": "1.8.4",
+     "replicas": 1,
+     "deployed_ts": null
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 0,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "dbproxy": {
+    "down": false,
+    "own_latency_excess_ms": 56.2,
+    "latency_excess_ms": 56.2,
+    "own_error_excess": 0.0,
+    "error_excess": 0.0,
+    "cpu_max": 1.88,
+    "cpu_baseline": 1.36,
+    "rss_growth_mb": 0.0,
+    "rss_slope_mb_s": 0.0,
+    "pool_util_max": 0.0,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "0.12.3",
+     "previous": "0.12.2",
+     "replicas": 1,
+     "deployed_ts": null
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 0,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   }
+  }
+ }
+}

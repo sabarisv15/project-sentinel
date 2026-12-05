@@ -1,0 +1,1005 @@
+{
+ "scenario": "S06_bad_deploy_payments",
+ "incident_id": 8,
+ "live_rca": {
+  "root_cause_service": "payments",
+  "fault": "bad_deploy",
+  "confidence": 0.95,
+  "summary": "The payments service experienced a surge in errors (78.6%) and degraded health immediately following a deployment from version 3.0.7 to 3.0.8. The new version introduced a bug causing 'TypeError: NoneType object is not subscriptable' on the /charge endpoint, which propagated upstream to orders and gateway as HTTP 500/502 errors.",
+  "evidence": [
+   {
+    "type": "event",
+    "svc": "payments",
+    "name": "deploy",
+    "msg": "3.0.7-\u203a3.0.8",
+    "ts": 1796494952.45,
+    "ref": "E8",
+    "kind": "event",
+    "text": "payments deploy: 3.0.7-\u203a3.0.8"
+   },
+   {
+    "type": "log",
+    "svc": "payments",
+    "ts": 1796494952.44,
+    "msg": "unhandled exception: TypeError: 'NoneType' object is not subscriptable",
+    "ref": "L3",
+    "kind": "log",
+    "text": "unhandled exception: TypeError: 'NoneType' object is not subscriptable"
+   },
+   {
+    "type": "metric",
+    "svc": "payments",
+    "name": "error_rate",
+    "value": 0.7857,
+    "ts": 1796494956.46,
+    "baseline": 0.0,
+    "ref": "M:payments.error_rate",
+    "kind": "metric",
+    "text": "payments error_rate=0.7857 (baseline 0.0)"
+   },
+   {
+    "type": "metric",
+    "svc": "payments",
+    "name": "health",
+    "value": 0.5,
+    "ts": 1796494954.46,
+    "baseline": 1.0,
+    "ref": "M:payments.health",
+    "kind": "metric",
+    "text": "payments health=0.5 (baseline 1.0)"
+   }
+  ],
+  "alternatives": [
+   {
+    "svc": "dbproxy",
+    "fault": "dependency_timeout",
+    "confidence": 0.05
+   }
+  ],
+  "source": "llm",
+  "citations_dropped": 0,
+  "root_service": "payments",
+  "fault_type": "bad_deploy",
+  "root_cause": "bad deploy on payments",
+  "explanation": "The payments service experienced a surge in errors (78.6%) and degraded health immediately following a deployment from version 3.0.7 to 3.0.8. The new version introduced a bug causing 'TypeError: NoneType object is not subscriptable' on the /charge endpoint, which propagated upstream to orders and gateway as HTTP 500/502 errors.",
+  "recommended_runbook": "rollback",
+  "recommended_actions": [
+   {
+    "kind": "rollback",
+    "svc": "payments",
+    "runbook": "rollback",
+    "reason": "runbook for bad_deploy"
+   },
+   {
+    "kind": "restart",
+    "svc": "payments",
+    "runbook": "restart",
+    "reason": "runbook for bad_deploy"
+   }
+  ],
+  "correlated_alerts": [
+   {
+    "svc": "payments",
+    "metric": "health",
+    "value": 0.5,
+    "ts": 1796494956.456624,
+    "text": "payments health=0.5 vs baseline 1 (statistical)"
+   },
+   {
+    "svc": "payments",
+    "metric": "error_rate",
+    "value": 0.7857,
+    "ts": 1796494956.456624,
+    "text": "payments error_rate=0.786 vs baseline 0 (threshold)"
+   }
+  ],
+  "similar_incidents": [
+   3,
+   4,
+   6
+  ],
+  "signature": "svc=payments fault=bad_deploy metrics=error_rate+health",
+  "rule_check": {
+   "svc": "payments",
+   "fault": "bad_deploy",
+   "confidence": 0.95,
+   "agrees": true
+  }
+ },
+ "context": {
+  "incident": {
+   "id": 8,
+   "title": "payments: bad deploy (+2 impacted)",
+   "opened_ts": 1796494956.456624,
+   "services": [
+    "payments",
+    "gateway",
+    "orders"
+   ],
+   "severity": "sev1"
+  },
+  "window": {
+   "start": 1796494926.456624,
+   "end": 1796494975.476884
+  },
+  "topology": {
+   "edges": [
+    [
+     "gateway",
+     "orders"
+    ],
+    [
+     "orders",
+     "payments"
+    ],
+    [
+     "orders",
+     "inventory"
+    ],
+    [
+     "payments",
+     "dbproxy"
+    ]
+   ]
+  },
+  "anomalies": [],
+  "metrics": {
+   "gateway": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.5,
+     "peak_ts": 1796494928.42,
+     "peak": 0.5,
+     "slope_per_s": -0.00098,
+     "r2": 0.003,
+     "samples": 24
+    },
+    "latency_p95_ms": {
+     "baseline": 220.0,
+     "now": 221.2,
+     "max": 234.1,
+     "min": 97.2,
+     "peak_ts": 1796494948.45,
+     "peak": 234.1,
+     "slope_per_s": 0.42372,
+     "r2": 0.028,
+     "samples": 24
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.5556,
+     "min": 0.0,
+     "peak_ts": 1796494964.46,
+     "peak": 0.5556,
+     "slope_per_s": 0.00453,
+     "r2": 0.137,
+     "samples": 24
+    },
+    "cpu": {
+     "baseline": 4.78,
+     "now": 2.88,
+     "max": 7.72,
+     "min": 1.61,
+     "peak_ts": 1796494966.46,
+     "peak": 7.72,
+     "slope_per_s": 0.01327,
+     "r2": 0.018,
+     "samples": 24
+    },
+    "rss_mb": {
+     "baseline": 57.85,
+     "now": 57.85,
+     "max": 57.85,
+     "min": 57.85,
+     "peak_ts": 1796494928.42,
+     "peak": 57.85,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "rps": {
+     "baseline": 16.981,
+     "now": 11.49,
+     "max": 14.982,
+     "min": 4.498,
+     "peak_ts": 1796494942.44,
+     "peak": 14.982,
+     "slope_per_s": 0.03412,
+     "r2": 0.04,
+     "samples": 24
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    }
+   },
+   "orders": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.5,
+     "peak_ts": 1796494928.42,
+     "peak": 0.5,
+     "slope_per_s": -0.00098,
+     "r2": 0.003,
+     "samples": 24
+    },
+    "latency_p95_ms": {
+     "baseline": 203.7,
+     "now": 215.5,
+     "max": 220.0,
+     "min": 95.8,
+     "peak_ts": 1796494948.45,
+     "peak": 220.0,
+     "slope_per_s": 0.05661,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.5556,
+     "min": 0.0,
+     "peak_ts": 1796494964.46,
+     "peak": 0.5556,
+     "slope_per_s": 0.00453,
+     "r2": 0.137,
+     "samples": 24
+    },
+    "cpu": {
+     "baseline": 5.83,
+     "now": 5.88,
+     "max": 8.1,
+     "min": 1.54,
+     "peak_ts": 1796494962.46,
+     "peak": 8.1,
+     "slope_per_s": 0.03599,
+     "r2": 0.087,
+     "samples": 24
+    },
+    "rss_mb": {
+     "baseline": 56.41,
+     "now": 57.66,
+     "max": 57.66,
+     "min": 57.39,
+     "peak_ts": 1796494960.46,
+     "peak": 57.66,
+     "slope_per_s": 0.00751,
+     "r2": 0.668,
+     "samples": 24
+    },
+    "rps": {
+     "baseline": 16.981,
+     "now": 11.49,
+     "max": 14.982,
+     "min": 4.498,
+     "peak_ts": 1796494942.44,
+     "peak": 14.982,
+     "slope_per_s": 0.0339,
+     "r2": 0.037,
+     "samples": 24
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    }
+   },
+   "payments": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.0,
+     "peak_ts": 1796494964.46,
+     "peak": 0.0,
+     "slope_per_s": -0.00282,
+     "r2": 0.038,
+     "samples": 24
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.0,
+     "peak_ts": 1796494964.46,
+     "peak": 0.0,
+     "slope_per_s": -0.00662,
+     "r2": 0.116,
+     "samples": 24
+    },
+    "latency_p95_ms": {
+     "baseline": 48.3,
+     "now": 67.5,
+     "max": 67.5,
+     "min": 43.8,
+     "peak_ts": 1796494974.47,
+     "peak": 67.5,
+     "slope_per_s": 0.07085,
+     "r2": 0.049,
+     "samples": 21
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.7857,
+     "min": 0.0,
+     "peak_ts": 1796494956.46,
+     "peak": 0.7857,
+     "slope_per_s": 0.00613,
+     "r2": 0.104,
+     "samples": 21
+    },
+    "cpu": {
+     "baseline": 2.97,
+     "now": 2.37,
+     "max": 11.3,
+     "min": 0.0,
+     "peak_ts": 1796494966.46,
+     "peak": 11.3,
+     "slope_per_s": 0.0357,
+     "r2": 0.052,
+     "samples": 23
+    },
+    "rss_mb": {
+     "baseline": 57.57,
+     "now": 55.92,
+     "max": 57.57,
+     "min": 55.33,
+     "peak_ts": 1796494928.42,
+     "peak": 57.57,
+     "slope_per_s": -0.05559,
+     "r2": 0.67,
+     "samples": 23
+    },
+    "rps": {
+     "baseline": 8.987,
+     "now": 6.494,
+     "max": 8.997,
+     "min": 1.999,
+     "peak_ts": 1796494946.44,
+     "peak": 8.997,
+     "slope_per_s": 0.0168,
+     "r2": 0.016,
+     "samples": 21
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 23
+    }
+   },
+   "inventory": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "latency_p95_ms": {
+     "baseline": 21.7,
+     "now": 20.9,
+     "max": 23.1,
+     "min": 19.0,
+     "peak_ts": 1796494944.44,
+     "peak": 23.1,
+     "slope_per_s": 0.00337,
+     "r2": 0.001,
+     "samples": 24
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796494928.42,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "cpu": {
+     "baseline": 2.35,
+     "now": 1.68,
+     "max": 2.89,
+     "min": 0.53,
+     "peak_ts": 1796494968.47,
+     "peak": 2.89,
+     "slope_per_s": 0.01051,
+     "r2": 0.063,
+     "samples": 24
+    },
+    "rss_mb": {
+     "baseline": 56.19,
+     "now": 55.93,
+     "max": 55.93,
+     "min": 55.66,
+     "peak_ts": 1796494946.44,
+     "peak": 55.93,
+     "slope_per_s": 0.00792,
+     "r2": 0.704,
+     "samples": 24
+    },
+    "rps": {
+     "baseline": 16.487,
+     "now": 10.99,
+     "max": 13.983,
+     "min": 3.998,
+     "peak_ts": 1796494942.44,
+     "peak": 13.983,
+     "slope_per_s": 0.03086,
+     "r2": 0.034,
+     "samples": 24
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    }
+   },
+   "dbproxy": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "latency_p95_ms": {
+     "baseline": 23.8,
+     "now": 23.8,
+     "max": 24.2,
+     "min": 22.0,
+     "peak_ts": 1796494958.46,
+     "peak": 24.2,
+     "slope_per_s": -0.01012,
+     "r2": 0.068,
+     "samples": 24
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796494928.42,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "cpu": {
+     "baseline": 1.78,
+     "now": 1.6,
+     "max": 2.48,
+     "min": 0.18,
+     "peak_ts": 1796494968.47,
+     "peak": 2.48,
+     "slope_per_s": -0.00457,
+     "r2": 0.009,
+     "samples": 24
+    },
+    "rss_mb": {
+     "baseline": 58.66,
+     "now": 58.66,
+     "max": 58.66,
+     "min": 58.66,
+     "peak_ts": 1796494928.42,
+     "peak": 58.66,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "pool_util": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796494928.42,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    },
+    "rps": {
+     "baseline": 8.995,
+     "now": 6.494,
+     "max": 8.997,
+     "min": 0.5,
+     "peak_ts": 1796494946.44,
+     "peak": 8.997,
+     "slope_per_s": -0.01916,
+     "r2": 0.013,
+     "samples": 24
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796494928.42,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 24
+    }
+   }
+  },
+  "logs": [
+   {
+    "ts": 1796494951.46,
+    "svc": "orders",
+    "level": "ERROR",
+    "msg": "connection refused calling payments",
+    "count": 8,
+    "dep": "payments",
+    "error": "ConnectError",
+    "version": "1.4.2",
+    "code": "503",
+    "route": "/orders",
+    "ref": "L1"
+   },
+   {
+    "ts": 1796494951.46,
+    "svc": "gateway",
+    "level": "ERROR",
+    "msg": "upstream error from orders: HTTP 503 (connection refused calling payments)",
+    "count": 8,
+    "dep": "orders",
+    "version": "2.3.1",
+    "code": "502",
+    "route": "/api/checkout",
+    "ref": "L2"
+   },
+   {
+    "ts": 1796494952.44,
+    "svc": "payments",
+    "level": "ERROR",
+    "msg": "unhandled exception: TypeError: 'NoneType' object is not subscriptable",
+    "count": 41,
+    "error": "TypeError",
+    "version": "3.0.8",
+    "code": "500",
+    "route": "/charge",
+    "exc": "TypeError: 'NoneType' object is not subscriptable",
+    "ref": "L3"
+   },
+   {
+    "ts": 1796494952.44,
+    "svc": "orders",
+    "level": "ERROR",
+    "msg": "upstream error from payments: HTTP 500 (internal server error)",
+    "count": 41,
+    "dep": "payments",
+    "version": "1.4.2",
+    "code": "502",
+    "route": "/orders",
+    "ref": "L4"
+   },
+   {
+    "ts": 1796494952.44,
+    "svc": "gateway",
+    "level": "ERROR",
+    "msg": "upstream error from orders: HTTP 502 (upstream error from payments: HTTP 500 (internal server error))",
+    "count": 41,
+    "dep": "orders",
+    "version": "2.3.1",
+    "code": "502",
+    "route": "/api/checkout",
+    "ref": "L5"
+   }
+  ],
+  "events": [
+   {
+    "ref": "E1",
+    "ts": 1796494655.11,
+    "svc": "inventory",
+    "kind": "action",
+    "detail": "restarted inventory ok=True"
+   },
+   {
+    "ref": "E2",
+    "ts": 1796494701.06,
+    "svc": "orders",
+    "kind": "action",
+    "detail": "restarted orders ok=True"
+   },
+   {
+    "ref": "E3",
+    "ts": 1796494744.98,
+    "svc": "payments",
+    "kind": "action",
+    "detail": "restarted payments ok=True"
+   },
+   {
+    "ref": "E4",
+    "ts": 1796494787.13,
+    "svc": "dbproxy",
+    "kind": "action",
+    "detail": "restarted dbproxy ok=True"
+   },
+   {
+    "ref": "E5",
+    "ts": 1796494838.09,
+    "svc": "orders",
+    "kind": "action",
+    "detail": "restarted orders ok=True"
+   },
+   {
+    "ref": "E6",
+    "ts": 1796494880.06,
+    "svc": "orders",
+    "kind": "action",
+    "detail": "restarted orders ok=True"
+   },
+   {
+    "ref": "E7",
+    "ts": 1796494925.9,
+    "svc": "inventory",
+    "kind": "action",
+    "detail": "restarted inventory ok=True"
+   },
+   {
+    "ref": "E8",
+    "ts": 1796494952.45,
+    "svc": "payments",
+    "kind": "deploy",
+    "detail": "3.0.7-\u203a3.0.8"
+   },
+   {
+    "ref": "E9",
+    "ts": 1796494954.46,
+    "svc": "payments",
+    "kind": "health",
+    "detail": "ok-\u203adegraded"
+   },
+   {
+    "ref": "E10",
+    "ts": 1796494958.46,
+    "svc": "gateway",
+    "kind": "health",
+    "detail": "ok-\u203adegraded"
+   },
+   {
+    "ref": "E11",
+    "ts": 1796494958.46,
+    "svc": "orders",
+    "kind": "health",
+    "detail": "ok-\u203adegraded"
+   },
+   {
+    "ref": "E12",
+    "ts": 1796494964.46,
+    "svc": "payments",
+    "kind": "health",
+    "detail": "degraded-\u203adown"
+   },
+   {
+    "ref": "E13",
+    "ts": 1796494965.12,
+    "svc": "payments",
+    "kind": "action",
+    "detail": "restarted payments ok=True"
+   },
+   {
+    "ref": "E14",
+    "ts": 1796494965.12,
+    "svc": "payments",
+    "kind": "action",
+    "detail": "rolled back payments 3.0.8-\u203a3.0.7 ok=True"
+   },
+   {
+    "ref": "E15",
+    "ts": 1796494966.46,
+    "svc": "payments",
+    "kind": "deploy",
+    "detail": "3.0.8-\u203a3.0.7"
+   },
+   {
+    "ref": "E16",
+    "ts": 1796494966.46,
+    "svc": "payments",
+    "kind": "health",
+    "detail": "down-\u203aok"
+   },
+   {
+    "ref": "E17",
+    "ts": 1796494970.47,
+    "svc": "gateway",
+    "kind": "health",
+    "detail": "degraded-\u203aok"
+   },
+   {
+    "ref": "E18",
+    "ts": 1796494970.47,
+    "svc": "orders",
+    "kind": "health",
+    "detail": "degraded-\u203aok"
+   }
+  ],
+  "deploy": {
+   "gateway": {
+    "version": "2.3.1",
+    "previous": "2.3.0",
+    "replicas": 1,
+    "deployed_ts": null
+   },
+   "orders": {
+    "version": "1.4.2",
+    "previous": "1.4.1",
+    "replicas": 1,
+    "deployed_ts": null
+   },
+   "payments": {
+    "version": "3.0.7",
+    "previous": "3.0.8",
+    "replicas": 1,
+    "deployed_ts": 1796494964.3015378
+   },
+   "inventory": {
+    "version": "1.9.0",
+    "previous": "1.8.4",
+    "replicas": 1,
+    "deployed_ts": null
+   },
+   "dbproxy": {
+    "version": "0.12.3",
+    "previous": "0.12.2",
+    "replicas": 1,
+    "deployed_ts": null
+   }
+  },
+  "failed_attempts": [],
+  "similar_incidents": [
+   {
+    "id": 8,
+    "signature": "svc=payments fault=bad_deploy metrics=error_rate+health",
+    "title": "payments: bad deploy (+2 impacted)",
+    "root_cause": "The payments service experienced a surge in errors (78.6%) and degraded health immediately following a deployment from version 3.0.7 to 3.0.8. The new version introduced a bug causing 'TypeError: NoneType object is not subscriptable' on the /charge endpoint, which propagated upstream to orders and gateway as HTTP 500/502 errors.",
+    "resolution": "rollback payments succeeded",
+    "outcome": "success",
+    "score": 0.349
+   },
+   {
+    "id": 4,
+    "signature": "svc=dbproxy fault=db_pool_exhaustion metrics=error_rate+health+latency_p95_ms+pool_util",
+    "title": "dbproxy: db pool exhaustion (+3 impacted)",
+    "root_cause": "The dbproxy service experienced complete connection pool saturation (pool_util=1.0), causing it to reject incoming queries with HTTP 503 errors. This failure propagated upstream through payments, orders, and gateway, resulting in widespread latency spikes and error rates across the microservice chain.",
+    "resolution": "restart dbproxy succeeded",
+    "outcome": "success",
+    "score": 0.198
+   },
+   {
+    "id": 3,
+    "signature": "svc=payments fault=latency metrics=latency_p95_ms",
+    "title": "payments: latency (+2 impacted)",
+    "root_cause": "The payments service is experiencing high latency (p95 ~975ms vs baseline 48ms) despite healthy downstream dependencies (dbproxy latency ~24ms). This internal slowness propagates upstream to orders and gateway, causing the observed incident.",
+    "resolution": "restart payments succeeded",
+    "outcome": "success",
+    "score": 0.187
+   }
+  ],
+  "signals": {
+   "gateway": {
+    "down": false,
+    "own_latency_excess_ms": 0.0,
+    "latency_excess_ms": 14.1,
+    "own_error_excess": 0.0,
+    "error_excess": 0.5556,
+    "cpu_max": 7.72,
+    "cpu_baseline": 4.78,
+    "rss_growth_mb": 0.0,
+    "rss_slope_mb_s": 0.0,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "2.3.1",
+     "previous": "2.3.0",
+     "replicas": 1,
+     "deployed_ts": null
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {
+     "orders": 49
+    },
+    "error_log_lines": 49,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "orders": {
+    "down": false,
+    "own_latency_excess_ms": 0.0,
+    "latency_excess_ms": 16.3,
+    "own_error_excess": 0.0,
+    "error_excess": 0.5556,
+    "cpu_max": 8.1,
+    "cpu_baseline": 5.83,
+    "rss_growth_mb": 1.2,
+    "rss_slope_mb_s": 0.00751,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "1.4.2",
+     "previous": "1.4.1",
+     "replicas": 1,
+     "deployed_ts": null
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {
+     "payments": 41
+    },
+    "error_log_lines": 49,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "payments": {
+    "down": true,
+    "own_latency_excess_ms": 18.8,
+    "latency_excess_ms": 19.2,
+    "own_error_excess": 0.7857,
+    "error_excess": 0.7857,
+    "cpu_max": 11.3,
+    "cpu_baseline": 2.97,
+    "rss_growth_mb": 0.0,
+    "rss_slope_mb_s": -0.05559,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "3.0.7",
+     "previous": "3.0.8",
+     "replicas": 1,
+     "deployed_ts": 1796494964.3015378
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 41,
+    "stack_traces": 41,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "inventory": {
+    "down": false,
+    "own_latency_excess_ms": 1.4,
+    "latency_excess_ms": 1.4,
+    "own_error_excess": 0.0,
+    "error_excess": 0.0,
+    "cpu_max": 2.89,
+    "cpu_baseline": 2.35,
+    "rss_growth_mb": 0.0,
+    "rss_slope_mb_s": 0.00792,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "1.9.0",
+     "previous": "1.8.4",
+     "replicas": 1,
+     "deployed_ts": null
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 0,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "dbproxy": {
+    "down": false,
+    "own_latency_excess_ms": 0.4,
+    "latency_excess_ms": 0.4,
+    "own_error_excess": 0.0,
+    "error_excess": 0.0,
+    "cpu_max": 2.48,
+    "cpu_baseline": 1.78,
+    "rss_growth_mb": 0.0,
+    "rss_slope_mb_s": 0.0,
+    "pool_util_max": 0.0,
+    "deploy_events": [],
+    "failed_actions": [],
+    "deploy": {
+     "version": "0.12.3",
+     "previous": "0.12.2",
+     "replicas": 1,
+     "deployed_ts": null
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 0,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   }
+  }
+ }
+}
