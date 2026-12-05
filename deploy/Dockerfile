@@ -5,7 +5,7 @@
 FROM node:20-slim AS dashboard
 WORKDIR /dash
 COPY dashboard/ ./
-RUN if [ -f package.json ]; then (npm ci || npm install) && npm run build; else mkdir -p dist; fi
+RUN if [ -f package.json ]; then (npm ci || npm install) && (npm run build || npx vite build); else mkdir -p dist; fi
 
 FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
