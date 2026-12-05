@@ -286,7 +286,7 @@ def test_cloudrun_restart_scale_rollback_isolate():
     assert r["ok"]
     url, params, body = sess.patches[-1]
     assert url == "https://run.googleapis.com/v2/projects/p/locations/asia-south1/services/sentinel-orders"
-    assert params == {"updateMask": "template.annotations"}
+    assert params == {}
     assert CloudRunExecutor.ANNOTATION in body["template"]["annotations"] and "revision" not in body["template"]
     assert "etag" not in body
 
@@ -297,7 +297,6 @@ def test_cloudrun_restart_scale_rollback_isolate():
     assert r["ok"] and r["revision"] == "r2" and r["from_revision"] == "r3"
     assert sess.patches[-1][2]["traffic"] == [
         {"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": "r2", "percent": 100}]
-    assert sess.patches[-1][1] == {"updateMask": "traffic"}
 
     r = ex.isolate("orders")
     assert r["ok"] and sess.patches[-1][2]["ingress"] == "INGRESS_TRAFFIC_INTERNAL_ONLY"

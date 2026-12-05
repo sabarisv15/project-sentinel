@@ -256,7 +256,10 @@ class CloudRunExecutor(Executor):
         tmpl = body.get("template")
         if isinstance(tmpl, dict):
             tmpl.pop("revision", None)  # let Cloud Run name the new revision
-        r = self.session.patch(self._url(svc), params={"updateMask": mask}, json=body)
+        # Full-object PATCH of the service we just GET'ed (output-only fields are ignored by the API).
+        # updateMask is opt-in via SENTINEL_CLOUDRUN_UPDATE_MASK=1.
+        params = {"updateMask": mask} if os.environ.get("SENTINEL_CLOUDRUN_UPDATE_MASK") == "1" else {}
+        r = self.session.patch(self._url(svc), params=params, json=body)
         if r.status_code >= 400:
             raise RuntimeError(f"PATCH {svc} -> {r.status_code}: {r.text[:300]}")
         op = r.json()
