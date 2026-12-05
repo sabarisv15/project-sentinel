@@ -335,6 +335,9 @@ async def chaos(body: dict = Body(...)):
     if svc not in TOPOLOGY.nodes:
         raise HTTPException(422, "unknown svc")
     payload = {"fault": fault}
+    if isinstance(body.get("custom"), dict):  # custom fault: {log_line, error_rate, latency_ms, rss_growth_mb_s}
+        fault = payload["fault"] = "custom"
+        payload["custom"] = body["custom"]
     if body.get("duration_s"):
         payload["duration_s"] = body["duration_s"]
     try:

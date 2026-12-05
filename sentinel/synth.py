@@ -20,9 +20,35 @@ def normal(svc: str, rnd: random.Random) -> dict[str, float]:
     return m
 
 
+def apply_custom(spec: dict, target: str, t: float, m: dict[str, dict[str, float]], logs: list,
+                 rnd: random.Random, ts: float) -> None:
+    """Custom fault: the given log line and metric effects on ``target``; symptoms propagate upstream."""
+    up_chain = sorted(TOPOLOGY.upstream(target))
+    lat, err, grow = float(spec.get("latency_ms") or 0), float(spec.get("error_rate") or 0), \
+        float(spec.get("rss_growth_mb_s") or 0)
+    if lat:
+        m[target]["latency_p95_ms"] += lat
+        for s in up_chain:
+            m[s]["latency_p95_ms"] += lat
+    if err:
+        m[target]["error_rate"] = max(m[target]["error_rate"], err)
+        for s in up_chain:
+            m[s]["error_rate"] = max(m[s]["error_rate"], err * 0.7)
+            if rnd.random() < 0.5:
+                callee = TOPOLOGY.deps(s)[0] if TOPOLOGY.deps(s) else target
+                logs.append((ts, s, "ERROR", f"upstream error from {callee}: HTTP 500", {"dep": callee, "code": 502}))
+    if grow:
+        m[target]["rss_mb"] += grow * t
+    if spec.get("log_line"):
+        level = str(spec.get("level") or ("ERROR" if err else "WARN")).upper()
+        logs.append((ts, target, level, str(spec["log_line"])[:300], {"fault_source": "custom"}))
+
+
 def apply_fault(fault: str, target: str, t: float, m: dict[str, dict[str, float]], logs: list, rnd: random.Random,
-                ts: float) -> None:
+                ts: float, custom: dict | None = None) -> None:
     """Mutate metrics m (svc -> metrics) at ``t`` seconds into the fault; append (ts, svc, level, msg, extra)."""
+    if fault == "custom":
+        return apply_custom(custom or {}, target, t, m, logs, rnd, ts)
     up_chain = sorted(TOPOLOGY.upstream(target))
 
     def propagate_latency(extra: float):
@@ -90,7 +116,7 @@ def apply_fault(fault: str, target: str, t: float, m: dict[str, dict[str, float]
 
 
 def generate(db, fault: str | None, target: str | None, t0: float, baseline_s: float = 120, fault_s: float = 30,
-             step: float = 2.0, seed: int = 7, healed_after: float | None = None) -> None:
+             step: float = 2.0, seed: int = 7, healed_after: float | None = None, custom: dict | None = None) -> None:
     rnd = random.Random(seed)
     ts = t0
     end = t0 + baseline_s + fault_s
@@ -103,7 +129,7 @@ def generate(db, fault: str | None, target: str | None, t0: float, baseline_s: f
         m = {s: normal(s, rnd) for s in TOPOLOGY.nodes}
         t = ts - (t0 + baseline_s)
         if fault and t >= 0 and (healed_after is None or t < healed_after):
-            apply_fault(fault, target, t, m, logs, rnd, ts)
+            apply_fault(fault, target, t, m, logs, rnd, ts, custom)
         for s, vals in m.items():
             for k, v in vals.items():
                 rows.append((ts, s, k, float(v)))
@@ -113,12 +139,13 @@ def generate(db, fault: str | None, target: str | None, t0: float, baseline_s: f
         db.add_log(svc, level, msg, {"ts": lts, "svc": svc, "level": level, "msg": msg, **extra}, ts=lts)
 
 
-def write_tick(db, ts: float, fault: str | None, target: str | None, t: float, rnd: random.Random) -> None:
+def write_tick(db, ts: float, fault: str | None, target: str | None, t: float, rnd: random.Random,
+               custom: dict | None = None) -> None:
     """Write one scrape (used by the engine integration test)."""
     m = {s: normal(s, rnd) for s in TOPOLOGY.nodes}
     logs: list = []
     if fault:
-        apply_fault(fault, target, t, m, logs, rnd, ts)
+        apply_fault(fault, target, t, m, logs, rnd, ts, custom)
     db.add_metrics([(ts, s, k, float(v)) for s, vals in m.items() for k, v in vals.items()])
     for lts, svc, level, msg, extra in logs:
         db.add_log(svc, level, msg, {"msg": msg, **extra}, ts=lts)
