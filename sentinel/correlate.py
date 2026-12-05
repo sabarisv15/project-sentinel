@@ -20,6 +20,7 @@ class Group:
     incident_id: int | None = None
     closed: bool = False
     roots: list[str] = field(default_factory=list)  # services with their own independent root signal (e.g. deploy)
+    diagnosed: list[str] = field(default_factory=list)  # RCA root + causes of this group's incident
 
     def active_anomalies(self) -> list[dict]:
         recovered = {(a["svc"], a["metric"]) for a in self.anomalies if a["kind"] == "recovered"}
@@ -94,6 +95,10 @@ class Correlator:
         best: Group | None = None
         live = [g for g in self.open_groups() if ts - g.last_ts <= self.window_s]
         own = [g for g in live if svc in g.roots or (g.services and g.services[0] == svc)]
+        if not own:
+            # an OPEN incident already diagnosed this service as its root/cause: the new detection is the same fault
+            # (even if that incident has been quiet longer than the correlation window while it was remediating)
+            own = [g for g in self.open_groups() if svc in g.diagnosed and g.incident_id is not None]
         if own:  # this service already has its own incident: its symptoms belong there
             best = max(own, key=lambda g: g.last_ts)
             if independent and svc not in best.roots:

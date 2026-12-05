@@ -384,6 +384,11 @@ class Engine:
 
     def _store_rca(self, b: IncidentBoard, rca: dict, actor: str | None = None) -> None:
         b.rca = rca
+        g0 = self._group(b)
+        if g0 is not None:  # later detections of these services attach to this incident (one incident per fault)
+            g0.diagnosed = list(dict.fromkeys([rca.get("root_cause_service")] + [
+                c.get("svc") for c in (rca.get("causes") or [])] if rca.get("root_cause_service") else []))
+            g0.diagnosed = [s for s in g0.diagnosed if s]
         fields = {"rca": rca}
         for c in rca.get("causes") or []:
             cs = c.get("svc")
