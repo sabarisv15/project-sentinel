@@ -115,31 +115,57 @@ def restore(svc: str, fault: str) -> str:
 
 
 class Traffic(threading.Thread):
-    """Extra traffic to the gateway on top of loadgen. Profile: [(multiplier, seconds)]."""
+    """Changes the traffic shape for negative controls. Profile: [(multiplier, seconds)].
 
-    def __init__(self, gateway: str, routes: list[str], base_rps: float, profile: tuple[tuple[float, int], ...]):
+    Preferred: write loadgen's control file (var/loadgen.json {"multiplier", "until"}), which can scale traffic
+    up or down. Fallback (--traffic-mode extra): send extra requests to the gateway (scale up only).
+    """
+
+    def __init__(self, gateway: str, base_rps: float, profile: tuple[tuple[float, int], ...],
+                 mode: str = "loadgen", ctl: Path | None = None):
         super().__init__(daemon=True)
-        self.gateway, self.routes, self.base_rps, self.profile = gateway, routes, base_rps, profile
+        self.gateway, self.base_rps, self.profile, self.mode = gateway, base_rps, profile, mode
+        self.ctl = ctl or ROOT / "var" / "loadgen.json"
         self.sent = 0
         self.errors = 0
         self.stop = threading.Event()
 
+    def _set(self, mult: float, secs: float) -> None:
+        self.ctl.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.ctl.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"multiplier": mult, "until": time.time() + secs, "by": "eval"}))
+        tmp.replace(self.ctl)
+
     def run(self) -> None:
-        with httpx.Client(timeout=3.0) as c:
-            for mult, secs in self.profile:
-                extra = max(0.0, (mult - 1.0) * self.base_rps)
-                end = time.time() + secs
-                while time.time() < end and not self.stop.is_set():
-                    if extra <= 0:
-                        time.sleep(0.5)
+        try:
+            with httpx.Client(timeout=3.0) as c:
+                for mult, secs in self.profile:
+                    if self.stop.is_set():
+                        break
+                    if self.mode == "loadgen":
+                        self._set(mult, secs + 1)
+                        self.stop.wait(secs)
                         continue
-                    try:
-                        r = c.get(self.gateway + random.choice(self.routes))
-                        self.errors += r.status_code >= 500
-                    except httpx.HTTPError:
-                        self.errors += 1
-                    self.sent += 1
-                    time.sleep(1.0 / extra)
+                    extra = max(0.0, (mult - 1.0) * self.base_rps)
+                    end = time.time() + secs
+                    while time.time() < end and not self.stop.is_set():
+                        if extra <= 0:
+                            time.sleep(0.5)
+                            continue
+                        try:
+                            if random.random() < 0.5:
+                                r = c.post(self.gateway + "/api/checkout",
+                                           json={"sku": f"sku-{random.randint(0, 7):03d}", "qty": 1})
+                            else:
+                                r = c.get(self.gateway + "/api/catalog")
+                            self.errors += r.status_code >= 500
+                        except httpx.HTTPError:
+                            self.errors += 1
+                        self.sent += 1
+                        time.sleep(1.0 / extra)
+        finally:
+            if self.mode == "loadgen":
+                self._set(1.0, 0)
 
 
 class Operator:
@@ -262,7 +288,7 @@ def run_fault(s: System, sc: Scenario, args: argparse.Namespace) -> dict[str, An
 def run_negative(s: System, sc: Scenario, args: argparse.Namespace) -> dict[str, Any]:
     op = Operator(s, sc)  # truths are empty, so every pending action is rejected
     t0 = time.time()
-    tr = Traffic(s.gateway, args.routes, args.base_rps, sc.traffic)
+    tr = Traffic(s.gateway, args.base_rps, sc.traffic, args.traffic_mode, ROOT / "var" / "loadgen.json")
     tr.start()
     total = sum(sec for _, sec in sc.traffic) + args.negative_tail
     while time.time() - t0 < total:
@@ -272,7 +298,8 @@ def run_negative(s: System, sc: Scenario, args: argparse.Namespace) -> dict[str,
     tr.stop.set()
     incs = fetch_details(s, t0)
     result = score(sc, {"t0": t0, "t_end": time.time(), "incidents": incs})
-    result["traffic"] = {"extra_requests": tr.sent, "errors": tr.errors, "base_rps_assumed": args.base_rps}
+    result["traffic"] = {"mode": args.traffic_mode, "profile": sc.traffic, "extra_requests": tr.sent,
+                         "errors": tr.errors}
     result["operator_decisions"] = op.log
     return result
 
@@ -308,8 +335,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--api", default=os.environ.get("SENTINEL_API", "http://127.0.0.1:8000"))
     ap.add_argument("--chaos", default=os.environ.get("SENTINEL_CHAOS", "http://127.0.0.1:8100"))
     ap.add_argument("--gateway", default=os.environ.get("SENTINEL_GATEWAY", "http://127.0.0.1:8101"))
-    ap.add_argument("--routes", default="/checkout", help="comma-separated gateway routes for extra traffic")
-    ap.add_argument("--base-rps", type=float, default=float(os.environ.get("LOADGEN_RPS", "5")))
+    ap.add_argument("--traffic-mode", default="loadgen", choices=["loadgen", "extra"],
+                    help="negative controls: drive loadgen's multiplier file, or send extra requests")
+    ap.add_argument("--base-rps", type=float, default=float(os.environ.get("SENTINEL_LOAD_RPS", "8")))
     ap.add_argument("--db", default=str(ROOT / "var" / "sentinel.db"))
     ap.add_argument("--only", default="", help="comma-separated scenario ids")
     ap.add_argument("--mode", default="autonomous", choices=["observe", "assist", "autonomous"])
@@ -321,7 +349,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=str(EVAL_DIR / "results.json"))
     ap.add_argument("--list", action="store_true")
     args = ap.parse_args(argv)
-    args.routes = [r if r.startswith("/") else "/" + r for r in args.routes.split(",") if r]
 
     if args.list:
         for sc in SCENARIOS:
@@ -363,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
         "generated_ts": time.time(),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "duration_s": round(time.time() - started, 1),
-        "config": {"api": args.api, "mode": args.mode, "base_rps": args.base_rps,
+        "config": {"api": args.api, "mode": args.mode, "base_rps": args.base_rps, "traffic_mode": args.traffic_mode,
                    "llm_disabled": os.environ.get("SENTINEL_LLM_DISABLED", "") == "1"},
         "summary": summary,
         "results": results,
