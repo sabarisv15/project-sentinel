@@ -16,7 +16,18 @@ risk:
   unisolate: low
   rollback: medium          # roll back a deploy
   isolate: medium           # circuit-break a dependency
+  # extended action catalog (sentinel/actions.py)
+  set_config: low           # bounded keys only
+  toggle_feature_flag: low
+  shed_load: low
+  circuit_break: low
+  clear_queue: low
+  resize_pool: medium
+  drain: medium
+  traffic_shift: medium     # touching >1 service at once still makes it critical
+  # remediation_plan = max risk of its steps (each step is evaluated by the policy)
   stateful_min: critical    # anything on a stateful service (dbproxy/DB, failover): data-loss risk
+  stateful_exempt: [resize_pool, set_config, clear_cache]  # no data-loss risk: capped at medium on stateful svcs
   max_auto_replicas: 4      # scaling beyond this cap is critical (env SENTINEL_MAX_AUTO_REPLICAS)
 
 approval:
