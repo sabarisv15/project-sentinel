@@ -316,8 +316,9 @@ class Engine:
                     continue
                 if b.phase != "awaiting_approval":
                     b.action_id = a["id"]
+                    why = (a.get("params") or {}).get("approval_reason") or f"risk {a['risk']}"
                     self._set_phase(b, "awaiting_approval", f"Waiting for human approval of {a['kind']} "
-                                                            f"{a['svc']} (risk {a['risk']})", "safeguards")
+                                                            f"{a['svc']} (risk {a['risk']}): {why}", "safeguards")
                 return True
         return False
 
@@ -379,6 +380,11 @@ class Engine:
             self.db.update_action(aid, status="failed", result={**(act.get("result") or {}),
                                                                 "verification": {"ok": False, **res}})
             b.tried.append({"action_id": aid, "kind": act["kind"], "svc": act["svc"], "outcome": "failed"})
+            if self.safe.policy.get("auto_revert", True):
+                try:
+                    self.remediator.revert(aid)
+                except Exception as e:  # pragma: no cover
+                    log.warning("auto-revert failed: %s", e)
             self.bus.publish("action", self.db.get_action(aid))
             self.board.post(b.incident_id, "verifier", "verification_failed",
                             f"{act['kind']} {act['svc']} did not restore health: {res['detail']} - trying "

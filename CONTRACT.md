@@ -36,10 +36,13 @@ Python 3.12, FastAPI + uvicorn, httpx, pydantic v2, SQLite (stdlib sqlite3, WAL)
   SENTINEL_LLM_API_KEY (may be empty when a proxy injects auth). Must always return strict JSON (validate with
   pydantic, retry once, then deterministic rule-based fallback so the demo never breaks). Prompt-injection safe: log
   text is data, never instructions.
-- Safeguards (owner: brain): policy in `sentinel/policy.yaml` — low risk (restart a stateless svc, clear cache)
-  auto-executes in mode=autonomous; medium/high (rollback, scale>3, isolate, anything on db) needs human approval.
-  Modes: observe | assist | autonomous. Rate limits (max 3 actions/svc/10 min), blast radius check, dry-run, rollback
-  plan recorded before every action, full audit trail. Kill switch.
+- Safeguards (owner: brain): policy in `sentinel/policy.yaml` (see docs/POLICY.md). In mode=autonomous, low AND
+  medium risk run automatically (restart stateless svc, rollback deploy, scale within cap, cache flush, isolate).
+  Only risk=critical waits for a human: stateful/db targets, scale beyond cap or cost threshold, >1 service at once,
+  2+ failed recoveries, RCA confidence <0.6. Pending actions carry `approval_required` + `approval_reason`.
+  Risk values: low | medium | high | critical. Modes: observe | assist | autonomous. Every auto action: dry-run,
+  pre-action snapshot, verification, auto-revert/escalate, rate limits (6/svc, 30 global per 10 min), kill switch,
+  full audit trail.
 - `sentinel/api.py` (owner: brain) on :8000, prefix /api:
   GET /api/overview -> {services:[{name,status,latency_p95_ms,error_rate,cpu,rss_mb,version,replicas,deps:[..]}],
   active_incidents:int, mttr_s, mode}
