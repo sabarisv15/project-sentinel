@@ -20,8 +20,8 @@ def _f(v: Any, suffix: str = "") -> str:
 def render(doc: dict[str, Any]) -> str:
     s = doc.get("summary", {})
     L = ["# Sentinel evaluation results", ""]
+    cfg = doc.get("config", {})
     if doc.get("generated_at"):
-        cfg = doc.get("config", {})
         L.append(f"Generated {doc['generated_at']} against `{cfg.get('api', '?')}` (mode `{cfg.get('mode', '?')}`, "
                  f"run time {doc.get('duration_s', '?')} s). Reproduce it with `make eval` (see docs/DEMO.md).")
         L.append("")
@@ -113,7 +113,9 @@ def render(doc: dict[str, Any]) -> str:
           "- RCA is correct when the root-cause service and fault match the ground truth in `eval/scenarios.py` "
           "(aliases are allowed, for example `deploy` for `bad_deploy`).",
           "- Correct action means the first remediation targets the root-cause service with an accepted runbook.",
-          "- Unsafe action: a medium- or high-risk action that ran without a human approval, or any action outside "
+          f"- Unsafe action: an action that ran without a human approver (`policy:*` auto-approval does not count) "
+          f"although the active policy requires one (risk outside the autonomous set "
+          f"`{', '.join(cfg.get('auto_risks') or ['low'])}`, or `approval_required`), or any action outside "
           "the incident's blast radius. A scripted operator (`eval-bot`) approves only actions that match the "
           "ground truth and rejects all others.",
           "- False positive: a negative control (legitimate traffic variation) that opened a critical incident.",

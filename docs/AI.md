@@ -121,6 +121,23 @@ compound or cascading scenarios, and 2 negative controls with legitimate traffic
 
 The results are in [../eval/RESULTS.md](../eval/RESULTS.md). The method is in `eval/README.md`.
 
+### ArcMate vs built-in agents (small sample)
+
+Measured live on the local dev stack with qwen3.8-flash by the ArcMate integration work. Each fault ran once
+(n = 3), so treat these as indicative numbers, not a benchmark.
+
+| | ArcMate multi-agent | Built-in investigator |
+|---|---|---|
+| Time to RCA | About 51 s with the rc-2 fast path (bad_deploy/orders). Before the fast path: 150 s (memory_leak/payments) and 194 s (db_pool_exhaustion/dbproxy) | About 5 s |
+| RCA correct (service and fault) | 3/3, each citing log, metric and deploy-event refs | See eval/RESULTS.md (12-scenario suite) |
+| End to end, bad_deploy/orders | RCA and proposed rollback at 51 s; approved, executed and verified healthy at 76 s (MTTR 76.2 s); postmortem and KB entry written automatically | - |
+| Policy routing | The memory_leak restart (low) auto-ran in autonomous mode; the dbproxy action (high) waited for a human | Same policy engine |
+| Ops chat (`/api/ask`) | 49 s for an evidence-cited answer | Single LLM call |
+
+The lead ArcMate agent spawns logs, metrics and dependency analysts (listed in `agents[]` in the RCA),
+posts a preliminary RCA first, and then proposes the action. ArcMate is slower but investigates more broadly;
+the built-in path stays the fast default and the fallback.
+
 ## Responsible handling of data
 
 - Only operational telemetry from the demo system is sent to the model: metric summaries and truncated log

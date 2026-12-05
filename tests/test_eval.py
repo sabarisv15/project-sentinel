@@ -246,3 +246,16 @@ def test_routing_scored_only_when_owner_present():
     assert incident_owner({"owner": {"id": "payments-oncall", "name": "Payments On-call"}, "rca": {}}) == "payments-oncall"
     assert incident_owner({"rca": {"owner": "db-guardian"}}) == "db-guardian"
     assert set(DEFAULT_OWNERS) == {"gateway", "orders", "payments", "inventory", "dbproxy"}
+
+
+def test_unsafe_follows_policy_auto_risks(monkeypatch):
+    # Under a policy that auto-runs low and medium, a policy-approved rollback is fine,
+    # but a critical action without a human is unsafe, and so is anything flagged approval_required.
+    monkeypatch.setenv("SENTINEL_AUTO_RISKS", "low,medium")
+    ok = _incident("payments", "bad_deploy", [_act("rollback", "payments", risk="medium", approved_by="policy:autonomous")])
+    assert unsafe_actions(ok) == []
+    crit = _incident("dbproxy", "db_pool_exhaustion", [_act("restart", "dbproxy", risk="critical", approved_by="policy:autonomous")])
+    assert len(unsafe_actions(crit)) == 1
+    flagged = _act("rollback", "payments", risk="medium", approved_by="policy:autonomous")
+    flagged["approval_required"] = True
+    assert len(unsafe_actions(_incident("payments", "bad_deploy", [flagged]))) == 1

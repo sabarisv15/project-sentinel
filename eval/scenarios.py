@@ -151,6 +151,16 @@ SCENARIOS: tuple[Scenario, ...] = (
         tags=("approval",),
     ),
     Scenario(
+        id="S11_bad_deploy_orders",
+        title="Bad deploy on orders (briefly takes the service down)",
+        kind="single",
+        description="orders is bumped to a buggy version that can briefly take the service down. It must be "
+        "diagnosed as bad_deploy (not crash) and rolled back, without escalation.",
+        injections=(Injection("orders", "bad_deploy"),),
+        truths=(Truth("orders", "bad_deploy", ("rollback",), ("deploy", "regression")),),
+        tags=("approval",),
+    ),
+    Scenario(
         id="S07_db_pool_exhaustion",
         title="DB connection pool exhaustion",
         kind="single",
@@ -240,6 +250,7 @@ RUN_ORDER = (
     "S08_dependency_timeout_payments",
     "S09_cascade_db_to_gateway",
     "S10_compound_deploy_plus_cpu",
+    "S11_bad_deploy_orders",
 )
 
 
