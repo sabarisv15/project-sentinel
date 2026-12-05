@@ -20,7 +20,8 @@ from sentinel.synth import generate, write_tick  # noqa: E402
 
 
 @pytest.fixture
-def db(tmp_path):
+def db(tmp_path, monkeypatch):
+    monkeypatch.setenv("SENTINEL_VAR", str(tmp_path / "var"))  # no deploy records from a live stack
     return BrainDB(str(tmp_path / "t.db"))
 
 
@@ -475,3 +476,58 @@ def test_latency_fallback_with_polluted_baseline():
 def test_rate_limit_env_override(monkeypatch):
     monkeypatch.setenv("SENTINEL_RATE_PER_SVC", "2")
     assert load_policy()["rate_limits"]["per_service_actions"] == 2
+
+
+# ------------------------------------------------------------------ bad_deploy vs crash (Cloud Run bug)
+def _deploy_then_down_ctx(db):
+    """bad_deploy restarts the service: up=0 briefly, then errors; the deploy event exists in the window."""
+    t0 = time.time() - 100
+    generate(db, "bad_deploy", "orders", t0, baseline_s=60, fault_s=30)
+    db.add_event("orders", "deploy", "1.4.2->1.4.3", ts=t0 + 60)
+    for k in range(3):
+        db.add_metric("orders", "up", 0.0, ts=t0 + 61 + k)
+    iid = db.create_incident("orders: down", "sev1", ["orders", "gateway"], 90, ts=t0 + 61)
+    return build_context(db, iid)
+
+
+def test_deploy_beats_crash_in_rules(db):
+    ctx = _deploy_then_down_ctx(db)
+    assert ctx["signals"]["orders"]["deploy_events"]
+    r = investigate(ctx, use_llm=False)
+    assert (r["fault"], r["root_cause_service"]) == ("bad_deploy", "orders"), r["summary"]
+
+
+def test_deploy_guard_overrides_llm_crash(db, monkeypatch):
+    ctx = _deploy_then_down_ctx(db)
+    from sentinel.agents import investigator as inv
+    monkeypatch.setattr(inv.llm, "disabled", lambda: False)
+    monkeypatch.setattr(inv, "llm_rca", lambda c: {
+        "root_cause_service": "orders", "fault": "crash", "confidence": 0.95, "summary": "orders crashed",
+        "evidence": [inv._ev_metric(c, "orders", "up")], "alternatives": [], "source": "llm", "citations_dropped": 0})
+    r = inv.investigate(ctx, use_llm=True)
+    assert r["fault"] == "bad_deploy" and r["guard"] == "deploy" and r["llm_opinion"]["fault"] == "crash"
+
+
+def test_failed_restart_triggers_rediagnosis_and_rollback(db, clock, monkeypatch):
+    """The first RCA wrongly says crash; restart fails verification; the engine must re-diagnose with the new
+    evidence and roll back the recent deploy instead of escalating."""
+    from sentinel import engine as engmod
+    real = engmod.investigate
+    calls = {"n": 0}
+
+    def flaky(ctx, use_llm=True):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            out = real(ctx, use_llm=False)
+            out.update(fault="crash", fault_type="crash", confidence=0.95, summary="orders crashed (wrong)")
+            return out
+        return real(ctx, use_llm=False)
+    monkeypatch.setattr(engmod, "investigate", flaky)
+    eng, ex, incs = _run_engine(db, "bad_deploy", "payments", {"rollback"}, max_s=240, clock=clock)
+    kinds = [(a["kind"], a["status"]) for a in db.list_actions(incs[0]["id"])]
+    assert kinds[0] == ("restart", "failed") and ("rollback", "succeeded") in kinds, kinds
+    assert incs[0]["status"] == "resolved"
+    tl = [e["kind"] for e in db.timeline(incs[0]["id"])]
+    assert "rediagnosed" in tl and "escalated" not in [e.get("kind") for e in db.timeline(incs[0]["id"])]
+    rca = db.get_incident(incs[0]["id"])["rca"]
+    assert rca["fault"] == "bad_deploy" and rca["revised"] and rca["failed_attempts"][0]["kind"] == "restart"
