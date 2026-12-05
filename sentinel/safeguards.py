@@ -13,7 +13,8 @@ from .topology import TOPOLOGY, Topology
 
 MODES = ("observe", "assist", "autonomous")
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
-KINDS = ("restart", "scale", "rollback", "isolate", "unisolate", "clear_cache")
+KINDS = ("restart", "scale", "rollback", "isolate", "unisolate", "clear_cache", "set_config", "toggle_feature_flag",
+         "resize_pool", "shed_load", "circuit_break", "drain", "clear_queue", "traffic_shift", "remediation_plan")
 POLICY_PATH = os.path.join(os.path.dirname(__file__), "policy.yaml")
 
 
@@ -107,7 +108,7 @@ class Safeguards:
     def risk_for(self, kind: str, svc: str, params: dict | None = None) -> tuple[str, list[str]]:
         params = params or {}
         rp = self.policy.get("risk", {})
-        risk = rp.get(kind, "high")
+        risk = rp.get(kind, "critical")  # unknown kinds need a human
         reasons = [f"base risk of {kind} is {risk}"]
         if risk not in RISK_ORDER:
             risk = "critical"
@@ -116,9 +117,13 @@ class Safeguards:
             risk = "critical"
             reasons.append(f"scaling beyond the cap of {cap} replicas")
         stateful = set(self.policy.get("stateful_services", [])) | ({svc} if self.topo.is_stateful(svc) else set())
-        if svc in stateful and kind != "clear_cache":
-            risk = max_risk(risk, rp.get("stateful_min", "critical"))
-            reasons.append(f"{svc} is stateful (database tier): data-loss risk")
+        if svc in stateful:
+            if kind in set(rp.get("stateful_exempt", ["clear_cache"])):
+                risk = max_risk(risk, "medium")
+                reasons.append(f"{svc} is stateful but {kind} has no data-loss risk (capped at medium)")
+            else:
+                risk = max_risk(risk, rp.get("stateful_min", "critical"))
+                reasons.append(f"{svc} is stateful (database tier): data-loss risk")
         if svc in set(self.policy.get("protected_services", [])):
             risk = "critical"
             reasons.append(f"{svc} is protected")

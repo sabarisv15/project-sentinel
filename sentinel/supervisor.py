@@ -65,6 +65,34 @@ def default_specs() -> dict[str, dict[str, Any]]:
     return specs
 
 
+def tee_enabled() -> bool:
+    v = os.environ.get("SENTINEL_LOG_STDOUT")
+    return v == "1" if v is not None else bool(os.environ.get("K_SERVICE"))
+
+
+_LOUD = ("error", "warn", "traceback", "exception", "fatal", "panic", "critical")
+
+
+def _tee(name: str, kind: str | None, stream, out) -> None:
+    """Copy a child's output to its var/run/<name>.out file and, prefixed, to our stdout. Demo services are chatty:
+    only their warning/error lines go to stdout (everything still lands in the file)."""
+    try:
+        for raw in iter(stream.readline, b""):
+            out.write(raw)
+            out.flush()
+            line = raw.decode("utf-8", "replace").rstrip()
+            if kind == "service" and not any(w in line.lower() for w in _LOUD):
+                continue
+            print(f"[{name}] {line[:4000]}", flush=True)
+    except Exception as e:
+        print(f"[supervisor] tee {name} stopped: {e}", flush=True)
+    finally:
+        try:
+            out.close()
+        except Exception:
+            pass
+
+
 def http_ok(url: str, timeout: float = 1.0) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -99,9 +127,16 @@ class Proc:
             out = open(outdir / f"{self.name}.out", "ab")
             env = dict(os.environ)
             env.setdefault("PYTHONUNBUFFERED", "1")
-            self.p = subprocess.Popen(self.spec["cmd"], cwd=str(REPO), env=env, stdout=out, stderr=subprocess.STDOUT,
-                                      start_new_session=True)
-            out.close()
+            if tee_enabled():
+                # containers (Cloud Run sets K_SERVICE): forward child output to our stdout so it reaches the logs
+                self.p = subprocess.Popen(self.spec["cmd"], cwd=str(REPO), env=env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, start_new_session=True)
+                threading.Thread(target=_tee, args=(self.name, self.spec.get("kind"), self.p.stdout, out),
+                                 name=f"tee-{self.name}", daemon=True).start()
+            else:
+                self.p = subprocess.Popen(self.spec["cmd"], cwd=str(REPO), env=env, stdout=out,
+                                          stderr=subprocess.STDOUT, start_new_session=True)
+                out.close()
             self.started_ts = time.time()
             self.wanted = True
             (outdir / f"{self.name}.pid").write_text(str(self.p.pid))

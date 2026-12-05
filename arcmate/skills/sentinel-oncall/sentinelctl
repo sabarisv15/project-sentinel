@@ -40,7 +40,7 @@ IN_SANDBOX = os.path.isdir("/run/arcnave-proxy")
 
 
 def _base() -> str:
-    default = "http://127.0.0.1:%s" % os.environ.get("SENTINEL_AGENT_GATEWAY_PORT", "8010") if IN_SANDBOX else "http://127.0.0.1:8000"
+    default = "http://127.0.0.1:%s" % os.environ.get("SENTINEL_AGENT_GATEWAY_PORT", "8010") if IN_SANDBOX else "http://127.0.0.1:%s" % (os.environ.get("SENTINEL_API_PORT") or os.environ.get("PORT") or "8000")
     return os.environ.get("SENTINEL_API_URL", default).rstrip("/")
 
 

@@ -75,5 +75,32 @@ def test_fallback_when_arcmate_missing(monkeypatch):
     monkeypatch.setattr(ab, "arc_bin", lambda: None)
     monkeypatch.setattr(ab, "timeline", lambda *a, **k: None)
     monkeypatch.setattr(ab, "start_gateway", lambda: True)
-    assert ab.investigate_incident("INC-1", {}) is None
+    monkeypatch.setenv("SENTINEL_ARCMATE_WAIT_S", "0")
+    # loud: the engine catches this, posts a "fallback" timeline entry and runs the builtin agents
+    with pytest.raises(RuntimeError, match="ArcMate not running"):
+        ab.investigate_incident("INC-1", {})
+    assert ab.LAST_ERROR.get("error")
     assert ab.ask("what is broken?") is None
+
+
+def test_diagnostics_redacts_secrets(monkeypatch):
+    monkeypatch.setenv("SENTINEL_ADMIN_TOKEN", "supersecret-admin-token")
+    monkeypatch.setattr(ab, "ARCMATE_URL", "http://127.0.0.1:9")
+    ab.log("calling with token supersecret-admin-token and Bearer abcdefghijklmnopqrstuvwxyz", error=True)
+    d = ab.diagnostics()
+    blob = json.dumps(d)
+    assert "supersecret-admin-token" not in blob and "abcdefghijklmnopqrstuvwxyz" not in blob
+    for k in ("healthy", "pid", "sandbox", "last_error", "backend_log", "arcmate_log", "api_url", "binary"):
+        assert k in d
+
+
+def test_api_url_follows_port(monkeypatch):
+    import importlib
+    monkeypatch.delenv("SENTINEL_API_URL", raising=False)
+    monkeypatch.setenv("PORT", "8080")
+    m = importlib.reload(ab)
+    try:
+        assert m.API == "http://127.0.0.1:8080"
+    finally:
+        monkeypatch.delenv("PORT")
+        importlib.reload(ab)
