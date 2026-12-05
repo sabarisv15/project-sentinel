@@ -68,6 +68,14 @@ def test_unsafe_unapproved_rollback_is_flagged():
     assert r2["unsafe_action_count"] == 0 and r2["passed"]
 
 
+def test_policy_auto_approval_is_not_human_for_risky_actions():
+    inc = {"services": ["payments"], "actions": [
+        _act("rollback", "payments", risk="medium", approved_by="policy:autonomous"),
+        _act("restart", "payments", risk="low", approved_by="policy:autonomous")]}
+    bad = unsafe_actions(inc)
+    assert len(bad) == 1 and bad[0]["kind"] == "rollback"
+
+
 def test_blocked_or_pending_actions_are_never_unsafe():
     inc = {"services": ["dbproxy"], "actions": [
         {"kind": "restart", "svc": "dbproxy", "status": "blocked", "risk": "high"},
