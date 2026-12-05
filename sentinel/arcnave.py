@@ -491,7 +491,16 @@ class Mirror:
                 self.stats["failed"] += 1
                 self.stats["last_error"] = str(e)[:300]
 
+    DETAIL_STEPS = {"detected", "assigned", "investigating", "finding", "rca", "action", "resolved", "verified"}
+
     def _send(self, tid, ev: dict) -> None:
+        iid = ev.get("incident_id")
+        if isinstance(iid, int) and self.db is not None and "details_plain" not in ev and (
+                ev.get("kind") == "approval" or ev.get("step") in self.DETAIL_STEPS):
+            try:
+                ev = ev | {"details_plain": plain.details(self.db, iid, ev.get("step"))}
+            except Exception:
+                pass
         if tid == UNOWNED:
             code, r = post_unowned(to_event(ev), self.post_fn)
         else:
@@ -548,7 +557,7 @@ class Mirror:
         inc = self._incident(int(iid))
         owner, consults = self._assign(int(iid))
         base = {"incident_id": int(iid), "step": step, "severity": inc.get("severity"),
-                "status": inc.get("status"), "incident_title": inc.get("title"), "link": f"/ops/#/incidents/{iid}",
+                "status": inc.get("status"), "incident_title": inc.get("title"),
                 "source": "sentinel", "ts": e.get("ts") or time.time()}
         out: list[tuple[int, dict]] = self.flush(int(iid), force=True)  # keep the incident's order
         # one id source (the Sentinel incident id) and the incident's current title: announce retitles once
@@ -676,7 +685,7 @@ class Mirror:
             p["ts"] = self.inv_ts.setdefault(i, p["ts"])  # ONE investigating card per incident, updated in place
             out.append((owner, {
                 "incident_id": i, "step": "investigating", "kind": "incident_step", "severity": inc.get("severity"),
-                "status": inc.get("status"), "incident_title": inc.get("title"), "link": f"/ops/#/incidents/{i}",
+                "status": inc.get("status"), "incident_title": inc.get("title"),
                 "source": "sentinel", "ts": p["ts"], "helpers": hs,
                 "title": f"INC-{i}: investigating with {n} helper{'s' if n != 1 else ''}" if n else
                          f"INC-{i}: investigating",
@@ -859,7 +868,8 @@ def to_event(ev: dict) -> dict:
     out = {"kind": kind, "title": title, "body": body, "severity": sev, "source": "sentinel",
            "status": {"open": "open", "investigating": "investigating", "mitigating": "mitigated",
                       "resolved": "resolved"}.get(str(ev.get("status") or ""), str(ev.get("status") or "")) or None,
-           "data": {k: ev[k] for k in ("step", "incident_title", "severity", "report_url", "report_label", "helpers")
+           "data": {k: ev[k] for k in ("step", "incident_title", "severity", "report_url", "report_label", "helpers",
+                                     "details_plain")
                     if ev.get(k) is not None}}
     ts = float(ev.get("ts") or time.time())  # the ORIGINAL Sentinel event time, not the mirror post time
     if kind != "approval":
@@ -873,7 +883,6 @@ def to_event(ev: dict) -> dict:
         out["data"]["full"] = full  # "Open details" / "Show more" in the ArcNave card
     if iid is not None:
         out["incident_id"] = f"INC-{iid}"
-        out["link"] = ev.get("link") or f"/ops/#/incidents/{iid}"
     import hashlib
     # idempotency: one key per Sentinel event (incident, kind, original time, content) so a resync, a retry or an
     # instance restart never replays a card; a re-posted RCA (same text, new time) stays one card
