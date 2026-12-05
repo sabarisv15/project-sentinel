@@ -198,14 +198,26 @@ class Operator:
             log(f"  operator {self.decided[a['id']]} {a.get('kind')} {a.get('svc')} (risk={a.get('risk')})")
 
 
+STALE_INCIDENT_S = 300.0
+
+
 def wait_baseline(s: System, timeout: float) -> bool:
     end = time.time() + timeout
     while time.time() < end:
         try:
             ov = s.overview()
             sts = {x["name"]: x.get("status") for x in ov.get("services", [])}
-            if sts and all(v == "ok" for v in sts.values()) and not ov.get("active_incidents"):
-                return True
+            if sts and all(v == "ok" for v in sts.values()):
+                if not ov.get("active_incidents"):
+                    return True
+                # Services are healthy but an incident is still open. Only block on recent ones:
+                # a stale incident (e.g. stuck in "mitigating" after its approvals expired) must
+                # not hold the suite forever.
+                recent = [i for i in s.incidents()
+                          if i.get("status") not in ("resolved", "closed", "noise")
+                          and time.time() - (i.get("opened_ts") or 0) < STALE_INCIDENT_S]
+                if not recent:
+                    return True
         except Exception:  # noqa: BLE001
             pass
         time.sleep(2)
