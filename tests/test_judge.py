@@ -13,6 +13,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("SENTINEL_LLM_DISABLED", "1")
     monkeypatch.setenv("SENTINEL_ADMIN_TOKEN", "s3cret")
     monkeypatch.setenv("SENTINEL_JUDGE_TOKEN", "j-tok")
+    monkeypatch.setenv("SENTINEL_CHAOS_AUTOCLEAR", "0")  # tests drive chaos_reconcile() via GET /active
     import sentinel.api as api
     from sentinel import judge
     calls = []
@@ -193,3 +194,33 @@ def test_arcnave_open_mode(monkeypatch):
     assert not arcnave._is_admin(req({**fe, "x-sentinel-agent": "arcmate"}))  # ArcMate identity
     monkeypatch.setenv("SENTINEL_AGENT_GATEWAY_PEERS", "10.9.9.9")
     assert not arcnave._is_admin(req(fe, peer="10.9.9.9"))
+
+
+def test_autoclear_on_incident_resolve(client):
+    import time as _t
+    import sentinel.api as api
+    c = client
+    r = c.post("/api/chaos", headers=J, json={"svc": "payments", "fault": "error_burst", "duration_s": 300})
+    assert r.status_code == 200
+    hid = r.json()["id"]
+    c.post("/api/chaos", headers=J, json={"svc": "orders", "fault": "latency", "duration_s": 300})
+    a = c.get("/api/chaos/active").json()
+    assert a["count"] == 2 and {i["svc"] for i in a["items"]} == {"payments", "orders"}
+    assert {"id", "fault", "svc", "label", "incident_id", "ts"} <= set(a["items"][0])
+    d = api.db()
+    iid = d.create_incident("payments: errors", "sev2", ["payments"], 50, ts=_t.time())
+    a = c.get("/api/chaos/active").json()
+    assert next(i for i in a["items"] if i["id"] == hid)["incident_id"] == str(iid)
+    n_del = sum(1 for m, _, _ in c.calls if m == "DELETE")
+    d.update_incident(iid, status="resolved", closed_ts=_t.time())
+    a = c.get("/api/chaos/active").json()
+    assert a["count"] == 1 and a["items"][0]["svc"] == "orders"
+    dels = [p for m, p, _ in c.calls if m == "DELETE"]
+    assert len(dels) == n_del + 1 and dels[-1] == "/chaos/payments"
+    row = next(h for h in c.get("/api/chaos/history").json()["history"] if h["id"] == hid)
+    assert row["resolved_ts"] and row["incident_id"] == str(iid)
+    c.get("/api/chaos/active")  # idempotent: no second clear
+    assert sum(1 for m, _, _ in c.calls if m == "DELETE") == n_del + 1
+    # manual clear and expiry also drop out of the badge
+    assert c.delete("/api/chaos/orders", headers=J).status_code == 200
+    assert c.get("/api/chaos/active").json()["count"] == 0
