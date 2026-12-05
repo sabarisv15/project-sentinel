@@ -97,10 +97,11 @@ def test_diagnostics_redacts_secrets(monkeypatch):
 def test_api_url_follows_port(monkeypatch):
     import importlib
     monkeypatch.delenv("SENTINEL_API_URL", raising=False)
+    monkeypatch.delenv("SENTINEL_API_PORT", raising=False)  # the Makefile exports it
     monkeypatch.setenv("PORT", "8080")
     m = importlib.reload(ab)
     try:
         assert m.API == "http://127.0.0.1:8080"
     finally:
-        monkeypatch.delenv("PORT")
+        monkeypatch.undo()
         importlib.reload(ab)
