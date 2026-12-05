@@ -1,0 +1,7 @@
+# gcloud builds submit upload filter (without this file gcloud would use .gitignore and drop vendor/arc)
+.git
+.venv
+var/
+**/node_modules/
+dashboard/dist/
+**/__pycache__/

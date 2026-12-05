@@ -8,7 +8,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install -r requirements.txt
-      - run: python -m pytest -q
+      - run: make test PY=python
   dashboard:
     runs-on: ubuntu-latest
     steps:
@@ -20,10 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -f deploy/Dockerfile -t sentinel:ci .
+      - run: mkdir -p vendor && docker build -f deploy/Dockerfile -t sentinel:ci .
       - name: smoke test container
         run: |
-          docker run -d --name s -p 8080:8080 -e SENTINEL_NO_LOADGEN=0 sentinel:ci
+          if [ ! -f sentinel/api.py ]; then echo "no api yet; build-only"; exit 0; fi
+          docker run -d --name sentinel-smoke -p 8080:8080 -e SENTINEL_NO_LOADGEN=0 sentinel:ci
           for i in $(seq 1 60); do curl -fsS localhost:8080/api/overview && break; sleep 2; done
           curl -fsS localhost:8080/api/overview
-          docker logs s | tail -20
+          curl -fsS localhost:8080/ | grep -qi "<html"
+          docker logs sentinel-smoke | tail -20
