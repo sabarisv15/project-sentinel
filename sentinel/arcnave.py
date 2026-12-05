@@ -46,6 +46,10 @@ PALETTES = ["coral", "teal", "indigo", "amber", "plum", "leaf", "slate", "sky"]
 SHAPES = ["circle", "bracket", "slash", "asterisk", "plus", "quote", "times", "equals"]
 
 
+def _log(msg: str) -> None:
+    print(f"[arcnave] {msg}", flush=True)
+
+
 def enabled() -> bool:
     v = os.environ.get("SENTINEL_ARCNAVE", "").strip().lower()
     if v in ("0", "false", "off", "no"):
@@ -154,15 +158,24 @@ def sync_teammates(fleet_list: list[dict]) -> dict:
         aid = ids.get(fid, fid)
         prof = _profile(t)
         if aid in have:
-            _am("PATCH", f"/v1/teammates/{aid}", {k: prof[k] for k in ("name", "role", "instructions", "scope")})
+            code, c = _am("PATCH", f"/v1/teammates/{aid}", {k: prof[k] for k in ("name", "role", "instructions",
+                                                                                  "scope")})
+            if code not in (200, 201):
+                _log(f"PATCH /v1/teammates/{aid} -> {code} {str(c)[:300]}")
             ids[fid] = aid
             continue
         code, c = _am("POST", "/v1/teammates", prof | {"id": fid})
         if code in (200, 201) and isinstance(c, dict):
             got = str((c.get("teammate") or {}).get("id") or fid)
             ids[fid] = got
-    _am("PUT", "/v1/workspace/name", {"workspace": WORKSPACE, "name": WORKSPACE_NAME})
+            _log(f"created ArcMate {got} ({prof['name']})")
+        else:
+            _log(f"POST /v1/teammates id={fid} -> {code} {str(c)[:300]}")
+    code, c = _am("PUT", "/v1/workspace/name", {"workspace": WORKSPACE, "name": WORKSPACE_NAME})
+    if code not in (200, 201):
+        _log(f"PUT /v1/workspace/name -> {code} {str(c)[:200]}")
     _save_ids(ids)
+    _log(f"sync done: {len(fleet_list)} fleet teammates -> ArcMates {sorted(ids.values())}")
     return {"ok": True, "ids": ids}
 
 
@@ -170,7 +183,9 @@ def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.
     """Runs next to the supervised ArcMate (arcmate_backend.serve): keeps the ArcNave teammates in step with the fleet
     (onboarding can add teammates at any time). ``api_get(path)`` -> (code, json) against the Sentinel API."""
     last = None
+    n = 0
     while not (stop and stop.is_set()):
+        n += 1
         try:
             code, d = api_get("/teammates")
             lst = d.get("teammates") if isinstance(d, dict) else d
@@ -178,12 +193,18 @@ def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.
                 sig = json.dumps([(t.get("id"), t.get("name"), t.get("role"), t.get("scope")) for t in lst],
                                  sort_keys=True, default=str)
                 if sig != last:
+                    _log(f"sync attempt {n}: {len(lst)} fleet teammates")
                     res = sync_teammates(lst)
                     if res.get("ok"):
                         last = sig
-        except Exception:
-            pass
-        (stop or threading.Event()).wait(every_s)
+                    else:
+                        _log(f"sync attempt {n} failed: {res.get('error')}")
+            elif n == 1 or n % 10 == 0:
+                _log(f"sync attempt {n}: GET /api/teammates -> {code} {str(d)[:200]}")
+        except Exception as e:
+            _log(f"sync attempt {n} error: {e}")
+        # until the first successful sync, retry fast (API / ArcMate still booting)
+        (stop or threading.Event()).wait(every_s if last is not None else 3.0)
 
 
 # ------------------------------------------------------------------------------------------ chat mirror
@@ -690,6 +711,19 @@ def build_router():
                 part.startswith(".") for part in p.relative_to(root).parts):
             return JSONResponse({"error": "no such file"}, status_code=404)
         return FileResponse(p, filename=p.name, media_type=_mime(p.name))
+
+    @router.post("/api/arcnave/resync")
+    async def resync(request: Request):
+        """Admin: mirror the fleet into ArcMates now (normally done every 30 s by the ArcMate process)."""
+        if not _is_admin(request):
+            return JSONResponse({"error": "admin token required"}, status_code=401)
+        import asyncio
+        try:
+            from .teammates import get_registry
+            lst = get_registry().list()
+        except Exception as e:
+            return JSONResponse({"error": f"fleet unavailable: {e}"}, status_code=503)
+        return await asyncio.to_thread(sync_teammates, lst)
 
     @router.get("/api/arcnave/status")
     def status():
