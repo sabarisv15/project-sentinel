@@ -700,7 +700,7 @@ def _is_admin(request) -> bool:
     if not want:
         return True  # local dev without a token: same rule as the Sentinel API
     from . import judge
-    if judge.open_mode():
+    if judge.is_open(request):
         return True  # SENTINEL_OPEN=1: everyone gets full rights (only loose throttles apply)
     import hmac
     # judges (SENTINEL_JUDGE_TOKEN) may chat, upload and approve in the ArcMates app too

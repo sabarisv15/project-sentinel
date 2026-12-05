@@ -146,14 +146,22 @@ def test_open_mode_full_admin(client, monkeypatch):
     r = c.post("/api/mode", json={"mode": "supervised"})
     assert r.status_code == 401 and r.json()["detail"] == judge.ADMIN_ONLY_MSG
     assert c.post("/api/mode", headers=J, json={"mode": "supervised"}).json()["detail"] == judge.ADMIN_ONLY_MSG
+    FE = {"X-Forwarded-For": "203.0.113.9"}  # through the Cloud Run front end
     for k in ("SENTINEL_OPEN", "SENTINEL_OPEN_JUDGE"):
         monkeypatch.setenv(k, "1")
-        w = c.get("/api/auth/whoami").json()
+        w = c.get("/api/auth/whoami", headers=FE).json()
         assert w["role"] == "admin" and w["open"] and w["via"] == "open" and not w["read_only"]
-        assert not w["auth_required"] and c.get("/api/mode").json()["auth_required"] is False
-        assert c.post("/api/mode", json={"mode": "supervised"}).status_code not in (401, 403)
-        assert c.post("/api/killswitch", json={"on": False}).status_code not in (401, 403)
-        assert c.patch("/api/teammates/1", json={"role": "x"}).status_code not in (401, 403)
+        assert not w["auth_required"] and c.get("/api/mode", headers=FE).json()["auth_required"] is False
+        assert c.post("/api/mode", headers=FE, json={"mode": "supervised"}).status_code not in (401, 403)
+        assert c.post("/api/killswitch", headers=FE, json={"on": False}).status_code not in (401, 403)
+        assert c.patch("/api/teammates/1", headers=FE, json={"role": "x"}).status_code not in (401, 403)
+        # no front end (in-container / loopback) or ArcMate identity: no open grant
+        assert c.get("/api/auth/whoami").json()["role"] == "anonymous"
+        assert c.post("/api/actions/1/approve", json={}).status_code == 401
+        assert c.post("/api/actions/1/approve", headers={**FE, "X-Sentinel-Agent": "arcmate"},
+                      json={}).status_code == 401
+        assert c.post("/api/mode", headers={**FE, "X-Sentinel-Agent": "arcmate"},
+                      json={"mode": "autonomous"}).status_code == 401
         monkeypatch.delenv(k)
     monkeypatch.setenv("SENTINEL_OPEN", "1")
     # loose chaos throttle per client IP (X-Forwarded-For), 1 per 3 s; other IPs and token holders unaffected
@@ -173,7 +181,15 @@ def test_arcnave_open_mode(monkeypatch):
     monkeypatch.setenv("SENTINEL_ADMIN_TOKEN", "s3cret")
     monkeypatch.delenv("SENTINEL_OPEN", raising=False)
     monkeypatch.delenv("SENTINEL_OPEN_JUDGE", raising=False)
-    req = SimpleNamespace(headers={}, query_params={}, cookies={})
-    assert not arcnave._is_admin(req)
+    def req(headers, peer="169.254.1.1"):
+        return SimpleNamespace(headers=headers, query_params={}, cookies={}, client=SimpleNamespace(host=peer))
+    fe = {"x-forwarded-for": "203.0.113.9"}
+    assert not arcnave._is_admin(req(fe))
     monkeypatch.setenv("SENTINEL_OPEN", "1")
-    assert arcnave._is_admin(req)
+    assert arcnave._is_admin(req(fe))
+    assert not arcnave._is_admin(req({}))  # no front end
+    assert not arcnave._is_admin(req(fe, peer="127.0.0.1"))  # in-container / loopback
+    assert not arcnave._is_admin(req(fe, peer="::1"))
+    assert not arcnave._is_admin(req({**fe, "x-sentinel-agent": "arcmate"}))  # ArcMate identity
+    monkeypatch.setenv("SENTINEL_AGENT_GATEWAY_PEERS", "10.9.9.9")
+    assert not arcnave._is_admin(req(fe, peer="10.9.9.9"))

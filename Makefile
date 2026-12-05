@@ -16,7 +16,7 @@ dev-noapi:      ## everything except the API (run `make api` separately)
 	SENTINEL_NO_API=1 $(PY) -m sentinel.supervisor
 
 api:
-	$(LLM_WRAP) $(PY) -m uvicorn sentinel.api:app --port $(PORT)
+	$(LLM_WRAP) $(PY) -m uvicorn sentinel.api:app --port $(PORT) --no-proxy-headers
 
 test:
 	$(PY) -m pytest -q

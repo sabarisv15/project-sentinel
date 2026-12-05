@@ -555,15 +555,15 @@ async def chaos_delete(svc: str):
 
 
 @app.get("/api/mode")
-def get_mode():
+def get_mode(request: Request):
     return {"mode": engine().safe.mode, "killswitch": engine().safe.killswitch,
-            "auth_required": bool(os.environ.get("SENTINEL_ADMIN_TOKEN")) and not _open_mode(),
-            "open": _open_mode()}
+            "auth_required": bool(os.environ.get("SENTINEL_ADMIN_TOKEN")) and not _open_mode(request),
+            "open": _open_mode(request)}
 
 
-def _open_mode() -> bool:
+def _open_mode(request: Request) -> bool:
     from . import judge
-    return judge.open_mode()
+    return judge.is_open(request)
 
 
 @app.post("/api/mode", dependencies=AUTH)

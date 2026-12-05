@@ -60,7 +60,7 @@ def default_specs() -> dict[str, dict[str, Any]]:
     if os.environ.get("SENTINEL_NO_API") != "1" and (REPO / "sentinel" / "api.py").exists():
         host = os.environ.get("SENTINEL_API_HOST", "127.0.0.1")
         specs["api"] = {"cmd": [PY, "-m", "uvicorn", "sentinel.api:app", "--host", host, "--port", str(api_port()),
-                                "--log-level", "warning"], "kind": "infra",
+                                "--log-level", "warning", "--no-proxy-headers"], "kind": "infra",
                         "health": f"http://127.0.0.1:{api_port()}/api/overview"}
     return specs
 

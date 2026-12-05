@@ -84,15 +84,34 @@ def token_role(request) -> str:
     return "anonymous"
 
 
+_LOCAL_PEERS = {"127.0.0.1", "::1", "localhost", "0.0.0.0", ""}
+
+
+def from_front_end(request) -> bool:
+    """True only for requests that came through the Cloud Run front end: X-Forwarded-For is present, the direct
+    peer is not loopback / in-container (the API runs with --no-proxy-headers so the peer is the real socket
+    peer), and the request carries no ArcMate agent identity. An ArcMate can never get the open grant."""
+    h = request.headers
+    if not (h.get("x-forwarded-for") or "").strip():
+        return False
+    if h.get("x-sentinel-agent") or h.get("x-arcmate-session") or h.get("x-arcmate-agent"):
+        return False
+    peer = getattr(getattr(request, "client", None), "host", None) or ""
+    extra = {p.strip() for p in os.environ.get("SENTINEL_AGENT_GATEWAY_PEERS", "").split(",") if p.strip()}
+    if peer in _LOCAL_PEERS or peer in extra or peer.startswith("127.") or peer.startswith("::ffff:127."):
+        return False
+    return True
+
+
 def role_of(request) -> str:
-    """admin | judge | anonymous. With SENTINEL_OPEN=1 everyone without a token is admin."""
+    """admin | judge | anonymous. With SENTINEL_OPEN=1 an anonymous browser request through the front end is admin."""
     r = token_role(request)
-    return "admin" if r == "anonymous" and open_mode() else r
+    return "admin" if r == "anonymous" and is_open(request) else r
 
 
 def is_open(request) -> bool:
-    """Anonymous caller with admin rights via SENTINEL_OPEN (gets the loose safety throttles)."""
-    return open_mode() and token_role(request) == "anonymous"
+    """Anonymous front-end caller with admin rights via SENTINEL_OPEN (gets the loose safety throttles)."""
+    return open_mode() and token_role(request) == "anonymous" and from_front_end(request)
 
 
 def client_ip(request) -> str:
@@ -148,8 +167,8 @@ def whoami(request) -> dict:
     r = role_of(request)
     if r == "anonymous" and not auth_required():
         r = "admin"  # open dev mode: no admin token configured
-    return {"role": r, "auth_required": auth_required() and not open_mode(), "open": open_mode(),
-            "via": "token" if token_role(request) != "anonymous" else ("open" if open_mode() else "none"),
+    return {"role": r, "auth_required": auth_required() and not is_open(request), "open": is_open(request),
+            "via": "token" if token_role(request) != "anonymous" else ("open" if is_open(request) else "none"),
             "read_only": r == "anonymous",
             "judge_enabled": bool(os.environ.get("SENTINEL_JUDGE_TOKEN")) or open_mode(),
             "scopes": ["*"] if r == "admin" else (JUDGE_SCOPES if r == "judge" else [])}
