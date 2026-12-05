@@ -36,18 +36,8 @@ WORKSPACE = os.environ.get("SENTINEL_ARCNAVE_WORKSPACE", "default")
 WORKSPACE_NAME = os.environ.get("SENTINEL_ARCNAVE_WORKSPACE_NAME", "Sentinel")
 # the ArcNave harness UI (with the ArcMates sidebar); /app/teammates/ on builds before it landed
 def _ui_path() -> str:
-    """/app/harness/ once the bundled ArcNave UI has the ArcMates sidebar, else the standalone /app/teammates/."""
-    if os.environ.get("SENTINEL_ARCNAVE_UI_PATH"):
-        return os.environ["SENTINEL_ARCNAVE_UI_PATH"]
-    b = os.environ.get("SENTINEL_ARC_BIN") or ""
-    web = Path(os.environ.get("ARCMATE_WEB_DIR") or (Path(b).resolve().parent / "apps" / "web" if b else "."))
-    try:
-        for f in (web / "harness").rglob("*.js"):
-            if "/v1/teammates" in f.read_text(errors="ignore"):
-                return "/app/harness/"
-    except OSError:
-        pass
-    return "/app/teammates/" if (web / "teammates").is_dir() else "/app/harness/"
+    """The ArcNave harness UI (ArcMates sidebar, #/m/<id> chats); SENTINEL_ARCNAVE_UI_PATH overrides."""
+    return os.environ.get("SENTINEL_ARCNAVE_UI_PATH") or "/app/harness/"
 
 
 UI_PATH = _ui_path()
