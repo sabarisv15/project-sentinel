@@ -40,7 +40,8 @@ SIGNAL_WORDS: dict[str, tuple[str, ...]] = {
     "cost": ("cost", "spend", "bill"),
     "capacity": ("capacity", "scale", "traffic spike", "rps"),
 }
-ACTIONS = ("restart", "clear_cache", "scale", "rollback", "isolate")
+ACTIONS = ("restart", "clear_cache", "scale", "rollback", "isolate", "set_config", "toggle_feature_flag",
+           "resize_pool", "shed_load", "circuit_break", "drain", "clear_queue", "traffic_shift")
 DEFAULT_P95 = {"gateway": 60.0, "orders": 45.0, "payments": 40.0, "inventory": 25.0, "dbproxy": 15.0}
 ORDER = ("scope", "thresholds", "autonomy", "escalation", "hours", "signals", "runbook", "schedule")
 ACCEPT = re.compile(r"^\s*(accept|yes|y|ok|okay|sure|default|defaults|looks good|lgtm|confirm|fine)\b", re.I)
@@ -120,12 +121,71 @@ def propose_thresholds(services: list[str], db: Any = None, factor: float = 2.5)
     return out
 
 
-def default_autonomy(services: list[str], topo: Topology = TOPOLOGY) -> tuple[list[str], list[str]]:
-    auto = [f"{a} {s}" for s in services if not topo.is_stateful(s) for a in ("restart", "clear_cache")]
-    auto += ["scale up to 3 replicas"]
-    human = ["rollback", "isolate", "scale above 3 replicas"]
-    human += [f"any action on {s} (stateful)" for s in services if topo.is_stateful(s)]
-    return auto, human
+def _applies(kind: str, svc: str, spec: dict, topo: Topology) -> bool:
+    """Is catalog action ``kind`` relevant to ``svc``? (service-restricted actions, deps for circuit_break)."""
+    if spec.get("services") and svc not in spec["services"]:
+        return False
+    if kind == "circuit_break" and not topo.deps(svc):
+        return False
+    if kind == "set_config":
+        from .actions import CONFIG_BOUNDS
+        return any(not b.get("services") or svc in b["services"] for b in CONFIG_BOUNDS.values())
+    return True
+
+
+def default_autonomy(services: list[str], topo: Topology = TOPOLOGY,
+                     policy: dict | None = None) -> tuple[list[str], list[str]]:
+    """Split the action catalog for ``services`` into auto-heal vs critical (needs a human).
+
+    Derived from the live policy tiers (safeguards.risk_for: base risk, stateful_min / stateful_exempt, protected
+    services, scale cap) and the risks the policy lets run unattended in autonomous mode (approval.autonomous)."""
+    from .actions import CATALOG
+    from .safeguards import Safeguards, load_policy
+
+    pol = policy or load_policy()
+    sg = Safeguards(pol, topo)
+    auto_risks = set((pol.get("approval") or {}).get("autonomous") or ["low"])
+    cap = int((pol.get("risk") or {}).get("max_auto_replicas", 4))
+    auto: dict[str, list[str]] = {}
+    human: dict[str, list[str]] = {}
+    for kind, spec in CATALOG.items():
+        if kind in ("remediation_plan", "unisolate"):  # meta / undo-only: judged by their steps
+            continue
+        for svc in services:
+            if not _applies(kind, svc, spec, topo):
+                continue
+            params = {"replicas": cap} if kind == "scale" else {}
+            risk, _ = sg.risk_for(kind, svc, params)
+            (auto if risk in auto_risks else human).setdefault(kind, []).append(svc)
+
+    def fmt(groups: dict[str, list[str]]) -> list[str]:
+        out = []
+        for kind, svcs in groups.items():
+            name = f"scale up to {cap} replicas" if kind == "scale" else kind
+            out.append(f"{name} (all in scope)" if svcs == list(services) and len(services) > 1
+                       else f"{name} ({', '.join(svcs)})")
+        return out
+
+    special = [x for x in services if topo.is_stateful(x) or x in set(pol.get("stateful_services") or [])
+               or x in set(pol.get("protected_services") or [])]
+    a = fmt(auto)
+    h = fmt({k: [x for x in v if x not in special] for k, v in human.items()
+             if any(x not in special for x in v)})
+    for x in special:  # one readable line per stateful/protected service
+        kinds = [k for k, v in human.items() if x in v]
+        if kinds:
+            why = "protected" if x in set(pol.get("protected_services") or []) else "stateful: data-loss risk"
+            h.append(f"{x} ({why}): {', '.join(kinds)}")
+    if any(x not in special for x in auto.get("scale", []) + human.get("scale", [])):
+        h.append(f"scale above {cap} replicas")  # beyond the cap is always critical
+    cr = pol.get("critical") or {}
+    if "min_confidence" in cr:
+        h.append(f"any action when RCA confidence < {cr['min_confidence']:g} or no RCA")
+    if "max_failed_attempts" in cr:
+        h.append(f"any action after {cr['max_failed_attempts']} failed recovery attempts")
+    if int(cr.get("max_targets", 1)) >= 1:
+        h.append(f"any action touching more than {int(cr.get('max_targets', 1))} service at once")
+    return a, h
 
 
 # ------------------------------------------------------------------------------------------- questions
