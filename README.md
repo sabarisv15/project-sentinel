@@ -53,17 +53,13 @@ Open the [live demo](https://sentinel-529734450503.asia-south1.run.app), then:
 |---|---|
 | ![The red Break something button](docs/img/56-break-button.png) | ![A plain-English explanation of a resolved incident](docs/img/57-what-happened.png) |
 
-| An ArcMate's chat | Asking the chat what happened |
+| An ArcMate's chat after a fix | Making a new ArcMate |
 |---|---|
-| ![An ArcMate's chat with incident events and a jump-to-latest button](docs/img/52-jump-latest.png) | ![Asking an ArcMate what happened](docs/img/58-chat-what-happened.png) |
+| ![Orders Keeper's chat with a resolved incident and its What happened panel open](docs/img/58-chat-what-happened.png) | ![The New ArcMate dialog asking what job the ArcMate should do](docs/img/59-new-arcmate.png) |
 
 | The ⋯ menu (rename, archive, delete) | Wide screen layout |
 |---|---|
 | ![ArcMate menu with rename, edit, pause, archive and delete](docs/img/45-mate-menu.png) | ![Three-column overview at 1600 px](docs/img/55-dashboard-1600-3col.png) |
-
-Some screenshots were taken before the ArcMates got their current names: Payments On-call is now Payments
-Buddy, Edge & Orders Guardian is Orders Keeper, Database Guardian is Data Keeper, Release Guard is Release
-Checker and Cost & Capacity Analyst is Cost Saver.
 
 The older Sentinel ops dashboard is still available at [/ops](https://sentinel-529734450503.asia-south1.run.app/ops)
 as a legacy view.
