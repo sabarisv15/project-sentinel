@@ -93,7 +93,10 @@ permissions:
   default_mode: default
   allow: []
   ask: []
-  deny: []
+  # defense in depth (the real boundary is the network-isolated sandbox + agent gateway + Sentinel API auth):
+  # no raw HTTP clients, no process control, no cloud CLIs
+  deny: ["Bash(curl *)", "Bash(wget *)", "Bash(nc *)", "Bash(kill *)", "Bash(pkill *)", "Bash(killall *)",
+         "Bash(gcloud *)", "Bash(docker *)", "Bash(kubectl *)", "Bash(systemctl *)", "Bash(sudo *)"]
   additional_directories: []
 
 fixes:
