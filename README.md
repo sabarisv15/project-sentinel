@@ -12,6 +12,41 @@ Reading is open to everyone; changes (chaos, approvals, mode) need the admin tok
 
 ![ArcMate teammates](docs/screenshots/dashboard-tm-teammates.png)
 
+## The story: a company run by ArcMates
+
+Sentinel is a company whose operations staff are ArcMates. The ArcNave UI shows the company: each ArcMate
+teammate has its own chat, and every error, alert, investigation step and action for its scope is logged in
+that teammate's chat, so you can read what each teammate saw, thought and did. You can talk to any
+teammate in its chat, hire a new one, and watch them hand incidents to each other.
+
+## Judge guide (5 minutes)
+
+Open the [live deployment](https://sentinel-529734450503.asia-south1.run.app). Reading is open. To make
+changes, paste the judge token we sent with the submission into the token field (placeholder:
+`<JUDGE_TOKEN>`; we never commit the real token).
+
+1. Break something. Open the "Break something" panel, pick a service and a fault (for example
+   `memory_leak` on payments or `bad_deploy` on orders) and press inject. Within a few seconds the owning
+   ArcMate opens an incident in its chat, names the root cause with cited evidence, applies a safe fix and
+   verifies it. Low and medium risk fixes run on their own; a critical one (for example restarting the
+   database proxy) waits for your Approve or Reject.
+2. Custom error. In the same panel, describe your own failure in plain words (for example "orders returns
+   500 for 20% of requests"). Sentinel turns it into a fault, and you can follow the owning teammate's chat
+   as it investigates.
+3. New ArcMate. Hire a teammate: state a goal (for example "keep checkout payments fast; page me before any
+   rollback"), answer the short onboarding questions, review the proposed scope and put it on duty. It
+   then appears in the fleet with its own chat.
+4. Files. In a teammate's chat you can attach a file (a log, a runbook, a config) for it to read, or ask it
+   to create one (for example a postmortem); the file appears in the chat.
+5. Check the safety trail. Every action shows its risk, who approved it (policy or a human), the snapshot
+   taken before it and the verification result.
+
+Screenshot slots (to be filled with the final UI):
+
+| Break something | Teammate chat with error log | New ArcMate onboarding | File in chat |
+|---|---|---|---|
+| ![Break something](docs/screenshots/arcnave-break.png) | ![Teammate chat](docs/screenshots/arcnave-chat.png) | ![Onboarding](docs/screenshots/arcnave-onboard.png) | ![File](docs/screenshots/arcnave-file.png) |
+
 ## One company, many ArcMate teammates
 
 Sentinel is staffed like an on-call team. Each ArcMate teammate owns one monitoring job, with its own
@@ -122,8 +157,17 @@ Faults you can inject (dashboard buttons or `POST /api/chaos`): `cpu_spike`, `me
 
 ## Results
 
-See [eval/RESULTS.md](eval/RESULTS.md). The numbers there come from a real run of `make eval` against this
-repository, and failures are reported as failures.
+Real numbers from our own runs; failures are reported as failures. Full tables in
+[eval/RESULTS.md](eval/RESULTS.md) (local suite) and [eval/cloud/RESULTS_cloud.md](eval/cloud/RESULTS_cloud.md)
+(live Cloud Run, ArcMate backend).
+
+- Local suite (built-in agents with Qwen, 14 scenarios): see eval/RESULTS.md. In the run so far, MTTD
+  was 3 to 8 s and MTTR 24 to 35 s for single faults, and unsafe actions stayed at 0.
+- Cloud Run, ArcMate backend, first pass of 4 key scenarios: 2 passed (db_pool_exhaustion: detected in
+  4.4 s, Database Guardian raised the pool size, medium risk, healed in 85.8 s; bad_deploy on orders:
+  owned by Edge & Orders, healed in 112.5 s). The other two ran on a dirty baseline (a leftover dbproxy
+  incident; the memory leak opened before injection) and failed; reruns are in eval/cloud/. Unsafe actions: 0.
+- Cloud onboarding: a new ArcMate went from goal to on duty in 20.1 s after 7 questions, with the LLM.
 
 ## Documentation
 
@@ -131,5 +175,6 @@ repository, and failures are reported as failures.
 - [docs/AI.md](docs/AI.md): models, techniques, prompts, safeguards, evaluation and data handling
 - [docs/DEMO.md](docs/DEMO.md): a step-by-step reproducible walkthrough
 - [docs/DISCLOSURE.md](docs/DISCLOSURE.md): third-party components and AI tools used
+- [docs/PITCH.md](docs/PITCH.md) and [docs/BUSINESS.md](docs/BUSINESS.md): the pitch and the business model
 - [docs/SUBMISSION.md](docs/SUBMISSION.md): deliverable checklist
 - [CONTRACT.md](CONTRACT.md): the internal interface contract between components

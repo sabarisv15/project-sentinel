@@ -42,6 +42,10 @@ eval suite on the demo system ([eval/RESULTS.md](../eval/RESULTS.md)).
 
 ## Pricing sketch: pay per ArcMate teammate
 
+The product is a company staffed by ArcMates: customers hire teammates the way they hire on-call staff, and
+each teammate keeps an auditable chat log of every error it handled and every action it took. Onboarding a
+new teammate took 20.1 s on our Cloud Run deployment, so adding a seat is self-serve.
+
 Sentinel is sold the way a company staffs on-call: you "hire" ArcMate teammates, and each one owns a
 monitoring job with its own scope, schedule, autonomy level and brief. Every incident is routed to the
 teammate that owns the root-cause service, and teammates whose scope is impacted are consulted.

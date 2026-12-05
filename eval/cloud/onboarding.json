@@ -1,0 +1,113 @@
+{
+ "api": "https://sentinel-529734450503.asia-south1.run.app",
+ "goal": "Keep checkout payments fast and error-free; page me before any rollback",
+ "elapsed_s": 20.1,
+ "questions_answered": 7,
+ "llm_used": true,
+ "scope": {
+  "services": [
+   "orders",
+   "payments",
+   "inventory",
+   "dbproxy"
+  ],
+  "signals": [
+   "errors"
+  ]
+ },
+ "status": "on_duty",
+ "on_duty": true,
+ "teammate_id": 6,
+ "steps": [
+  {
+   "step": "start",
+   "inferred": {
+    "services": [
+     "orders",
+     "payments",
+     "inventory",
+     "dbproxy"
+    ],
+    "deps": [
+     {
+      "from": "orders",
+      "to": "payments"
+     },
+     {
+      "from": "orders",
+      "to": "inventory"
+     },
+     {
+      "from": "payments",
+      "to": "dbproxy"
+     }
+    ],
+    "thresholds": {
+     "orders": {
+      "p95_ms": 500,
+      "error_rate": 0.02,
+      "why": "observed p95 baseline 200 ms (30 min median) x2.5 = 500 ms, rounded to 500 ms; error rate floor -> 2.0% so normal noise does not page."
+     },
+     "payments": {
+      "p95_ms": 120,
+      "error_rate": 0.02,
+      "why": "observed p95 baseline 49 ms (30 min median) x2.5 = 122 ms, rounded to 120 ms; error rate floor -> 2.0% so normal noise does not page."
+     },
+     "inventory": {
+      "p95_ms": 50,
+      "error_rate": 0.02,
+      "why": "observed p95 baseline 22 ms (30 min median) x2.5 = 55 ms, rounded to 50 ms; error rate floor -> 2.0% so normal noise does not page."
+     },
+     "dbproxy": {
+      "p95_ms": 60,
+      "error_rate": 0.02,
+      "why": "observed p95 baseline 24 ms (30 min median) x2.5 = 60 ms, rounded to 60 ms; error rate floor -> 2.0% so normal noise does not page."
+     }
+    },
+    "signals": [
+     "errors"
+    ]
+   },
+   "questions": [
+    "scope",
+    "thresholds"
+   ]
+  },
+  {
+   "step": "answer",
+   "question": "scope",
+   "answer": "accept"
+  },
+  {
+   "step": "answer",
+   "question": "thresholds",
+   "answer": "accept"
+  },
+  {
+   "step": "answer",
+   "question": "autonomy",
+   "answer": "accept"
+  },
+  {
+   "step": "answer",
+   "question": "escalation",
+   "answer": "#oncall-payments on Slack"
+  },
+  {
+   "step": "answer",
+   "question": "hours",
+   "answer": "no window"
+  },
+  {
+   "step": "answer",
+   "question": "runbook",
+   "answer": "none"
+  },
+  {
+   "step": "answer",
+   "question": "schedule",
+   "answer": "accept"
+  }
+ ],
+ "cleanup_deleted": true
+}

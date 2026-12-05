@@ -6,6 +6,9 @@ event (5 December 2026, 09:00 IST to 6 December 2026, 09:00 IST).
 
 ## Pre-existing work by the team
 
+In short: the arc-harness engine (the Rust agent loop) predates the event. ArcMate and all of Sentinel were
+built inside the hackathon window.
+
 | Component | What it is | Origin and license | How Sentinel uses it |
 |---|---|---|---|
 | arc-harness | A Rust agent harness: a tool-using LLM loop with sandboxed bash, file tools, web, skills, subagents, context compaction, an approvals gate and trajectories | The owner's own project, [github.com/sabarisv15/arc-harness](https://github.com/sabarisv15/arc-harness), Apache-2.0. First commit 2026-11-01, before the hackathon | The ArcMate agent backend (`SENTINEL_AGENT_BACKEND=arcmate`, the default on Cloud Run). We use the prebuilt Linux binary from public release `rc-2-925cda3` (fetched by `scripts/fetch_arc.sh`; earlier development used draft `rc-1-79274b0`, arc-harness 0.1.0). It is the same engine; rc-2 adds the approval gate, steering, liveness checks and USD spend tracking. We use its harness engine and its `arcmate serve` HTTP API |

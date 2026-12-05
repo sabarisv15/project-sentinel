@@ -8,6 +8,10 @@ routes every incident to the teammate that owns the root-cause service, which co
 scope is impacted. Teammates also raise proactive insights (predicted exhaustion, cost and capacity). Every
 action, from any teammate, goes through the same policy and approval layer.
 
+In the ArcNave UI, Sentinel is a company run by many ArcMates: every error and every step a teammate takes
+is logged in that teammate's own chat, so judges can read exactly what each one saw and did, attach files,
+ask it to write a postmortem, or hire a new ArcMate in about 20 seconds.
+
 ## Slide outline (8 slides)
 
 1. Title: "Sentinel: an on-call team of AI teammates that heal your system, safely." TRIVORA 2026, TRV/02.
@@ -39,9 +43,10 @@ ready.
 |---|---|---|
 | 0:00 to 0:30 | "Every minute of downtime costs money, and most of an incident is spent finding the cause. Sentinel gives you an on-call team of AI teammates." | Slide 3 (fleet and loop) |
 | 0:30 to 1:00 | "This is a live 5-service shop with real traffic. Each teammate owns part of it: Payments On-call owns payments, the Database Guardian owns the database." | Dashboard: teammates, topology, charts |
-| 1:00 to 2:00 | "Let's push a bad deploy to orders." | Chaos: bad_deploy on orders. The incident is routed to Edge & Orders Guardian, with Release Guard consulted; ArcMate spawns its helper analysts. Show the RCA citing the version change, the automatic rollback (medium risk, allowed in autonomous mode), verification, resolved, and the MTTR |
-| 2:00 to 3:15 | "Now a risky one: the database pool is exhausted. Anything on the database needs a human." | Chaos: db_pool_exhaustion. It is routed to the Database Guardian, payments is consulted. Show the RCA, the approval card with its rollback plan, click Approve, then show recovery and the postmortem |
+| 1:00 to 2:00 | "Let's push a bad deploy to orders." | Break something panel: bad_deploy on orders. The incident is routed to Edge & Orders Guardian, with Release Guard consulted; ArcMate spawns its helper analysts. Show the RCA citing the version change, the automatic rollback (medium risk, allowed in autonomous mode), verification, resolved, and the MTTR |
+| 2:00 to 3:15 | "Now the database pool is exhausted. A safe pool resize can run on its own; restarting the stateful database proxy needs a human." | Break something panel: db_pool_exhaustion. On Cloud Run the Database Guardian raised pool_size 8 to 24 (medium risk) and healed it in 86 s; if it proposes a dbproxy restart, that is critical and waits for Approve. It is routed to the Database Guardian, payments is consulted. Show the RCA, the approval card with its rollback plan, click Approve, then show recovery and the postmortem |
 | 3:15 to 3:45 | "It does not panic on normal traffic, and it cannot be talked into anything." | Show the Cost & Capacity insight on traffic, the kill switch and observe mode, and mention the prompt-injection probe |
+| 3:30 to 3:45 | "Anyone can hire a teammate." | New ArcMate: a goal, 7 short questions, on duty in about 20 s (measured on Cloud Run) |
 | 3:45 to 4:30 | "We measured it." | Slide 6: the eval numbers, read honestly, including what failed |
 | 4:30 to 5:00 | "It runs on Cloud Run, and you pay per teammate, like hiring on-call staff." | Slides 7 and 8 |
 
