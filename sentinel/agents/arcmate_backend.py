@@ -41,7 +41,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 REPO = Path(__file__).resolve().parents[2]
-API = os.environ.get("SENTINEL_API_URL", "http://127.0.0.1:8000").rstrip("/")
+# the API listens on $PORT in the container (Cloud Run: 8080), on 8000 in `make dev`
+API = (os.environ.get("SENTINEL_API_URL")
+       or f"http://127.0.0.1:{os.environ.get('SENTINEL_API_PORT') or os.environ.get('PORT') or 8000}").rstrip("/")
+VAR = Path(os.environ.get("SENTINEL_VAR") or (REPO / "var"))
 GW_PORT = int(os.environ.get("SENTINEL_AGENT_GATEWAY_PORT", "8010"))
 ARCMATE_URL = os.environ.get("ARCMATE_URL", "http://127.0.0.1:47970").rstrip("/")
 CONFIG = Path(os.environ.get("SENTINEL_ARCMATE_CONFIG", str(REPO / "arcmate" / "sentinel.yaml")))
@@ -56,8 +59,27 @@ _chat_lock = threading.Lock()
 CHAT_SESSION = "sentinel-ops-chat"
 
 
-def log(msg: str) -> None:
-    print(f"[arcmate_backend] {msg}", file=sys.stderr, flush=True)
+_LOG: list[str] = []
+LAST_ERROR: dict = {}
+
+
+def _redact(text: str) -> str:
+    for k in ("SENTINEL_ADMIN_TOKEN", "QWEN_API_KEY", "SENTINEL_LLM_API_KEY", "ARCMATE_TOKEN", "ANTHROPIC_API_KEY"):
+        v = os.environ.get(k)
+        if v and len(v) >= 6:
+            text = text.replace(v, "[redacted]")
+    text = re.sub(r"(?i)(bearer\s+|x-api-key[\"':=\s]+|api[_-]?key[\"':=\s]+|token[\"':=\s]+)[A-Za-z0-9._\-]{12,}",
+                  r"\1[redacted]", text)
+    return re.sub(r"sk-[A-Za-z0-9_\-]{12,}", "sk-[redacted]", text)
+
+
+def log(msg: str, error: bool = False) -> None:
+    line = f"[arcmate_backend] {msg}"
+    print(line, file=sys.stderr, flush=True)
+    _LOG.append(f"{time.strftime('%H:%M:%S')} {_redact(msg)[:500]}")
+    del _LOG[:-100]
+    if error:
+        LAST_ERROR.update({"ts": time.time(), "error": _redact(msg)[:1000]})
 
 
 # --------------------------------------------------------------------------------------------- HTTP helpers
@@ -102,7 +124,7 @@ def timeline(incident_id: str, text: str, actor: str = "arcmate", kind: str = "a
         _api("POST", f"/incidents/{incident_id}/timeline", {"actor": actor, "kind": kind, "text": text[:2000],
                                                            "evidence": evidence or []}, timeout=5)
     except Exception as e:  # never let progress streaming break an investigation
-        log(f"timeline post failed: {e}")
+        log(f"timeline post to {API} failed: {e}", error=True)
 
 
 # --------------------------------------------------------------------------------------------- agent gateway
@@ -264,11 +286,11 @@ def start_arcmate() -> bool:
             return True
         b = arc_bin()
         if not b:
-            log("arc-rc1 binary not found (set SENTINEL_ARC_BIN)")
+            log("arc-rc1 binary not found (set SENTINEL_ARC_BIN)", error=True)
             return False
         if _proc is None or _proc.poll() is not None:
-            (REPO / "var").mkdir(exist_ok=True)
-            out = open(REPO / "var" / "arcmate.log", "ab")
+            VAR.mkdir(parents=True, exist_ok=True)
+            out = open(VAR / "arcmate.log", "ab")
             _proc = subprocess.Popen([b, "arcmate", "serve", "--config", str(CONFIG)], cwd=str(REPO), env=_arcmate_env(),
                                      stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
             log(f"started ArcMate pid {_proc.pid} (sandbox={sandbox_mode()}, model={MODEL}, bin={arc_bin()})")
@@ -277,15 +299,66 @@ def start_arcmate() -> bool:
             if healthy():
                 return True
             if _proc.poll() is not None:
-                log(f"ArcMate exited with {_proc.returncode}; see var/arcmate.log")
+                log(f"ArcMate exited with {_proc.returncode}: {_tail(VAR / 'arcmate.log', 5)}", error=True)
                 return False
             time.sleep(0.5)
+        log(f"ArcMate not healthy on {ARCMATE_URL} after 20 s: {_tail(VAR / 'arcmate.log', 5)}", error=True)
         return False
+
+
+def _tail(path: Path, n: int = 50) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 64 * 1024))
+            lines = f.read().decode("utf-8", "replace").splitlines()[-n:]
+        return _redact("\n".join(lines))
+    except OSError as e:
+        return f"(no log: {e})"
+
+
+def diagnostics() -> dict:
+    """Everything needed to debug the ArcMate path without a shell (GET /api/arcmate/status). Secrets redacted."""
+    h, h_err = None, None
+    try:
+        _, h = _am("GET", "/health", timeout=2)
+    except Exception as e:
+        h_err = str(e)
+    api_ok, gw_ok = False, False
+    try:
+        api_ok = _http("GET", API + "/api/overview", timeout=3)[0] == 200
+    except Exception:
+        pass
+    try:
+        gw_ok = _http("GET", f"http://127.0.0.1:{GW_PORT}/api/topology", timeout=3)[0] == 200
+    except Exception:
+        pass
+    b = arc_bin()
+    return {"backend": os.environ.get("SENTINEL_AGENT_BACKEND", "builtin"), "arcmate_url": ARCMATE_URL,
+            "healthy": isinstance(h, dict) and h.get("status") == "ok", "health": ({k: h.get(k) for k in ("status", "uptime_s", "live_sessions", "resilience", "machine")}
+                                                     if isinstance(h, dict) else h_err),
+            "pid": _proc.pid if _proc is not None and _proc.poll() is None else None,
+            "binary": b, "binary_exists": bool(b and os.path.exists(b)), "config": str(CONFIG),
+            "config_exists": CONFIG.exists(), "model": MODEL, "sandbox": sandbox_mode(),
+            "bwrap": shutil.which("bwrap"), "api_url": API, "api_reachable": api_ok,
+            "gateway_port": GW_PORT, "gateway_reachable": gw_ok, "home": os.environ.get("ARCMATE_HOME") or
+            str(VAR / "arcmate"), "uid": os.getuid() if hasattr(os, "getuid") else None,
+            "last_error": LAST_ERROR or None, "selftest": _read_selftest(),
+            "serve_log": _tail(VAR / "run" / "arcmate.out", 30).splitlines(), "backend_log": _LOG[-50:],
+            "arcmate_log": _tail(VAR / "arcmate.log", 50).splitlines()}
 
 
 def ensure_running() -> bool:
     start_gateway()
-    return healthy() or start_arcmate()
+    if healthy():
+        return True
+    # the supervisor normally runs ArcMate (`arcmate_backend serve`); give it a moment before spawning our own
+    end = time.time() + float(os.environ.get("SENTINEL_ARCMATE_WAIT_S", "15"))
+    while time.time() < end:
+        if healthy():
+            return True
+        time.sleep(1)
+    return start_arcmate()
 
 
 def available() -> bool:
@@ -435,8 +508,8 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
     t0 = time.time()
     try:
         if not ensure_running():
-            timeline(incident_id, "ArcMate unavailable; falling back to builtin agents", kind="fallback")
-            return None
+            log(f"incident {incident_id}: ArcMate unavailable ({LAST_ERROR.get('error', 'not healthy')})", error=True)
+            raise RuntimeError(f"ArcMate not running: {LAST_ERROR.get('error', 'health check failed')}"[:300])
         sid = f"inc-{re.sub(r'[^A-Za-z0-9_-]', '-', incident_id)}-{int(t0)}"
         code, r = _am("POST", "/v1/sessions", {"id": sid, "model": MODEL})
         if code not in (200, 201):
@@ -477,8 +550,10 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
                 timeline(incident_id, f"ArcMate gave no RCA within {int(time.time() - t0)}s; falling back to builtin agents",
                          kind="fallback")
             else:
-                timeline(incident_id, "ArcMate finished without submitting an RCA; falling back to builtin agents",
-                         kind="fallback")
+                why = _redact(str(res.get("final") or "no final reply"))[:400]
+                log(f"incident {incident_id}: ArcMate session {sid} ended without an RCA: {why}", error=True)
+                timeline(incident_id, f"ArcMate finished without submitting an RCA ({why}); falling back to builtin "
+                                      f"agents", kind="fallback")
             return None
         acts = _incident_actions(incident_id, t0)
         timeline(incident_id, f"ArcMate RCA ready after {time.time() - t0:.0f}s: {rca.get('fault')} on "
@@ -488,9 +563,8 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
                                    "actions_proposed": [a.get("id") for a in acts]}}
     except Exception as e:
         import traceback
-        log(f"investigate_incident({incident_id}) failed: {e}\n{traceback.format_exc()}")
-        timeline(incident_id, f"ArcMate error ({type(e).__name__}); falling back to builtin agents", kind="fallback")
-        return None
+        log(f"investigate_incident({incident_id}) failed: {e}\n{traceback.format_exc()}", error=True)
+        raise
 
 
 # --------------------------------------------------------------------------------------------- ops chat
@@ -536,10 +610,56 @@ def chat_status(session: str = CHAT_SESSION) -> dict:
 
 
 # --------------------------------------------------------------------------------------------- standalone
+SELFTEST: dict = {}
+
+
+def _write_selftest() -> None:
+    try:
+        VAR.mkdir(parents=True, exist_ok=True)
+        (VAR / "arcmate-selftest.json").write_text(json.dumps(SELFTEST))
+    except OSError:
+        pass
+
+
+def _read_selftest() -> dict | None:
+    try:
+        return json.loads((VAR / "arcmate-selftest.json").read_text())
+    except (OSError, ValueError):
+        return SELFTEST or None
+
+
+def selftest(timeout_s: float = 90.0) -> dict:
+    """One tiny model call through ArcMate at boot so a bad key / unreachable model is loud in the logs."""
+    t0 = time.time()
+    try:
+        end = t0 + 60
+        while not healthy() and time.time() < end:
+            time.sleep(1)
+        sid = f"selftest-{int(t0)}"
+        _am("POST", "/v1/sessions", {"id": sid, "model": MODEL})
+        code, r = _am("POST", f"/v1/sessions/{sid}/messages", {"text": "Self-test: reply with exactly OK. Do not use "
+                                                                    "any tools.", "wait": True, "timeout_s": timeout_s},
+                      timeout=timeout_s + 15)
+        replies = [m.get("text") or "" for m in (r.get("replies") or [])] if isinstance(r, dict) else []
+        text = (replies[-1] if replies else str(r))[:300]
+        ok = code == 200 and "[error]" not in text and bool(text.strip())
+        SELFTEST.update({"ok": ok, "ts": time.time(), "elapsed_s": round(time.time() - t0, 1), "reply": _redact(text)})
+        _write_selftest()
+        log(f"self-test {'OK' if ok else 'FAILED'} in {time.time() - t0:.1f}s (model {MODEL}): {_redact(text)[:200]}",
+            error=not ok)
+    except Exception as e:
+        SELFTEST.update({"ok": False, "ts": time.time(), "reply": str(e)[:300]})
+        _write_selftest()
+        log(f"self-test FAILED: {e}", error=True)
+    return SELFTEST
+
+
 def serve() -> None:
     """Gateway + supervised ArcMate in one process (for the Docker supervisor / make dev)."""
     if not start_gateway():
         log("gateway already running elsewhere")
+    if os.environ.get("SENTINEL_ARCMATE_SELFTEST", "1") != "0":
+        threading.Thread(target=selftest, name="arcmate-selftest", daemon=True).start()
     while True:
         if not healthy():
             start_arcmate()
