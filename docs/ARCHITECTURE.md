@@ -58,6 +58,39 @@ flowchart LR
 | ArcMate backend | `SENTINEL_AGENT_BACKEND=arcmate` (the Cloud Run default) opens one ArcMate multi-agent session per incident. It investigates only through `sentinelctl`, which talks to an allowlisted loopback agent gateway | `sentinel/agents/arcmate_backend.py`, `sentinel/cli.py`, `arcmate/` |
 | Eval | Ground-truth scenarios, scorer, grounding judge and LLM-vs-fallback replay | `eval/` |
 
+## ArcMate teammate fleet
+
+`sentinel/teammates.py` keeps a registry of ArcMate teammates in the brain SQLite DB (tables `teammates`,
+`teammate_activity` and `incident_assignments`). Each teammate has a scope (services and signals), an autonomy
+level (`autonomous` or `recommend`), a schedule of proactive jobs (a baseline sweep every 5 to 15 minutes),
+a standing brief, and running stats (incidents handled, MTTR, success rate, estimated spend).
+
+| Seeded teammate (slug) | Scope |
+|---|---|
+| Payments On-call (`payments-oncall`) | payments |
+| Edge & Orders Guardian (`edge-orders`) | gateway, orders |
+| Database Guardian (`db-guardian`) | dbproxy, inventory |
+| Release Guard (`release-guard`) | deploy signals on all services |
+| Cost & Capacity Analyst (`cost-capacity`) | cost and capacity signals; recommend only, never owns incidents |
+
+Routing: when an incident opens, it goes to the teammate that owns the first service with symptoms. Once the
+RCA is stored, the owner of `root_cause_service` takes over, the previous owner becomes a consult, and the
+timeline records "assigned to <name> (root cause on <svc>)". Faults that involve a deploy, rollback or release
+add Release Guard as a consult. Paused teammates are skipped. Incidents expose `owner_teammate` and
+`consulted_teammates`, and the eval scores routing from them.
+
+Onboarding (`sentinel/onboarding.py`, `POST /api/teammates/onboard`): a user types a goal, Sentinel infers the
+services in scope from the topology, proposes thresholds from observed baselines, and asks only what it cannot
+infer (scope, thresholds, autonomy, escalation, hours, signals, runbook notes, schedule). `confirm` creates the
+teammate, which goes on duty right away. The LLM only phrases the questions, while the ids, suggestions and draft are
+deterministic. `python -m eval.onboarding_check` tests this end to end.
+
+Whatever teammate proposes an action, it goes through the same `Remediator` and policy: the legacy runbooks
+plus the safe control-plane primitives in `sentinel/actions.py` (`set_config`, `toggle_feature_flag`,
+`resize_pool`, `shed_load`, `circuit_break`, `drain`, `clear_queue`, `traffic_shift`) and ordered
+`remediation_plan`s. Each primitive validates bounds, snapshots, executes, verifies and undoes on failure. A plan
+takes the highest risk of its steps and reverts its applied steps in reverse order if one fails.
+
 ## ArcMate investigation backend
 
 Locally the built-in agents are the default; the Cloud Run deploy uses ArcMate. With `SENTINEL_AGENT_BACKEND=arcmate`, the Investigator gives the incident
