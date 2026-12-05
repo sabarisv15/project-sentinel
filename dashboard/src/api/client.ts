@@ -1,0 +1,161 @@
+// Data layer: talks to the real Sentinel API when reachable, otherwise falls
+// back to the in-browser MockBackend. Components never know the difference.
+import { MockBackend } from "./mock";
+import {
+  normAction, normAsk, normIncident, normIncidentDetail, normKB, normMode, normOverview, normPoints, normTopology,
+} from "./normalize";
+import type {
+  Action, AskResponse, Fault, Incident, IncidentDetail, KBEntry, Mode, Overview, Point, SentinelEvent, Topology,
+} from "./types";
+
+export type Source = "live" | "mock" | "connecting";
+
+const params = new URLSearchParams(typeof location !== "undefined" ? location.search : "");
+const FORCE_MOCK = params.get("mock") === "1";
+const BASE = (import.meta as any).env?.VITE_API_BASE ?? "";
+
+let mock: MockBackend | null = null;
+const getMock = () => (mock ??= new MockBackend());
+
+let source: Source = FORCE_MOCK ? "mock" : "connecting";
+const sourceListeners = new Set<(s: Source) => void>();
+function setSource(s: Source) {
+  if (s === source) return;
+  source = s;
+  sourceListeners.forEach((l) => l(s));
+}
+export const getSource = () => source;
+export function onSource(fn: (s: Source) => void) {
+  sourceListeners.add(fn);
+  return () => { sourceListeners.delete(fn); };
+}
+
+async function http<T>(path: string, init?: RequestInit, timeoutMs = 4000): Promise<T> {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(BASE + path, {
+      ...init,
+      signal: ctl.signal,
+      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    });
+    if (!r.ok) {
+      const body = await r.text().catch(() => "");
+      throw new ApiError(r.status, body || r.statusText);
+    }
+    const ct = r.headers.get("content-type") ?? "";
+    // A static host (vite preview, CDN) answers /api/* with index.html: treat as "API absent".
+    if (ct.includes("text/html")) throw new TypeError("API not available (got HTML)");
+    return (ct.includes("json") ? r.json() : r.text()) as Promise<T>;
+  } finally {
+    clearTimeout(to);
+  }
+}
+
+export class ApiError extends Error {
+  constructor(public status: number, msg: string) { super(msg); }
+}
+
+let lastProbe = 0;
+/** Run against live API, falling back to mock on network failure (not on 4xx). */
+async function run<T>(live: () => Promise<T>, fallback: (m: MockBackend) => T | Promise<T>): Promise<T> {
+  if (FORCE_MOCK) return fallback(getMock());
+  if (source === "mock" && Date.now() - lastProbe < 10000) return fallback(getMock());
+  try {
+    lastProbe = Date.now();
+    const v = await live();
+    setSource("live");
+    return v;
+  } catch (e) {
+    if (e instanceof ApiError && e.status < 500 && e.status !== 404) throw e;
+    if (e instanceof ApiError && e.status === 404 && source === "live") throw e;
+    setSource("mock");
+    return fallback(getMock());
+  }
+}
+
+const post = (path: string, body: unknown) => http<any>(path, { method: "POST", body: JSON.stringify(body ?? {}) });
+
+export const api = {
+  overview: (): Promise<Overview> => run(async () => normOverview(await http("/api/overview")), (m) => m.overview()),
+  topology: (): Promise<Topology> => run(async () => normTopology(await http("/api/topology")), (m) => m.topology()),
+  metrics: (svc: string, name: string, since?: number): Promise<Point[]> =>
+    run(
+      async () => normPoints(await http(`/api/metrics?svc=${encodeURIComponent(svc)}&name=${encodeURIComponent(name)}${since ? `&since=${since}` : ""}`)),
+      (m) => m.metrics(svc, name, since),
+    ),
+  incidents: (status?: string): Promise<Incident[]> =>
+    run(async () => {
+      const r: any = await http(`/api/incidents${status ? `?status=${status}` : ""}`);
+      return (Array.isArray(r) ? r : r?.incidents ?? []).map(normIncident);
+    }, (m) => m.listIncidents(status)),
+  incident: (id: string): Promise<IncidentDetail | null> =>
+    run(async () => normIncidentDetail(await http(`/api/incidents/${encodeURIComponent(id)}`)), (m) => m.incident(id)),
+  approve: (actionId: string, by: string) =>
+    run(() => post(`/api/actions/${encodeURIComponent(actionId)}/approve`, { by }), (m) => m.approve(actionId, by)),
+  reject: (actionId: string, by: string, reason: string) =>
+    run(() => post(`/api/actions/${encodeURIComponent(actionId)}/reject`, { by, reason }), (m) => m.reject(actionId, by, reason)),
+  chaos: (svc: string, fault: Fault, duration_s: number) =>
+    run(() => post("/api/chaos", { svc, fault, duration_s }), (m) => m.chaos(svc, fault, duration_s)),
+  getMode: (): Promise<Mode> => run(async () => normMode((await http<any>("/api/mode"))?.mode), (m) => m.mode),
+  setMode: (mode: Mode) => run(() => post("/api/mode", { mode }), (m) => m.setMode(mode)),
+  killswitch: (engaged?: boolean) =>
+    run(() => post("/api/killswitch", engaged == null ? {} : { engaged, enabled: engaged }), (m) => m.toggleKill()),
+  pendingActions: (): Promise<Action[]> =>
+    run(async () => {
+      const r: any = await http("/api/actions?status=pending_approval");
+      return (Array.isArray(r) ? r : r?.actions ?? []).map(normAction);
+    }, (m) => m.pendingActions()),
+  kb: (): Promise<KBEntry[]> =>
+    run(async () => {
+      const r: any = await http("/api/kb");
+      return (Array.isArray(r) ? r : r?.entries ?? r?.kb ?? []).map(normKB);
+    }, (m) => m.listKB()),
+  report: (id: string): Promise<string> =>
+    run(async () => {
+      const r: any = await http(`/api/report/${encodeURIComponent(id)}`);
+      return typeof r === "string" ? r : r?.markdown ?? r?.report ?? JSON.stringify(r, null, 2);
+    }, (m) => m.report(id)),
+  ask: (question: string): Promise<AskResponse> =>
+    run(async () => normAsk(await http("/api/ask", { method: "POST", body: JSON.stringify({ question }) }, 45000)), (m) => m.ask(question)),
+};
+
+/** Subscribe to live events (SSE) or mock events. Returns an unsubscribe fn. */
+export function subscribeEvents(fn: (e: SentinelEvent) => void): () => void {
+  let es: EventSource | null = null;
+  let unsubMock: (() => void) | null = null;
+  let closed = false;
+  let retry: ReturnType<typeof setTimeout> | null = null;
+
+  const useMock = () => {
+    if (!unsubMock) unsubMock = getMock().subscribe(fn);
+  };
+  const connect = () => {
+    if (closed) return;
+    if (FORCE_MOCK || typeof EventSource === "undefined") return useMock();
+    es = new EventSource(BASE + "/api/events");
+    const handle = (type?: string) => (msg: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(msg.data);
+        const ev: SentinelEvent = parsed && parsed.type && "data" in parsed ? parsed : { type: type ?? parsed?.type ?? "message", data: parsed };
+        fn(ev);
+      } catch { /* ignore keepalives */ }
+    };
+    es.onmessage = handle();
+    for (const t of ["anomaly", "incident", "action", "timeline", "metric"]) es.addEventListener(t, handle(t) as EventListener);
+    es.onopen = () => { if (unsubMock) { unsubMock(); unsubMock = null; } };
+    es.onerror = () => {
+      es?.close();
+      es = null;
+      if (source !== "live") useMock();
+      retry = setTimeout(connect, 8000);
+    };
+  };
+  connect();
+  return () => {
+    closed = true;
+    es?.close();
+    unsubMock?.();
+    if (retry) clearTimeout(retry);
+  };
+}
