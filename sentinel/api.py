@@ -175,8 +175,9 @@ def _with_assignment(inc: dict) -> dict:
     fl = engine().fleet
     a = fl.assignment(inc["id"]) if fl else {"owner": None, "consults": []}
     inc["assignment"] = a
-    inc["owner_teammate"] = a["owner"]  # eval/UI aliases
-    inc["consulted_teammates"] = a["consults"]
+    from .teammates import public_ref
+    inc["owner_teammate"] = public_ref(a["owner"])  # eval/UI aliases, friendly names (fleet_name keeps the registry one)
+    inc["consulted_teammates"] = [public_ref(c) for c in a["consults"]]
     return inc
 
 
@@ -430,6 +431,30 @@ def _parse_injections(body: dict, percent: bool = False) -> list[dict]:
         raise HTTPException(422, str(e))
 
 
+@app.get("/api/me")
+def me(request: Request):
+    """Current visitor (the ArcNave UI asks on every load)."""
+    from . import judge
+    w = judge.whoami(request)
+    return {"id": w["role"], "name": "Judge" if w["role"] != "admin" or w.get("via") == "open" else "Admin",
+            "role": w["role"], "open": w.get("open", False), "read_only": w.get("read_only", False),
+            "scopes": w.get("scopes", [])}
+
+
+@app.get("/api/connectors")
+def connectors():
+    """Sentinel has no external connectors; the UI only lists them."""
+    return {"connectors": [], "items": []}
+
+
+@app.get("/api/models")
+def models():
+    from . import llm
+    m = os.environ.get("SENTINEL_LLM_MODEL", getattr(llm, "DEFAULT_MODEL", "")) or ""
+    items = [{"id": m, "name": m, "default": True}] if m else []
+    return {"models": items, "items": items, "default": m or None}
+
+
 @app.get("/api/auth/whoami")
 def whoami(request: Request):
     from . import judge
@@ -454,9 +479,12 @@ async def chaos_reconcile() -> int:
         return 0
     for r, reason, extra in plan:
         try:
-            await _chaos_call("DELETE", f"/chaos/{r['svc']}")
+            code, res = await _chaos_call("DELETE", f"/chaos/{r['svc']}")
         except httpx.HTTPError:
             continue  # chaos service down: retry on the next pass
+        det = (res or {}).get("detail") if isinstance(res, dict) else None
+        if reason != "expired" and (code >= 400 or isinstance(det, dict) and det.get(r["svc"]) not in (None, "cleared")):
+            continue  # the service did not confirm the clear: keep the entry active and retry
         judge.mark_resolved(db(), r["id"], reason)
         judge.INJECTIONS.clear_id(r["id"])
         why = {"resolved": f"INC-{extra} resolved", "expired": "hard expiry",
@@ -552,22 +580,38 @@ async def chaos_random():
     random valid service, never the previous (fault, svc); sometimes a compound pair or a custom fault. A still
     active random fault is cleared first so the next break never collides with it (no 409)."""
     from . import judge
-    prev = [i for i in judge.INJECTIONS.active() if i.get("source") == "random"]
-    for svc in sorted({i["service"] for i in prev}):
+    live = sorted(judge.INJECTIONS.active(), key=lambda i: i["started_at"])
+    busy = {i["service"] for i in live}
+    items = judge.BREAKER.pick(busy)
+    targets = {judge.target_of(i["svc"], i["fault"]) for i in items}
+    prev = [i for i in live if i.get("source") == "random"]
+    # keep up to MAX_RANDOM_LIVE random breaks running together (a second break during an open incident is a
+    # real second fault); replace the oldest beyond that, and anything on a service the new break targets
+    over = len(prev) + len(items) - judge.MAX_RANDOM_LIVE
+    victims = [i for i in prev if i["service"] in targets] + [i for i in prev if i["service"] not in targets]
+    victims = [i for i in live if i["service"] in targets and i.get("source") != "random"] + \
+        victims[:max(over, len([i for i in prev if i["service"] in targets]))]
+    replaced = []
+    for svc in list(dict.fromkeys(i["service"] for i in victims)):
         try:
-            await _chaos_call("DELETE", f"/chaos/{svc}")
+            code, _ = await _chaos_call("DELETE", f"/chaos/{svc}")
         except httpx.HTTPError as e:
             raise HTTPException(502, f"chaos service unavailable: {e}")
+        for i in live:
+            if i["service"] == svc:
+                replaced.append({"id": i["id"], "fault": i["fault"], "svc": svc,
+                                 "label": judge.label_of([{"svc": svc, "fault": i["fault"]}])})
         judge.INJECTIONS.clear(svc)
         judge.mark_cleared(db(), svc)
-    busy = {i["service"] for i in judge.INJECTIONS.active()}
-    items = judge.BREAKER.pick(busy)
     res = await _inject_many(items, source="random")
     ok = all(r["ok"] for r in res)
     first = res[0]
     out = {"id": first["id"], "ids": [r["id"] for r in res], "fault": first["fault"], "svc": first["svc"],
            "duration_s": first["duration_s"], "label": judge.label_of(items), "ok": ok,
-           "compound": len(res) > 1, "custom": first.get("custom"), "cleared_previous": len(prev),
+           "compound": len(res) > 1, "custom": first.get("custom"), "cleared_previous": len(replaced),
+           "replaced": replaced,
+           "replaced_label": ("replaced " + ", ".join(r["label"] for r in replaced)) if replaced else None,
+           "concurrent": len(judge.INJECTIONS.active()),
            "owner_arcmate": (first["expected_owner"] or {}).get("slug"),
            "owner_name": plain.display_name((first["expected_owner"] or {}).get("name")) or None, "injections": res}
     return JSONResponse(out, status_code=200 if ok else max(r["status_code"] for r in res))

@@ -141,7 +141,9 @@ class Engine:
         inc = self.db.get_incident(iid) or {}
         a = self._fleet("assignment", iid) if inc else None
         if a is not None:
-            inc |= {"assignment": a, "owner_teammate": a["owner"], "consulted_teammates": a["consults"]}
+            from .teammates import public_ref
+            inc |= {"assignment": a, "owner_teammate": public_ref(a["owner"]),
+                    "consulted_teammates": [public_ref(c) for c in a["consults"]]}
         return inc
 
     def _fleet(self, method: str, *args):
@@ -302,7 +304,8 @@ class Engine:
         # the hidden work session: the brief, context JSON, helpers and scratch files never show in the ArcMate chat
         sid = self.fleet.work_session_id(owner["id"]) if owner and self.fleet is not None else (
             f"work-tm-{owner['id']}" if owner else None)
-        who = f" ({owner['name']}, session {sid})" if owner else ""
+        from .teammates import _dn
+        who = f" ({_dn(owner['name'])}, session {sid})" if owner else ""
         what = "re-diagnosis" if rediagnose else "investigation"
         self.board.post(b.incident_id, "engine", "delegated", f"Delegating {what} to ArcMate agents{who}")
         rca = None

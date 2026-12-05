@@ -78,6 +78,22 @@ _FAULT_SIGNALS = {"cpu_spike": ("cpu",), "memory_leak": ("memory",), "latency": 
                   "error_burst": ("errors",), "crash": ("availability",), "bad_deploy": ("deploy",),
                   "db_pool_exhaustion": ("pool",), "dependency_timeout": ("latency",)}
 
+def _dn(name: str | None) -> str:
+    """The friendly ArcNave name judges see (Payments Buddy, Data Keeper...); custom names pass through."""
+    try:
+        from .plain import display_name
+        return display_name(name) or str(name or "")
+    except Exception:
+        return str(name or "")
+
+
+def public_ref(ref: dict | None) -> dict | None:
+    """Teammate ref for incidents / timeline consumers: ``name`` is the friendly name, ``fleet_name`` the registry one."""
+    if not ref:
+        return ref
+    return ref | {"name": ref.get("display_name") or _dn(ref.get("name")), "fleet_name": ref.get("name")}
+
+
 SEED_SLUGS = {"Payments On-call": "payments-oncall", "Edge & Orders Guardian": "edge-orders",
               "Database Guardian": "db-guardian", "Release Guard": "release-guard",
               "Cost & Capacity Analyst": "cost-capacity"}
@@ -248,7 +264,7 @@ class Fleet:
             else:
                 self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
                           (iid, best["id"], "owner", time.time()))
-            self.db.add_timeline(iid, "fleet", "assigned", f"assigned to {best['name']} ({why})",
+            self.db.add_timeline(iid, "fleet", "assigned", f"assigned to {_dn(best['name'])} ({why})",
                                  {"teammate_id": best["id"], "from_teammate_id": tid})
             self.activity_add(best["id"], "assigned", f"Took over INC-{iid}: {why}", "warn", iid)
             self.set_status(best["id"], "investigating", iid)
@@ -435,7 +451,7 @@ class Fleet:
         if owner:
             self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
                       (incident_id, owner["id"], "owner", now))
-            self.db.add_timeline(incident_id, "fleet", "assigned", f"assigned to {owner['name']}",
+            self.db.add_timeline(incident_id, "fleet", "assigned", f"assigned to {_dn(owner['name'])}",
                                  {"teammate_id": owner["id"]})
             self.activity_add(owner["id"], "assigned", f"Assigned INC-{incident_id}: {title}", "warn", incident_id)
             self.db.x("UPDATE teammates SET spend_usd=spend_usd+? WHERE id=?", (INCIDENT_COST_USD, owner["id"]))
@@ -453,7 +469,7 @@ class Fleet:
                 consults.append(t)
                 self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
                           (incident_id, t["id"], "consult", now))
-                self.db.add_timeline(incident_id, "fleet", "consult", f"consulting {t['name']}",
+                self.db.add_timeline(incident_id, "fleet", "consult", f"consulting {_dn(t['name'])}",
                                      {"teammate_id": t["id"]})
                 self.activity_add(t["id"], "consult", f"Consulted on INC-{incident_id}: {title}", "info",
                                   incident_id)
@@ -487,7 +503,8 @@ class Fleet:
             t = self.get(a["teammate_id"])
             if t is None:
                 continue
-            ref = {"id": t["id"], "slug": t["slug"], "name": t["name"], "color": t["color"]}
+            ref = {"id": t["id"], "slug": t["slug"], "name": t["name"], "color": t["color"],
+                   "display_name": _dn(t["name"])}
             if a["role"] == "owner":
                 owner = ref
             else:
@@ -497,7 +514,7 @@ class Fleet:
     def _add_consult(self, incident_id: int, t: dict, why: str) -> None:
         self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
                   (incident_id, t["id"], "consult", time.time()))
-        self.db.add_timeline(incident_id, "fleet", "consult", f"consulting {t['name']}",
+        self.db.add_timeline(incident_id, "fleet", "consult", f"consulting {_dn(t['name'])}",
                              {"teammate_id": t["id"], "why": why})
         self.activity_add(t["id"], "consult", f"Consulted on INC-{incident_id}: {why}", "info", incident_id)
 
@@ -543,7 +560,7 @@ class Fleet:
                               (incident_id, best["id"], "owner", time.time()))
                     on_it[best["id"]] = "owner"
                 self.db.add_timeline(incident_id, "fleet", "assigned",
-                                     f"assigned to {best['name']} (root cause on {root})", {"teammate_id": best["id"]})
+                                     f"assigned to {_dn(best['name'])} (root cause on {root})", {"teammate_id": best["id"]})
                 self.activity_add(best["id"], "assigned", f"Took over INC-{incident_id}: root cause on {root}",
                                   "warn", incident_id)
                 self.set_status(best["id"], "investigating", incident_id)

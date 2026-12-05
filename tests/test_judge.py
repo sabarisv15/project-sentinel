@@ -125,9 +125,12 @@ def test_random_endpoint_and_history(client):
         d = r.json()
         assert {"id", "fault", "svc", "duration_s", "label"} <= set(d) and d["label"]
         seen.append(d)
-        # only the latest random break is live: the previous one was cleared first
+        # up to 2 random breaks run together (a second break during an open incident); older ones are replaced
         live = c.get("/api/chaos/active").json()["active"]
-        assert {a["id"] for a in live} == set(d["ids"])
+        assert set(d["ids"]) <= {a["id"] for a in live}
+        assert len(live) <= max(2, len(d["ids"]))
+        assert d["cleared_previous"] == len(d["replaced"])
+        assert (d["replaced_label"] or "").startswith("replaced") == bool(d["replaced"])
     assert all((a["fault"], a["svc"]) != (b["fault"], b["svc"]) for a, b in zip(seen, seen[1:]))
     assert any(m == "DELETE" for m, _, _ in c.calls)
     import sentinel.api as api
@@ -310,3 +313,60 @@ def test_recovered_card_and_sidebar_cleared(tmp_path):
     assert fl.get(3)["current_incident"] == f"INC-{iid}"
     fl.close(iid)
     assert all(fl.get(t)["current_incident"] is None and fl.get(t)["status"] == "on_duty" for t in (2, 3))
+
+
+def test_random_second_break_keeps_first(client):
+    from sentinel import judge
+    c = client
+    seq = iter([[judge.normalise({"svc": s, "fault": f})] for s, f in
+                (("inventory", "memory_leak"), ("payments", "latency"), ("orders", "error_burst"))])
+    judge.BREAKER.pick = lambda busy: next(seq)
+    try:
+        a = c.post("/api/chaos/random", headers=J).json()
+        b = c.post("/api/chaos/random", headers=J).json()
+        assert b["cleared_previous"] == 0 and b["replaced"] == [] and b["concurrent"] == 2
+        live = {x["id"] for x in c.get("/api/chaos/active").json()["active"]}
+        assert {a["id"], b["id"]} <= live
+        d = c.post("/api/chaos/random", headers=J).json()  # third: the oldest is replaced and reported
+        assert d["cleared_previous"] == 1 and d["replaced"][0]["id"] == a["id"]
+        assert "replaced" in d["replaced_label"] and d["concurrent"] == 2
+    finally:
+        del judge.BREAKER.pick
+
+
+def test_reconcile_keeps_entry_when_clear_not_confirmed(client, monkeypatch):
+    import sentinel.api as api
+    from sentinel import judge
+    c = client
+    r = c.post("/api/chaos", headers=J, json={"service": "inventory", "fault": "memory_leak"})
+    assert r.status_code == 200, r.text
+    iid = r.json()["id"]
+    monkeypatch.setattr(judge, "reconcile_plan", lambda db: [(dict(judge.active(db)[0]), "resolved", 1)]
+                        if judge.active(db) else [])
+
+    async def unreachable(method, path, json=None):
+        return 200, {"ok": True, "detail": {"inventory": "unreachable"}}
+    monkeypatch.setattr(api, "_chaos_call", unreachable)
+    import asyncio
+    assert asyncio.run(api.chaos_reconcile()) == 0
+    assert iid in {x["id"] for x in c.get("/api/chaos/active").json()["items"]}
+
+    async def ok(method, path, json=None):
+        return 200, {"ok": True, "detail": {"inventory": "cleared"}}
+    monkeypatch.setattr(api, "_chaos_call", ok)
+    assert asyncio.run(api.chaos_reconcile()) == 1
+
+
+def test_ui_stub_routes(client):
+    c = client
+    me = c.get("/api/me").json()
+    assert me["role"] and "open" in me
+    assert c.get("/api/connectors").json()["connectors"] == []
+    assert isinstance(c.get("/api/models").json()["models"], list)
+
+
+def test_incident_owner_uses_friendly_name():
+    from sentinel.teammates import public_ref
+    r = public_ref({"id": 3, "slug": "db-guardian", "name": "Database Guardian", "display_name": "Data Keeper"})
+    assert r["name"] == "Data Keeper" and r["fleet_name"] == "Database Guardian"
+    assert public_ref(None) is None
