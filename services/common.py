@@ -60,6 +60,35 @@ DEFAULT_VERSIONS = {
 WORK_MS = {"gateway": 4, "orders": 35, "payments": 12, "inventory": 6, "dbproxy": 8}
 SLOTS_PER_REPLICA = {"gateway": 64, "orders": 2, "payments": 16, "inventory": 16, "dbproxy": 64}
 
+CUSTOM_FAULT = "custom"
+
+
+def validate_custom(spec: Any) -> tuple[dict[str, Any] | None, str]:
+    """Bounded custom fault spec: {log_line, error_rate, latency_ms, rss_growth_mb_s, level}."""
+    if not isinstance(spec, dict):
+        return None, "custom must be an object"
+    out: dict[str, Any] = {}
+    try:
+        out["log_line"] = str(spec.get("log_line") or "")[:300]
+        out["level"] = str(spec.get("level") or ("ERROR" if float(spec.get("error_rate") or 0) > 0 else "WARN")).upper()
+        out["error_rate"] = float(spec.get("error_rate") or 0)
+        out["latency_ms"] = float(spec.get("latency_ms") or 0)
+        out["rss_growth_mb_s"] = float(spec.get("rss_growth_mb_s") or 0)
+    except (TypeError, ValueError):
+        return None, "custom fields must be numbers"
+    if out["level"] not in ("INFO", "WARN", "ERROR", "FATAL"):
+        return None, "level must be INFO|WARN|ERROR|FATAL"
+    if not 0 <= out["error_rate"] <= 1:
+        return None, "error_rate must be within 0..1"
+    if not 0 <= out["latency_ms"] <= 10000:
+        return None, "latency_ms must be within 0..10000"
+    if not 0 <= out["rss_growth_mb_s"] <= 20:
+        return None, "rss_growth_mb_s must be within 0..20"
+    if not (out["log_line"] or out["error_rate"] or out["latency_ms"] or out["rss_growth_mb_s"]):
+        return None, "custom fault needs at least one of log_line, error_rate, latency_ms, rss_growth_mb_s"
+    return out, ""
+
+
 FAULTS = (
     "cpu_spike",
     "memory_leak",
@@ -360,10 +389,13 @@ class ServiceRuntime:
             return False
         return True
 
-    def start_fault(self, fault: str, duration_s: float | None) -> dict[str, Any]:
+    def start_fault(self, fault: str, duration_s: float | None, custom: dict[str, Any] | None = None) -> dict[str, Any]:
         now = time.time()
         dur = float(duration_s) if duration_s else 300.0
         self.faults[fault] = {"fault": fault, "started_ts": now, "expires_ts": now + dur}
+        if fault == CUSTOM_FAULT:
+            self.faults[fault]["custom"] = dict(custom or {})
+            self._custom_log_ts = 0.0
         if fault == "db_pool_exhaustion" and self.pool is not None:
             self.leak_cap = self.pool.capacity  # a fixed set of stuck transactions
         if fault == "cpu_spike" and self._spin_stop is None:
@@ -421,6 +453,17 @@ class ServiceRuntime:
                     if len(self.leak) % 20 == 0:
                         self.log.log("WARN", "heap usage growing; session cache not evicted",
                                      rss_mb=round(rss_bytes() / 1e6, 1), objects=len(self.leak) * 1000)
+                if self.active(CUSTOM_FAULT):
+                    spec = self.faults[CUSTOM_FAULT].get("custom") or {}
+                    grow = float(spec.get("rss_growth_mb_s") or 0)
+                    held = getattr(self, "custom_leak", None)
+                    if held is None:
+                        held = self.custom_leak = []
+                    if grow > 0 and sum(len(b) for b in held) < 300 * 1024 * 1024:  # cap ~300MB
+                        held.append(b"\x01" * max(1, int(grow * 0.5 * 1024 * 1024)))
+                    if spec.get("log_line") and time.time() - getattr(self, "_custom_log_ts", 0) >= 2.0:
+                        self._custom_log_ts = time.time()
+                        self.log.log(spec.get("level", "WARN"), spec["log_line"], fault_source="custom")
                 if self.active("db_pool_exhaustion") and self.pool is not None:
                     cap = self.leak_cap or self.pool.capacity
                     if self.leaked_conns < cap and self.pool.in_use < self.pool.capacity:
@@ -596,6 +639,12 @@ def make_app(name: str, register) -> FastAPI:
                 rt.limiter.release()
             if rt.active("latency"):
                 await asyncio.sleep(random.uniform(0.3, 0.9))
+            if rt.active(CUSTOM_FAULT):
+                spec = rt.faults[CUSTOM_FAULT].get("custom") or {}
+                if spec.get("latency_ms"):
+                    await asyncio.sleep(float(spec["latency_ms"]) / 1000.0 * random.uniform(0.8, 1.2))
+                if spec.get("error_rate") and random.random() < float(spec["error_rate"]):
+                    raise ServiceError(500, spec.get("log_line") or "custom fault: injected error")
             if len(rt.leak) > 150 and random.random() < 0.3:  # GC pressure once heap is large
                 pause = min(1.5, len(rt.leak) / 400)
                 await asyncio.sleep(pause)
@@ -642,9 +691,14 @@ def make_app(name: str, register) -> FastAPI:
     @app.post("/_chaos")
     async def chaos(body: dict):
         fault = body.get("fault")
-        if fault not in FAULTS:
+        custom = None
+        if fault == CUSTOM_FAULT:
+            custom, err = validate_custom(body.get("custom"))
+            if custom is None:
+                return JSONResponse({"ok": False, "detail": err}, status_code=400)
+        elif fault not in FAULTS:
             return JSONResponse({"ok": False, "detail": f"unknown fault {fault}"}, status_code=400)
-        f = rt.start_fault(fault, body.get("duration_s"))
+        f = rt.start_fault(fault, body.get("duration_s"), custom)
         return {"ok": True, **f}
 
     @app.get("/_chaos")
