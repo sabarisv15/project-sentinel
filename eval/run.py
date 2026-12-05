@@ -315,6 +315,9 @@ def judge_all(incs: list[dict[str, Any]], db: str, t0: float) -> list[dict[str, 
         v = judge_rca(n["rca"], src, (t0 - 300, time.time() + 5)).to_dict()
         v["incident_id"] = inc.get("id")
         v["source"] = n["rca"].get("source")
+        # Citations the LLM made that Sentinel's own in-pipeline verifier dropped as not present in the context
+        # (the raw hallucination signal, measured before filtering).
+        v["citations_dropped"] = n["rca"].get("citations_dropped")
         out.append(v)
     return out
 
@@ -328,6 +331,23 @@ def cleanup(s: System, sc: Scenario, result: dict[str, Any]) -> None:
     if notes:
         result["cleanup"] = notes
         log(f"  cleanup: {notes}")
+
+
+def enrich(args: argparse.Namespace) -> int:
+    out = Path(args.out)
+    doc = json.loads(out.read_text())
+    s = System(args.api, args.chaos, args.gateway)
+    for r in doc.get("results", []):
+        for j in r.get("judge", []):
+            if j.get("incident_id") is not None and j.get("citations_dropped") is None:
+                try:
+                    rca = normalize_incident(s.incident(j["incident_id"]))["rca"]
+                    j["citations_dropped"] = rca.get("citations_dropped")
+                except Exception:  # noqa: BLE001
+                    pass
+    out.write_text(json.dumps(doc, indent=2, default=str))
+    (out.parent / "RESULTS.md").write_text(report.render(doc))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -348,8 +368,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--negative-tail", type=float, default=30.0)
     ap.add_argument("--out", default=str(EVAL_DIR / "results.json"))
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--enrich", action="store_true",
+                    help="re-fetch the incidents in an existing results file and add citations_dropped")
+    ap.add_argument("--merge", action="store_true",
+                    help="replace only the scenarios that were run inside an existing results file")
     args = ap.parse_args(argv)
 
+    if args.enrich:
+        return enrich(args)
     if args.list:
         for sc in SCENARIOS:
             print(f"{sc.id:36s} {sc.kind:9s} {sc.title}")
@@ -380,6 +406,20 @@ def main(argv: list[str] | None = None) -> int:
         results.append(r)
         log(f"  -> passed={r.get('passed')} mttd={r.get('mttd_s')} mttr={r.get('mttr_s')}")
         time.sleep(args.cooldown)
+    out = Path(args.out)
+    prev_doc: dict[str, Any] = {}
+    if out.exists():
+        try:
+            prev_doc = json.loads(out.read_text())
+        except ValueError:
+            prev_doc = {}
+    if args.merge and prev_doc.get("results"):
+        ran = {r["scenario"] for r in results}
+        order = {sid: i for i, sid in enumerate(sc.id for sc in ordered())}
+        kept = [r for r in prev_doc["results"] if r["scenario"] not in ran and r["scenario"] in order]
+        for r in results:
+            r["rerun"] = True
+        results = sorted(kept + results, key=lambda r: order.get(r["scenario"], 99))
     summary = aggregate(results)
     try:
         ov = s.overview()
@@ -395,15 +435,11 @@ def main(argv: list[str] | None = None) -> int:
         "summary": summary,
         "results": results,
     }
-    out = Path(args.out)
-    # Merge an existing LLM-vs-fallback section, if present, so a re-run does not drop it.
-    if out.exists():
-        try:
-            prev = json.loads(out.read_text())
-            if "llm_vs_fallback" in prev:
-                doc["llm_vs_fallback"] = prev["llm_vs_fallback"]
-        except ValueError:
-            pass
+    # Keep an existing LLM-vs-fallback section, so a re-run does not drop it.
+    if "llm_vs_fallback" in prev_doc:
+        doc["llm_vs_fallback"] = prev_doc["llm_vs_fallback"]
+    if args.merge and prev_doc.get("duration_s"):
+        doc["duration_s"] = round(prev_doc["duration_s"] + doc["duration_s"], 1)
     out.write_text(json.dumps(doc, indent=2, default=str))
     (out.parent / "RESULTS.md").write_text(report.render(doc))
     log(f"wrote {out} and RESULTS.md; summary: {json.dumps(summary)}")

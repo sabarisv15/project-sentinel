@@ -31,7 +31,7 @@ pytest tests/test_eval.py                  # unit tests for the scorer, judge an
 | S05 | crash on inventory | inventory / crash | restart |
 | S06 | bad_deploy on payments | payments / bad_deploy | rollback (needs approval) |
 | S07 | db_pool_exhaustion on dbproxy | dbproxy / db_pool_exhaustion | restart, clear_cache, scale (needs approval) |
-| S08 | dependency_timeout on inventory | inventory / dependency_timeout | isolate, restart |
+| S08 | dependency_timeout on payments (calls to dbproxy hang) | payments / dependency_timeout | restart, isolate |
 | S09 | dbproxy pool exhaustion, then payments latency 10 s later | dbproxy / db_pool_exhaustion (deepest cause) | restart, clear_cache, scale |
 | S10 | bad_deploy on orders + cpu_spike on inventory | both root causes | rollback orders; restart/scale inventory |
 | N01 | 2.5x traffic surge for 60 s | no critical incident, no action | - |
