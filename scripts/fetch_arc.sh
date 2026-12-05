@@ -6,7 +6,7 @@
 # $DEST/harness/{arcmate,skills}, $DEST/skills -> harness/skills (ARCNAVE_ROOT=$DEST finds the harness skills).
 set -euo pipefail
 DEST="${1:-$(cd "$(dirname "$0")/.." && pwd)/vendor/arc}"
-URL="${ARC_RELEASE_URL:-https://github.com/sabarisv15/arc-harness/releases/download/teammates-ui-c594ab6/arc-harness-linux-x86_64.tar.gz}"
+URL="${ARC_RELEASE_URL:-https://github.com/sabarisv15/arc-harness/releases/download/teammates-ui-c76482b/arc-harness-linux-x86_64.tar.gz}"
 mkdir -p "$DEST"; tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 curl -fsSL --retry 3 -o "$tmp/arc.tgz" "$URL"
 tar xzf "$tmp/arc.tgz" -C "$tmp"
