@@ -290,7 +290,7 @@ class Injections:
         owner = exp.get("expected_owner") or {}
         it = {"id": f"inj-{uuid.uuid4().hex[:8]}", "service": tgt, "svc": tgt, "requested_svc": req["svc"],
               "fault": req["fault"], "duration_s": req["duration_s"], "custom": req.get("custom"),
-              "started_at": now, "expires_at": None if persists else now + req["duration_s"],
+              "started_at": now, "expires_at": now + (HARD_EXPIRY_S if persists else min(req["duration_s"], HARD_EXPIRY_S)),
               "owner_arcmate": owner.get("slug"), "owner_name": plain.display_name(owner.get("name")) if owner.get("name") else None, "expected_owner": owner or None,
               "expected_consults": exp.get("expected_consults") or [], "expected_fix": exp.get("expected_fix"),
               "ok": bool(res.get("ok", True)), "detail": res.get("detail")}
@@ -409,11 +409,90 @@ _HIST_DDL = ("CREATE TABLE IF NOT EXISTS chaos_history(id TEXT PRIMARY KEY, ts R
 
 def _ensure_hist(db) -> None:
     db.x(_HIST_DDL)
-    for col in ("resolved_ts", "cleared_ts"):
+    for col, typ in (("resolved_ts", "REAL"), ("cleared_ts", "REAL"), ("outcome", "TEXT")):
         try:
-            db.x(f"ALTER TABLE chaos_history ADD COLUMN {col} REAL")
+            db.x(f"ALTER TABLE chaos_history ADD COLUMN {col} {typ}")
         except Exception:
             pass  # already there
+
+
+def link_incident(incs: list[dict], svc: str, ts: float) -> Any:
+    """Incident an injection on ``svc`` at ``ts`` belongs to: one already open on that service at injection time
+    (the fault got merged into it as an impacted service), else the first one opened on it within 10 min."""
+    on = [i for i in incs if svc in (i.get("services") or [])]
+    open_then = [i for i in on if (i.get("opened_ts") or 0) <= ts + 5
+                 and (i.get("closed_ts") is None or i["closed_ts"] >= ts)]
+    if open_then:
+        return max(open_then, key=lambda i: i.get("opened_ts") or 0)["id"]
+    later = [i for i in on if ts - 5 <= (i.get("opened_ts") or 0) <= ts + 600]
+    return min(later, key=lambda i: i["opened_ts"])["id"] if later else None
+
+
+HARD_EXPIRY_S = float(os.environ.get("SENTINEL_CHAOS_MAX_S", "600"))
+RECOVER_HEALTHY_S = float(os.environ.get("SENTINEL_CHAOS_RECOVER_S", "20"))
+
+
+def expires_at(r: dict) -> float:
+    """Every injection has a hard expiry (safety net), persisting faults (crash, bad_deploy) included."""
+    persists = (fault(r["fault"]) or {}).get("persists", False)
+    dur = r.get("duration_s") or HARD_EXPIRY_S
+    return r["ts"] + (HARD_EXPIRY_S if persists else min(dur, HARD_EXPIRY_S))
+
+
+def _unhealthy(m: dict) -> bool:
+    return (m.get("up", 1) < 1 or m.get("health", 1) < 1 or m.get("error_rate", 0) > 0.05
+            or m.get("latency_p95_ms", 0) > 500)
+
+
+def recovery(db, svc: str, since: float, now: float, healthy_s: float | None = None) -> float | None:
+    """Seconds the service took to recover on its own: it was unhealthy after ``since`` and has been healthy for
+    the last ``healthy_s`` seconds. None when it never broke or hasn't recovered yet."""
+    rows = db.q("SELECT ts, name, value FROM metrics WHERE svc=? AND ts>=? AND name IN "
+                "('up','health','error_rate','latency_p95_ms') ORDER BY ts", (svc, since))
+    by_ts: dict[float, dict] = {}
+    for r in rows:
+        by_ts.setdefault(r["ts"], {})[r["name"]] = r["value"]
+    samples = sorted(by_ts.items())
+    healthy_s = RECOVER_HEALTHY_S if healthy_s is None else healthy_s
+    bad = [t for t, m in samples if _unhealthy(m)]
+    if not bad:
+        return None
+    last_bad = max(bad)
+    good_after = [t for t, m in samples if t > last_bad]
+    if len(good_after) < 2 or now - last_bad < healthy_s:
+        return None
+    return max(0.0, min(good_after) - since)
+
+
+def reconcile_plan(db, now: float | None = None) -> list[tuple[dict, str, Any]]:
+    """What to auto-clear now: (row, reason, extra). reason: resolved (linked incident closed) | recovered (the
+    service healed by itself, no incident) | expired (hard expiry)."""
+    now = now or time.time()
+    out = []
+    for r in history(db, limit=2000):  # also links incident ids
+        if r.get("resolved_ts") or r.get("cleared_ts") or not r["ok"]:
+            continue
+        iid = r.get("incident_id")
+        if iid:
+            inc = db.get_incident(int(iid)) if str(iid).isdigit() else db.get_incident(iid)
+            if inc and inc.get("status") in ("resolved", "closed"):
+                out.append((r, "resolved", iid))
+                continue
+        if now >= expires_at(r):
+            out.append((r, "expired", None))
+            continue
+        if not iid and now - r["ts"] >= RECOVER_HEALTHY_S:
+            took = recovery(db, r["svc"], r["ts"], now)
+            if took is not None:
+                out.append((r, "recovered", took))
+    return out
+
+
+def recovered_text(r: dict, took: float) -> str:
+    f = fault(r["fault"])
+    what = (f["label"].lower() if f else "custom fault")
+    secs = max(1, int(round(took)))
+    return f"The {r['svc']} {what} recovered on its own in {secs} second{'s' if secs != 1 else ''}. No action needed."
 
 
 def history_add(db, it: dict, source: str) -> None:
@@ -438,10 +517,8 @@ def history(db, since: float | None = None, until: float | None = None, limit: i
         if r["incident_id"] is None and r["ok"]:
             if incs is None:
                 incs = db.list_incidents(limit=500)
-            m = [i for i in incs if r["svc"] in (i.get("services") or [])
-                 and r["ts"] - 5 <= (i.get("opened_ts") or 0) <= r["ts"] + 600]
-            if m:
-                iid = min(m, key=lambda i: i["opened_ts"])["id"]
+            iid = link_incident(incs, r["svc"], r["ts"])
+            if iid is not None:
                 r["incident_id"] = str(iid)
                 db.x("UPDATE chaos_history SET incident_id=? WHERE id=?", (str(iid), r["id"]))
         if r["incident_id"] is not None:
@@ -462,23 +539,10 @@ def mark_cleared(db, svc: str | None = None, hid: str | None = None) -> None:
         db.x("UPDATE chaos_history SET cleared_ts=? WHERE svc=? AND cleared_ts IS NULL", (now, svc))
 
 
-def to_resolve(db) -> list[dict]:
-    """History rows whose linked incident has resolved but the fault was not cleared yet."""
-    rows = history(db, limit=2000)  # also links incident ids
-    out = []
-    for r in rows:
-        if r.get("resolved_ts") or r.get("cleared_ts") or not r.get("incident_id") or not r["ok"]:
-            continue
-        inc = db.get_incident(int(r["incident_id"])) if str(r["incident_id"]).isdigit() else \
-            db.get_incident(r["incident_id"])
-        if inc and inc.get("status") in ("resolved", "closed"):
-            out.append(r)
-    return out
-
-
-def mark_resolved(db, hid: str) -> None:
+def mark_resolved(db, hid: str, outcome: str = "resolved") -> None:
     now = time.time()
-    db.x("UPDATE chaos_history SET resolved_ts=?, cleared_ts=COALESCE(cleared_ts, ?) WHERE id=?", (now, now, hid))
+    db.x("UPDATE chaos_history SET resolved_ts=?, cleared_ts=COALESCE(cleared_ts, ?), outcome=? WHERE id=?",
+         (now, now, outcome, hid))
 
 
 def active(db, now: float | None = None) -> list[dict]:
@@ -488,10 +552,9 @@ def active(db, now: float | None = None) -> list[dict]:
     for r in history(db, limit=2000):
         if r.get("resolved_ts") or r.get("cleared_ts") or not r["ok"]:
             continue
-        persists = (fault(r["fault"]) or {}).get("persists", False)
-        if not persists and r["ts"] + (r.get("duration_s") or 0) <= now:
+        exp = expires_at(r)
+        if exp <= now:
             continue
         out.append({"id": r["id"], "fault": r["fault"], "svc": r["svc"], "label": r["label"],
-                    "incident_id": r["incident_id"], "ts": r["ts"],
-                    "expires_at": None if persists else r["ts"] + (r.get("duration_s") or 0)})
+                    "incident_id": r["incident_id"], "ts": r["ts"], "expires_at": exp})
     return sorted(out, key=lambda i: i["ts"])  # oldest first

@@ -148,6 +148,7 @@ class Fleet:
                 "autonomy": r["autonomy"] or "autonomous", "schedule": _loads(r["schedule_json"], []),
                 "instructions": r["instructions"] or "", "status": r["status"], "enabled": bool(r["enabled"]),
                 "created_ts": r["created_ts"], "current_incident_id": r["current_incident_id"],
+                "current_incident": f"INC-{r['current_incident_id']}" if r["current_incident_id"] else None,
                 "stats": {"incidents_handled": n, "auto_resolved": r["auto_resolved"] or 0,
                           "mttr_s": round(r["mttr_total_s"] / n, 1) if n else None,
                           "success_rate": round((r["successes"] or 0) / n, 3) if n else None,
@@ -590,6 +591,11 @@ class Fleet:
             t = self.get(tid)
             if t and t["status"] != "paused" and t["current_incident_id"] in (incident_id, None):
                 self.set_status(tid, "on_duty", None)
+        # anyone else still "working on" this incident (consults, a previous owner) goes back on duty too, so the
+        # sidebar never keeps showing a resolved incident
+        for r in self.db.q("SELECT id, status FROM teammates WHERE current_incident_id=?", (incident_id,)):
+            if r["status"] != "paused":
+                self.set_status(int(r["id"]), "on_duty", None)
 
     def brief(self, tid: int) -> str:
         """Session brief for the teammate's own ArcMate session (tm-<id>): role, scope, autonomy, instructions."""

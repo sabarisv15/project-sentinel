@@ -224,3 +224,89 @@ def test_autoclear_on_incident_resolve(client):
     # manual clear and expiry also drop out of the badge
     assert c.delete("/api/chaos/orders", headers=J).status_code == 200
     assert c.get("/api/chaos/active").json()["count"] == 0
+
+
+def _age(d, hid, secs):
+    import time as _t
+    d.x("UPDATE chaos_history SET ts=? WHERE id=?", (_t.time() - secs, hid))
+
+
+def test_links_to_open_incident_it_was_merged_into(client):
+    import time as _t
+    import sentinel.api as api
+    c = client
+    d = api.db()
+    # INC already open on gateway + inventory (e.g. a gateway cpu spike listing inventory as impacted)
+    iid = d.create_incident("gateway: cpu spike", "sev2", ["gateway", "inventory"], 50, ts=_t.time() - 120)
+    r = c.post("/api/chaos", headers=J, json={"svc": "inventory", "fault": "crash"})
+    hid = r.json()["id"]
+    a = c.get("/api/chaos/active").json()
+    item = next(i for i in a["items"] if i["id"] == hid)
+    assert item["incident_id"] == str(iid) and item["expires_at"]  # hard expiry even for a crash
+    d.update_incident(iid, status="resolved", closed_ts=_t.time())
+    assert c.get("/api/chaos/active").json()["count"] == 0
+    row = next(h for h in c.get("/api/chaos/history").json()["history"] if h["id"] == hid)
+    assert row["outcome"] == "resolved" and row["resolved_ts"]
+
+
+def test_self_recovered_break_clears_and_tells_owner(client, monkeypatch):
+    import time as _t
+    import sentinel.api as api
+    from sentinel import judge
+    monkeypatch.setattr(judge, "RECOVER_HEALTHY_S", 10.0)
+    c = client
+    d = api.db()
+    r = c.post("/api/chaos", headers=J, json={"svc": "inventory", "fault": "crash"})
+    hid = r.json()["id"]
+    _age(d, hid, 60)
+    now = _t.time()
+    rows = []
+    for k in range(12):  # down for a few seconds after the break, then healthy
+        ts = now - 58 + k * 4
+        up = 0.0 if k < 2 else 1.0
+        rows += [(ts, "inventory", "up", up), (ts, "inventory", "health", up), (ts, "inventory", "error_rate", 0.0),
+                 (ts, "inventory", "latency_p95_ms", 20.0)]
+    d.add_metrics(rows)
+    assert c.get("/api/chaos/active").json()["count"] == 0
+    row = next(h for h in c.get("/api/chaos/history").json()["history"] if h["id"] == hid)
+    assert row["outcome"] == "recovered" and row["incident_id"] is None
+    assert ("DELETE", "/chaos/inventory") in [(m, p) for m, p, _ in c.calls]
+    owner = api.fleet().preview("inventory", set(), ["inventory"])[0]
+    acts = [a for a in api.fleet().activity(owner["id"]) if a["kind"] == "chaos_recovered"]
+    assert acts and acts[0]["text"] == "The inventory crash recovered on its own in 10 seconds. No action needed."
+
+
+def test_never_broke_is_not_recovered_and_hard_expiry(client, monkeypatch):
+    import time as _t
+    import sentinel.api as api
+    from sentinel import judge
+    monkeypatch.setattr(judge, "RECOVER_HEALTHY_S", 10.0)
+    c = client
+    d = api.db()
+    hid = c.post("/api/chaos", headers=J, json={"svc": "payments", "fault": "memory_leak",
+                                                "duration_s": 900}).json()["id"]
+    _age(d, hid, 60)
+    d.add_metrics([(_t.time() - 50 + k * 4, "payments", "up", 1.0) for k in range(12)])
+    assert c.get("/api/chaos/active").json()["count"] == 1  # healthy all along: not "recovered"
+    _age(d, hid, judge.HARD_EXPIRY_S + 1)
+    assert c.get("/api/chaos/active").json()["count"] == 0
+    row = next(h for h in c.get("/api/chaos/history").json()["history"] if h["id"] == hid)
+    assert row["outcome"] == "expired"
+
+
+def test_recovered_card_and_sidebar_cleared(tmp_path):
+    from sentinel import arcnave
+    from sentinel.brain_db import BrainDB
+    from sentinel.teammates import Fleet
+    m = arcnave.Mirror.__new__(arcnave.Mirror)
+    m.last_insight = {"3": 9e18}  # even right after another insight
+    out = m.translate_activity({"teammate_id": 3, "kind": "chaos_recovered", "text": "The inventory crash "
+                                "recovered on its own in 7 seconds. No action needed."})
+    assert out and out[0][1]["title"] == "Recovered on its own" and "No action needed" in out[0][1]["body"]
+    fl = Fleet(BrainDB(str(tmp_path / "s.db")))
+    iid = fl.db.create_incident("gateway: cpu", "sev2", ["gateway", "inventory"], 50)
+    fl.route(iid, ["gateway", "inventory"], "gateway: cpu")
+    fl.set_status(3, "investigating", iid)  # a consult shown as "Working on INC-n"
+    assert fl.get(3)["current_incident"] == f"INC-{iid}"
+    fl.close(iid)
+    assert all(fl.get(t)["current_incident"] is None and fl.get(t)["status"] == "on_duty" for t in (2, 3))
