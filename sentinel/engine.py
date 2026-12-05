@@ -66,6 +66,12 @@ class Engine:
         self.last_tick: float | None = None
         self.tick_errors = 0
         self._lock = threading.RLock()
+        self.fleet = None
+        try:
+            from .teammates import Fleet
+            self.fleet = Fleet(self.db, bus)
+        except Exception:
+            log.exception("fleet init failed")
 
     # ------------------------------------------------------------------ lifecycle
     def close_orphans(self) -> int:
@@ -75,6 +81,7 @@ class Engine:
             if inc["id"] not in self.board.boards:
                 self.db.update_incident(inc["id"], status="closed", closed_ts=time.time())
                 self.db.add_timeline(inc["id"], "engine", "closed", "Closed on engine restart (stale incident)")
+                self._fleet("close", inc["id"], "closed")
                 n += 1
         return n
 
@@ -111,6 +118,17 @@ class Engine:
                 self._correlate(a.to_dict())
             for b in list(self.board.active()):
                 self._advance(b, now)
+            self._fleet("tick", now)
+
+    def _fleet(self, method: str, *args):
+        """Call a Fleet hook; fleet failures must never break the engine loop."""
+        if self.fleet is None:
+            return None
+        try:
+            return getattr(self.fleet, method)(*args)
+        except Exception:
+            log.exception("fleet %s failed", method)
+            return None
 
     def _correlate(self, ad: dict) -> None:
         g, new = self.correlator.ingest(ad)
@@ -130,6 +148,7 @@ class Engine:
             b = IncidentBoard(iid, g.key, ad["ts"], services=list(g.services), severity=sev)
             self.board.boards[iid] = b
             self.board.post(iid, "monitor", "detected", f"Anomaly detected: {ad['message']}", [ad])
+            self._fleet("route", iid, list(g.services), title, list(g.anomalies), ad.get("svc"))
             self.bus.publish("incident", self.db.get_incident(iid) | {"phase": b.phase})
             self.safe.record("incident", "monitor", f"INC-{iid} opened: {title} ({sev}, priority {pr})")
             return
@@ -151,7 +170,12 @@ class Engine:
             self.bus.publish("incident", self.db.get_incident(b.incident_id) | {"phase": b.phase})
 
     def _set_phase(self, b: IncidentBoard, phase: str, text: str | None = None, actor: str = "engine") -> None:
+        prev = b.phase
         b.set_phase(phase)
+        if phase == "awaiting_approval" and prev != phase:
+            self._fleet("waiting", b.incident_id, True)
+        elif prev == "awaiting_approval" and phase != prev:
+            self._fleet("waiting", b.incident_id, False)
         if text:
             self.board.post(b.incident_id, actor, phase, text)
         status = {"remediating": "mitigating", "awaiting_approval": "mitigating", "executing": "mitigating",
@@ -474,6 +498,7 @@ class Engine:
         except Exception as e:
             self.board.post(b.incident_id, "reporter", "error", f"report failed: {e}")
         b.set_phase("done")
+        self._fleet("close", b.incident_id, outcome)
         self.bus.publish("incident", (self.db.get_incident(b.incident_id) or {}) | {"phase": "done"})
 
     # ------------------------------------------------------------------ human controls
