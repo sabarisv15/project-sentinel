@@ -326,6 +326,38 @@ def _tail(path: Path, n: int = 50) -> str:
         return f"(no log: {e})"
 
 
+_STACK_LOCK = threading.Lock()
+_STACK_RUN: threading.Thread | None = None
+
+
+def sandbox_stack() -> dict:
+    """Result of deploy/verify_sandbox.sh (the ArcNave sandbox stack checked inside bwrap, as ArcMate runs commands).
+    Cached in $SENTINEL_VAR/sandbox_stack.json; the first call without a result starts the check in the background."""
+    global _STACK_RUN
+    path = VAR / "sandbox_stack.json"
+    try:
+        res = json.loads(path.read_text())
+        return {k: res.get(k) for k in ("ok", "mode", "bwrap_ok", "webgl", "failed", "checked_at")} | {
+            "checks": {n: c.get("out", "")[:160] if c.get("ok") else "FAIL: " + c.get("out", "")[:160]
+                       for n, c in (res.get("checks") or {}).items()}}
+    except (OSError, ValueError):
+        pass
+    script = REPO / "deploy" / "verify_sandbox.sh"
+    if not script.exists():
+        return {"ok": None, "status": "verify script missing"}
+    with _STACK_LOCK:
+        if _STACK_RUN is None or not _STACK_RUN.is_alive():
+            def run():
+                try:
+                    VAR.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(["bash", str(script), "--quiet", "--json", str(path)], capture_output=True, timeout=300)
+                except Exception as e:
+                    log(f"sandbox stack check failed: {e}", error=True)
+            _STACK_RUN = threading.Thread(target=run, name="sandbox-stack", daemon=True)
+            _STACK_RUN.start()
+    return {"ok": None, "status": "checking"}
+
+
 def diagnostics() -> dict:
     """Everything needed to debug the ArcMate path without a shell (GET /api/arcmate/status). Secrets redacted."""
     h, h_err = None, None
@@ -352,7 +384,7 @@ def diagnostics() -> dict:
             "bwrap": shutil.which("bwrap"), "api_url": API, "api_reachable": api_ok,
             "gateway_port": GW_PORT, "gateway_reachable": gw_ok, "home": os.environ.get("ARCMATE_HOME") or
             str(VAR / "arcmate"), "uid": os.getuid() if hasattr(os, "getuid") else None,
-            "last_error": LAST_ERROR or None, "selftest": _read_selftest(),
+            "last_error": LAST_ERROR or None, "selftest": _read_selftest(), "sandbox_stack": sandbox_stack(),
             "serve_log": _tail(VAR / "run" / "arcmate.out", 30).splitlines(), "backend_log": _LOG[-50:],
             "arcmate_log": _tail(VAR / "arcmate.log", 50).splitlines()}
 

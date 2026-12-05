@@ -105,3 +105,21 @@ def test_api_url_follows_port(monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(ab)
+
+
+def test_sandbox_stack_reads_verify_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(ab, "VAR", tmp_path)
+    (tmp_path / "sandbox_stack.json").write_text(json.dumps({
+        "ok": False, "mode": "bwrap", "bwrap_ok": True, "webgl": True, "failed": ["soffice"], "checked_at": 1.0,
+        "checks": {"PY_STACK_OK": {"ok": True, "out": "PY_STACK_OK"}, "soffice": {"ok": False, "out": "not found"}}}))
+    s = ab.sandbox_stack()
+    assert s["mode"] == "bwrap" and s["webgl"] is True and s["failed"] == ["soffice"]
+    assert s["checks"] == {"PY_STACK_OK": "PY_STACK_OK", "soffice": "FAIL: not found"}
+
+
+def test_verify_sandbox_script_and_fixtures_ship():
+    script = REPO / "deploy" / "verify_sandbox.sh"
+    assert script.exists() and "BWRAP_OK" in script.read_text() and "PLAYWRIGHT_OK" in script.read_text()
+    files = {p.name for p in (REPO / "tests" / "fixtures" / "files").iterdir()}
+    assert {"app.log", "incident.pdf", "scanned.pdf", "metrics.xlsx", "postmortem.docx", "bundle.zip"} <= files
+    assert b"/Font" not in (REPO / "tests" / "fixtures" / "files" / "scanned.pdf").read_bytes()  # image only: OCR needed
