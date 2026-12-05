@@ -24,9 +24,9 @@ approval:
   timeout_s: 900            # pending approvals expire (-> blocked) after this
 
 rate_limits:
-  per_service_actions: 3    # max executed actions per service...
+  per_service_actions: 6    # max executed actions per service (stops restart loops)...
   window_s: 600             # ...per 10 minutes
-  global_actions: 10        # max executed actions across all services per window
+  global_actions: 30        # max executed actions across all services per window
 
 blast_radius:
   max_auto_impacted: 3      # actions whose blast radius exceeds this many services need approval

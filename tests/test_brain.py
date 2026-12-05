@@ -185,8 +185,12 @@ def test_policy_risk_and_modes(db):
 
 def test_rate_limit(db):
     s = Safeguards(load_policy(), db=db)
+    limit = s.policy["rate_limits"]["per_service_actions"]
     iid = db.create_incident("t", "sev2", ["payments"], 10)
-    for _ in range(3):
+    for _ in range(limit - 1):
+        db.create_action(iid, "restart", "payments", {}, "succeeded", "low")
+    assert s.evaluate("restart", "payments", incident_services=["payments"]).verdict != "blocked"
+    for _ in range(1):
         db.create_action(iid, "restart", "payments", {}, "succeeded", "low")
     d = s.evaluate("restart", "payments", incident_services=["payments"])
     assert d.verdict == "blocked" and "rate limit" in " ".join(d.reasons)
@@ -387,3 +391,8 @@ def test_latency_fallback_with_polluted_baseline():
     ctx["signals"] = signals(ctx)
     r = fallback_rca(ctx)
     assert (r["fault"], r["root_cause_service"]) == ("latency", "payments")
+
+
+def test_rate_limit_env_override(monkeypatch):
+    monkeypatch.setenv("SENTINEL_RATE_PER_SVC", "2")
+    assert load_policy()["rate_limits"]["per_service_actions"] == 2
