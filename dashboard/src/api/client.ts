@@ -30,18 +30,49 @@ export function onSource(fn: (s: Source) => void) {
   return () => { sourceListeners.delete(fn); };
 }
 
-async function http<T>(path: string, init?: RequestInit, timeoutMs = 4000): Promise<T> {
+const TOKEN_KEY = "sentinel.token";
+export const getToken = () => (typeof localStorage !== "undefined" ? localStorage.getItem(TOKEN_KEY) ?? "" : "");
+export const setToken = (t: string) => { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); };
+
+/** Admin token prompt hook; replaced by the UI if it wants a nicer dialog. */
+export let promptToken: () => string | null = () =>
+  typeof window !== "undefined"
+    ? window.prompt("This action needs the Sentinel admin token (SENTINEL_ADMIN_TOKEN). Enter token:", getToken())
+    : null;
+
+async function http<T>(path: string, init?: RequestInit, timeoutMs = 4000, retried = false): Promise<T> {
+  try {
+    return await httpOnce<T>(path, init, timeoutMs);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401 && !retried && init?.method === "POST") {
+      const t = promptToken();
+      if (t != null && t.trim()) {
+        setToken(t.trim());
+        return http<T>(path, init, timeoutMs, true);
+      }
+    }
+    throw e;
+  }
+}
+
+async function httpOnce<T>(path: string, init?: RequestInit, timeoutMs = 4000): Promise<T> {
   const ctl = new AbortController();
   const to = setTimeout(() => ctl.abort(), timeoutMs);
   try {
     const r = await fetch(BASE + path, {
       ...init,
       signal: ctl.signal,
-      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+      headers: {
+        "Content-Type": "application/json",
+        ...(getToken() ? { "X-Sentinel-Token": getToken() } : {}),
+        ...(init?.headers ?? {}),
+      },
     });
     if (!r.ok) {
       const body = await r.text().catch(() => "");
-      throw new ApiError(r.status, body || r.statusText);
+      let msg = body || r.statusText;
+      try { const j = JSON.parse(body); msg = typeof j.detail === "string" ? j.detail : j.detail ? JSON.stringify(j.detail) : msg; } catch { /* text */ }
+      throw new ApiError(r.status, msg);
     }
     const ct = r.headers.get("content-type") ?? "";
     // A static host (vite preview, CDN) answers /api/* with index.html: treat as "API absent".
@@ -97,6 +128,8 @@ export const api = {
     run(() => post(`/api/actions/${encodeURIComponent(actionId)}/reject`, { by, reason }), (m) => m.reject(actionId, by, reason)),
   chaos: (svc: string, fault: Fault, duration_s: number) =>
     run(() => post("/api/chaos", { svc, fault, duration_s }), (m) => m.chaos(svc, fault, duration_s)),
+  authRequired: (): Promise<boolean> =>
+    run(async () => Boolean((await http<any>("/api/mode"))?.auth_required), () => false),
   getMode: (): Promise<Mode> => run(async () => normMode((await http<any>("/api/mode"))?.mode), (m) => m.mode),
   setMode: (mode: Mode) => run(() => post("/api/mode", { mode }), (m) => m.setMode(mode)),
   killswitch: (engaged?: boolean) =>
