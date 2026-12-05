@@ -386,7 +386,9 @@ def _apply(s: dict, qid: str, ans: str, topo: Topology) -> None:
         if re.search(r"observe|recommend|read.only|never act|no action", low):
             d["autonomy"], d["auto_heal"] = "recommend", []
             d["critical_requires_human"] = list(ACTIONS)
-        elif re.search(r"propose|ask (me )?first|approval for (all|every)", low):
+        elif re.search(r"propose|ask (me )?(first|before)|approval for (all|every)|(review|approve|check) (everything|all|"
+                       r"every)|everything (needs|requires|gets) (approval|review|a review)|nothing (on|by) (your|its) "
+                       r"own|human in the loop|supervised|manual(ly)? only|always ask", low):
             d["autonomy"], d["auto_heal"] = "recommend", []
             d["critical_requires_human"] = list(ACTIONS)
         else:

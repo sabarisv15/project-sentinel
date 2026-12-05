@@ -317,6 +317,56 @@ def sync_teammates(fleet_list: list[dict]) -> dict:
 
 # ---- availability for routing (API process): paused / archived / deleted ArcMates get no incidents
 _STATES: dict = {"ts": 0.0, "map": None}
+_FLEET = None  # the API process fleet (set when the mirror starts)
+_WRITE_RX = re.compile(r"^v1/teammates/[A-Za-z0-9_-]+(/(archive|unarchive|restore|pause|resume|delete))?$")
+
+
+def _fleet_api(fleet):
+    """In-process stand-in for the Sentinel /api/teammates calls :func:`reconcile_imported` makes."""
+    def api(method: str, path: str, body=None):
+        m = re.match(r"^/teammates/(\d+)(?:/(pause|resume))?$", path)
+        if not m:
+            return 404, {}
+        tid, verb = int(m.group(1)), m.group(2)
+        if method == "DELETE":
+            return (200, {"ok": True}) if fleet.delete(tid) else (404, {})
+        if method == "PATCH":
+            t = fleet.update(tid, body or {})
+        elif verb == "pause":
+            t = fleet.pause(tid)
+        elif verb == "resume":
+            t = fleet.resume(tid)
+        else:
+            return 404, {}
+        return (200, t) if t is not None else (404, {})
+    return api
+
+
+def reflect_now(fleet) -> list[str]:
+    """Run the imported-ArcMate reconcile in this process right away (rename / archive / delete in ArcNave)."""
+    code, have = _list_arcmates()
+    if code != 200:
+        return []
+    ids, st = dict(_load_ids()), _load_sync()
+    changed = reconcile_imported(_fleet_api(fleet), have, fleet.list(), ids, st)
+    if changed:
+        _save_sync(st)
+        _STATES.update(ts=0.0)
+    return changed
+
+
+def reflect_soon(path: str, method: str) -> None:
+    """After a rename / archive / delete went through the /v1 proxy, apply it to the fleet now, not on the next
+    30 s sync cycle."""
+    if _FLEET is None or method not in ("PATCH", "POST", "PUT", "DELETE") or not _WRITE_RX.match(path):
+        return
+
+    def run():
+        try:
+            reflect_now(_FLEET)
+        except Exception as e:
+            _log(f"reflect after {method} {path}: {e}")
+    threading.Thread(target=run, name="arcnave-reflect", daemon=True).start()
 STATE_TTL_S = 10.0
 
 
@@ -432,7 +482,8 @@ def reconcile_imported(api, have: dict[str, dict], fleet_list: list[dict], ids: 
         if state == "paused" and not paused:
             api("POST", f"/teammates/{fid}/pause", None)
             changed.append(fid)
-        elif state == "active" and paused:
+        elif state == "active" and paused and rec.get("state") == "paused":
+            # restored in ArcNave: resume only a pause that came from ArcNave, never one made on the Sentinel side
             api("POST", f"/teammates/{fid}/resume", None)
             changed.append(fid)
         rec["state"] = state
@@ -1113,6 +1164,8 @@ def install(db, fleet=None) -> Mirror | None:
         if fleet is not None and hasattr(fleet, "activity_hooks"):
             fleet.activity_hooks.append(MIRROR.on_activity)
         if fleet is not None and hasattr(fleet, "availability_fn"):
+            global _FLEET
+            _FLEET = fleet
             fleet.availability_fn = available
             threading.Thread(target=_availability_loop, args=(fleet,), name="arcnave-availability",
                              daemon=True).start()
@@ -1278,6 +1331,8 @@ def build_router():
             r = await client.request(method, f"{_arcmate_url()}/{path}", params=q, content=body, headers=headers)
         except httpx.HTTPError as e:
             return JSONResponse({"error": f"ArcMate unavailable: {e}"}, status_code=502)
+        if 200 <= r.status_code < 300:
+            reflect_soon(path, method)
         out = {k: v for k, v in r.headers.items() if k.lower() not in _HOP | {"content-encoding"}}
         if path.startswith("app/") and not admin:
             out["x-sentinel-read-only"] = "1"

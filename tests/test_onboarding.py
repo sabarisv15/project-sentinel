@@ -120,3 +120,14 @@ def test_autonomy_lists_follow_live_policy_tiers(monkeypatch):
     assert "restart (payments)" in human
     s = ob.start("watch payments", use_llm=False)
     assert "rollback (payments)" in s["draft"]["critical_requires_human"]
+
+
+def test_review_everything_answer_is_not_autonomous():
+    from sentinel import onboarding as ob
+    from sentinel.topology import TOPOLOGY
+    for ans in ("review everything", "ask me before you do anything", "I want to approve everything",
+                "everything needs approval"):
+        s = ob.start("watch inventory", use_llm=False)
+        st = ob._SESSIONS[s["sid"]]
+        ob._apply(st, "autonomy", ans, TOPOLOGY)
+        assert st["draft"]["autonomy"] == "recommend" and st["draft"]["auto_heal"] == [], ans

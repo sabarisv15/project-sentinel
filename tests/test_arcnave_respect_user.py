@@ -281,3 +281,50 @@ def test_imported_arcmate_autonomy_and_arcnave_lifecycle_flow_to_fleet(env):
     assert all(t["name"] != "Pay Bot" for t in fleet.list())
     arcnave.import_user_arcmates(api, fleet.list())  # never re-imported
     assert all(t["name"] not in ("Pay Bot", "Stock Sentry") for t in fleet.list())
+
+
+def _import_sentry(arc, fleet):
+    _sync(fleet)
+    arc.tm["inventory-sentry-5b7d"] = {"id": "inventory-sentry-5b7d", "name": "Inventory Sentry",
+                                       "watches_label": "inventory", "status": "active", "autonomy": "auto"}
+    api = arcnave._fleet_api(fleet)
+
+    def call(method, path, body=None):
+        if method == "POST" and path == "/teammates":
+            return 201, fleet.create(body)
+        return api(method, path, body)
+    assert arcnave.import_user_arcmates(call, fleet.list()) == ["inventory-sentry-5b7d"]
+    return by_name(fleet, "Inventory Sentry")
+
+
+def test_proxy_write_reflects_to_fleet_right_away(env, monkeypatch):
+    arc, fleet = env
+    t = _import_sentry(arc, fleet)
+    monkeypatch.setattr(arcnave, "_FLEET", fleet)
+    ran = []
+    monkeypatch.setattr(arcnave.threading, "Thread",
+                        lambda target, **kw: type("T", (), {"start": lambda self: ran.append(target()) })())
+    arc.tm["inventory-sentry-5b7d"]["name"] = "Stock Sentry"
+    arcnave.reflect_soon("v1/teammates/inventory-sentry-5b7d", "PATCH")
+    assert fleet.get(t["id"])["name"] == "Stock Sentry"
+    arcnave.reflect_soon("v1/teammates/inventory-sentry-5b7d/messages", "POST")  # not a lifecycle write
+    arcnave.reflect_soon("v1/teammates/inventory-sentry-5b7d", "GET")
+    assert len(ran) == 1
+    arc.tm["inventory-sentry-5b7d"]["status"] = "archived"
+    arcnave.reflect_soon("v1/teammates/inventory-sentry-5b7d/archive", "POST")
+    assert fleet.get(t["id"]) is None
+
+
+def test_restore_resumes_only_an_arcnave_pause(env):
+    arc, fleet = env
+    t = _import_sentry(arc, fleet)
+    fleet.pause(t["id"])                    # paused on the Sentinel side: ArcNave "active" must not undo it
+    arcnave.reflect_now(fleet)
+    assert fleet.get(t["id"])["status"] == "paused"
+    fleet.resume(t["id"])
+    arc.tm["inventory-sentry-5b7d"]["status"] = "paused"   # paused in ArcNave
+    arcnave.reflect_now(fleet)
+    assert fleet.get(t["id"])["status"] == "paused"
+    arc.tm["inventory-sentry-5b7d"]["status"] = "active"   # restored in ArcNave: back on duty
+    arcnave.reflect_now(fleet)
+    assert fleet.get(t["id"])["status"] == "on_duty"
