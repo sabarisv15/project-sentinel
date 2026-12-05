@@ -12,7 +12,24 @@ const FleetCtx = createContext<{ fleet: Teammate[]; summary: FleetSummary | null
 export const useFleet = () => useContext(FleetCtx);
 export function FleetProvider({ children }: { children: ReactNode }) {
   const { eventTick } = useApp();
-  const p = usePoll(() => api.teammates(), 3000, [eventTick]);
+  const p = usePoll(async () => {
+    const r = await api.teammates();
+    // Live fleet may not send waiting_reason / pending_action_ids: derive them from the critical approvals queue.
+    if (r.teammates.some((t) => t.status === "waiting" && (!t.waiting_reason || !t.pending_action_ids.length))) {
+      const pend = await api.pendingActions().catch(() => []);
+      r.teammates = r.teammates.map((t) => {
+        if (t.status !== "waiting") return t;
+        const mine = pend.filter((a) => t.pending_action_ids.includes(a.id) || (t.current_task?.incident_id != null && a.incident_id === t.current_task.incident_id));
+        const a = mine[0];
+        return {
+          ...t,
+          pending_action_ids: t.pending_action_ids.length ? t.pending_action_ids : mine.map((x) => x.id),
+          waiting_reason: t.waiting_reason || (a ? `${a.kind} ${a.svc}: ${a.approval_reason || `${a.risk} risk, needs approval`}` : null),
+        };
+      });
+    }
+    return r;
+  }, 3000, [eventTick]);
   return <FleetCtx.Provider value={{ fleet: p.data?.teammates ?? [], summary: p.data?.summary ?? null, refresh: p.refresh }}>{children}</FleetCtx.Provider>;
 }
 

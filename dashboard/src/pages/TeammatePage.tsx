@@ -11,6 +11,11 @@ import { fmtAgo, fmtDur } from "../lib/format";
 import { usePoll } from "../lib/hooks";
 import { useApp } from "../state";
 
+function fmtMeta(v: unknown): string {
+  if (Array.isArray(v)) return v.map((x) => (typeof x === "object" ? JSON.stringify(x) : String(x))).join(", ");
+  if (v && typeof v === "object") return Object.entries(v as Record<string, unknown>).map(([k, x]) => `${k}: ${typeof x === "object" ? Object.entries(x as any).map(([a, b]) => `${a} ${b}`).join(", ") : x}`).join(" · ");
+  return String(v);
+}
 const incLabel = (id: string) => (/^\d+$/.test(id) ? `INC-${id}` : id);
 
 function Chat({ t, onSent }: { t: TeammateDetail; onSent: () => void }) {
@@ -123,6 +128,8 @@ export function TeammatePage({ id }: { id: string }) {
   if (!t) return <div className="panel empty">{d.error ? `Could not load ArcMate: ${d.error}` : "Loading ArcMate…"}</div>;
   const owned = new Set(t.incidents.filter((i) => i.role === "owner").map((i) => i.incident_id));
   const approvals = (pending.data ?? []).filter((a) => t.pending_action_ids.includes(a.id) || owned.has(a.incident_id));
+  const crit = approvals.find((a) => a.approval_required || a.risk === "critical") ?? approvals[0];
+  if (t.status === "waiting" && !t.waiting_reason && crit) t.waiting_reason = `${crit.kind} ${crit.svc}: ${crit.approval_reason || `${crit.risk} risk, needs approval`}`;
   const refresh = () => { d.refresh(); fleet.refresh(); refreshAll(); };
   const togglePause = async () => {
     try { await api.pauseTeammate(t.id, !t.paused); toast(t.paused ? `${t.name} resumed` : `${t.name} paused`, "ok"); refresh(); }
@@ -176,13 +183,23 @@ export function TeammatePage({ id }: { id: string }) {
         <div className="grid" style={{ alignContent: "start" }}>
           {approvals.length > 0 && (
             <section className="panel crit-panel" aria-label="Critical approvals">
-              <div className="panel-head"><div><h2>Needs you: critical approval</h2><p>{t.waiting_reason ?? "Critical actions never run without a human."}</p></div></div>
+              <div className="panel-head"><div><h2>Needs you: critical approval</h2><p>{crit?.approval_reason || t.waiting_reason || "Critical actions never run without a human."}</p></div></div>
               <div className="actions">{approvals.map((a) => <ActionRow key={a.id} a={a} onDone={refresh} disabled={overview?.killswitch ?? false} />)}</div>
             </section>
           )}
           {tab === "settings" ? (
             <section className="panel"><div className="panel-head"><div><h2>Settings</h2><p>Scope, autonomy, schedule and standing brief.</p></div></div>
               <Settings t={t} onSaved={() => { refresh(); setTab("activity"); }} />
+              {t.meta && Object.keys(t.meta).length > 0 && (
+                <div className="section" style={{ marginTop: 16 }}>
+                  <h3>Onboarding brief</h3>
+                  <dl className="meta-dl">
+                    {Object.entries(t.meta).filter(([, v]) => v != null && v !== "" && !(Array.isArray(v) && !v.length)).map(([k, v]) => (
+                      <div key={k}><dt>{k.replace(/_/g, " ")}</dt><dd>{fmtMeta(v)}</dd></div>
+                    ))}
+                  </dl>
+                </div>
+              )}
               <div className="section" style={{ marginTop: 16 }}><button className="btn sm danger" onClick={remove}>Remove ArcMate</button></div>
             </section>
           ) : (

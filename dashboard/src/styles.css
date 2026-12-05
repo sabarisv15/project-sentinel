@@ -389,3 +389,11 @@ button.chip.toggle[aria-pressed="true"] { background: #0c4a6e; border-color: var
 }
 .timeline li.k-action_failed, .timeline li.k-auto_revert { color: #fca5a5; }
 .timeline li.k-rediagnosed, .timeline li.k-replanned { color: #c4b5fd; }
+.meta-dl { display: grid; gap: 6px; margin: 0; }
+.meta-dl div { display: grid; grid-template-columns: 170px 1fr; gap: 10px; font-size: 13px; }
+.meta-dl dt { color: var(--muted); text-transform: capitalize; }
+.meta-dl dd { margin: 0; overflow-wrap: anywhere; }
+.timeline li.k-consult_reply, .timeline li.k-consult, .timeline li.k-assigned { color: #c7d2fe; }
+@media (max-width: 760px) { .meta-dl div { grid-template-columns: 1fr; gap: 0; } }
+.timeline .actor.tm-actor { color: #c7d2fe; background: #1e1b4b; border-radius: 999px; padding: 0 8px; }
+.consult-tag { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: #a5b4fc; margin-right: 4px; }

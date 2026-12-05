@@ -1,6 +1,6 @@
 // ArcMate fleet: types, tolerant normalisers and role templates.
 // Backend schema: docs/TEAMMATES_API.md (branch `teammates`).
-import { toTs } from "./normalize";
+import { normSeverity, toTs } from "./normalize";
 
 export type TeammateStatus = "idle" | "investigating" | "waiting" | "paused" | "disabled";
 export type Autonomy = "observe" | "propose" | "auto-low-risk";
@@ -52,6 +52,7 @@ export interface Teammate {
   enabled: boolean;
   paused: boolean;
   stats: TeammateStats;
+  meta?: Record<string, unknown> | null;
   created_ts: number;
 }
 
@@ -195,6 +196,7 @@ export function normTeammate(t: Any): Teammate {
       estimated: spend?.estimated !== false,
     },
     created_ts: toTs(t.created_ts ?? 0),
+    meta: t.meta && typeof t.meta === "object" ? t.meta : null,
   };
 }
 
@@ -225,7 +227,7 @@ export function normTeammateDetail(t: Any): TeammateDetail {
     activity: (Array.isArray(t.activity) ? t.activity : []).map(normActivity).sort((a: TeammateActivity, b: TeammateActivity) => b.ts - a.ts),
     incidents: (Array.isArray(t.incidents) ? t.incidents : []).map((x: Any) => ({
       incident_id: str(x.incident_id ?? x.id), role: str(x.role) === "consult" ? "consult" : "owner", title: str(x.title), status: str(x.status, "open").toLowerCase(),
-      severity: str(x.severity), opened_ts: toTs(x.opened_ts), closed_ts: x.closed_ts ? toTs(x.closed_ts) : null,
+      severity: x.severity ? normSeverity(x.severity) : "", opened_ts: toTs(x.opened_ts), closed_ts: x.closed_ts ? toTs(x.closed_ts) : null,
     })),
     insights: (Array.isArray(t.insights) ? t.insights : []).map(normInsight),
   };

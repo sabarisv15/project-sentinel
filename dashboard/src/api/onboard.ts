@@ -2,7 +2,7 @@
 // POST /api/teammates/onboard {goal}
 // POST /api/teammates/onboard/{sid}/answer {question_id, answer}
 // POST /api/teammates/onboard/{sid}/confirm -> {teammate:{id,...}}
-import { api, getToken, promptToken, setToken } from "./client";
+import { getToken, promptToken, setToken } from "./client";
 
 export interface OnboardQuestion { id: string; text: string; why: string; suggestions: string[] }
 export interface Threshold { metric: string; value: string; rationale: string }
@@ -146,7 +146,6 @@ class MockOnboard {
     }
     return this.view(st);
   }
-  draftOf(sid: string) { return this.s.get(sid)?.draft; }
   confirm(sid: string) {
     const st = this.s.get(sid);
     return { teammate: { id: `tm-${sid.replace("mock-", "")}-${Date.now().toString(36).slice(-4)}`, name: st?.draft.name ?? "ArcMate", status: "running" } };
@@ -180,18 +179,7 @@ export const onboardApi = {
     return normState(await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/answer`, { question_id, answer }), sid);
   },
   async confirm(sid: string): Promise<{ id: string; name?: string }> {
-    if (mockSids.has(sid)) {
-      // Demo mode: put the ArcMate on the in-browser fleet so its page starts working immediately.
-      const d = m().draftOf(sid);
-      const t = await api.createTeammate({
-        name: d?.name ?? "ArcMate", role: "Onboarded via chat", avatar: "", color: "#8b5cf6",
-        scope: { services: d?.scope ?? [], signals: ["latency", "errors", "availability"], incidents: true }, autonomy: "auto-low-risk",
-        schedule: [{ job: "health", every_s: 30 }],
-        instructions: [d?.thresholds.map((x) => `${x.metric} ${x.value}`).join("; "), `Auto-heal: ${d?.auto_heal.join(", ")}`, `Needs human: ${d?.needs_human.join(", ")}`].filter(Boolean).join("\n"),
-      });
-      return { id: t.id, name: t.name };
-    }
-    const r = await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/confirm`, {});
+    const r = mockSids.has(sid) ? m().confirm(sid) : await post(`/api/teammates/onboard/${encodeURIComponent(sid)}/confirm`, {});
     const t = r?.teammate ?? r;
     return { id: str(t?.id), name: t?.name };
   },

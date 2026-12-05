@@ -25,7 +25,7 @@ export function ActionRow({ a, onDone, disabled }: { a: Action; onDone: () => vo
   const pending = needsApproval(a);
   const plan = (a.params as any)?.rollback_plan;
   const P = (a.params ?? {}) as any;
-  const META = new Set(["rollback_plan", "dry_run", "rationale", "proposer", "runbook", "reasons", "blast_radius", "evidence", "pre_state", "reason", "snapshot"]);
+  const META = new Set(["rollback_plan", "dry_run", "rationale", "proposer", "runbook", "reasons", "blast_radius", "evidence", "pre_state", "reason", "snapshot", "approval_required", "approval_reason", "rca_confidence", "failed_attempts", "policy"]);
   const params = Object.entries(P).filter(([k, v]) => !META.has(k) && (typeof v !== "object" || v === null));
   const checks: string[] = Array.isArray(P.dry_run?.checks) ? P.dry_run.checks : [];
   const reasons: string[] = Array.isArray(P.reasons) ? P.reasons : [];
@@ -229,8 +229,8 @@ export function IncidentDetail({ id }: { id: string }) {
           <Collapsible items={showCorr ? i.timeline : i.timeline.filter((t) => t.kind !== "correlated")} limit={400} render={(t, k) => (
             <li key={k} className={`k-${t.kind}`}>
               <span className="when">{fmtTime(t.ts)}</span>
-              <span className="actor">{t.actor}</span>
-              <span>{t.text}</span>
+              <span className={`actor${t.actor.startsWith("teammate:") ? " tm-actor" : ""}`}>{t.actor.startsWith("teammate:") ? t.actor.slice(9) : t.actor}</span>
+              <span>{t.kind === "consult_reply" ? <><b className="consult-tag">Consult reply</b> {t.text}</> : t.text}</span>
             </li>
           )} />
           {!i.timeline.length && <li>No timeline entries yet.</li>}
