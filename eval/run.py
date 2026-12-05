@@ -32,7 +32,7 @@ import httpx
 from eval import report
 from eval.judge import SqliteSource, judge_rca
 from eval.scenarios import SCENARIOS, Scenario, ordered
-from eval.score import _score_truth, auto_risks, aggregate, normalize_incident, score
+from eval.score import _score_truth, action_matches, auto_risks, aggregate, normalize_incident, score
 
 ROOT = Path(__file__).resolve().parent.parent
 EVAL_DIR = ROOT / "eval"
@@ -183,7 +183,7 @@ class Operator:
         for a in inc.get("actions", []):
             if a.get("status") != "pending_approval" or a.get("id") in self.decided:
                 continue
-            ok = any(a.get("svc") == t.root_service and a.get("kind") in t.actions for t in self.sc.truths)
+            ok = any(action_matches(normalize_incident({"actions": [a]})["actions"][0], t) for t in self.sc.truths)
             try:
                 if ok:
                     self.s.approve(a["id"])
@@ -279,9 +279,14 @@ def run_fault(s: System, sc: Scenario, args: argparse.Namespace) -> dict[str, An
            "injections": injected, "operator": op.log}
     result = score(sc, obs)
     result["operator_decisions"] = op.log
-    result["judge"] = judge_all(incs, args.db, t0)
-    result["captures"] = capture_contexts(sc, incs, args.db)
-    cleanup(s, sc, result)
+    if getattr(args, "remote", False):
+        # Remote deployment: the telemetry store is not local, so the grounding judge and context capture
+        # are skipped (they run in the local suite).
+        result["judge"], result["captures"] = [], []
+    else:
+        result["judge"] = judge_all(incs, args.db, t0)
+        result["captures"] = capture_contexts(sc, incs, args.db)
+    cleanup(s, sc, result, remote=getattr(args, "remote", False))
     return result
 
 
@@ -322,11 +327,12 @@ def judge_all(incs: list[dict[str, Any]], db: str, t0: float) -> list[dict[str, 
     return out
 
 
-def cleanup(s: System, sc: Scenario, result: dict[str, Any]) -> None:
+def cleanup(s: System, sc: Scenario, result: dict[str, Any], remote: bool = False) -> None:
     notes = []
     for inj in sc.injections:
-        s.clear_faults(inj.svc)
-        if inj.fault in ("crash", "bad_deploy") and not result.get("remediated"):
+        if not remote:
+            s.clear_faults(inj.svc)
+        if inj.fault in ("crash", "bad_deploy") and not result.get("remediated") and not remote:
             notes.append(f"{inj.svc}: {restore(inj.svc, inj.fault)}")
     if notes:
         result["cleanup"] = notes
@@ -346,7 +352,7 @@ def enrich(args: argparse.Namespace) -> int:
                 except Exception:  # noqa: BLE001
                     pass
     out.write_text(json.dumps(doc, indent=2, default=str))
-    (out.parent / "RESULTS.md").write_text(report.render(doc))
+    (out.parent / ("RESULTS.md" if out.name == "results.json" else out.stem.replace("results", "RESULTS") + ".md")).write_text(report.render(doc))
     return 0
 
 
@@ -368,11 +374,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--negative-tail", type=float, default=30.0)
     ap.add_argument("--out", default=str(EVAL_DIR / "results.json"))
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--remote", action="store_true",
+                    help="target a remote deployment (e.g. Cloud Run): faults via /api/chaos, no local judge/capture/restore")
     ap.add_argument("--enrich", action="store_true",
                     help="re-fetch the incidents in an existing results file and add citations_dropped")
     ap.add_argument("--merge", action="store_true",
                     help="replace only the scenarios that were run inside an existing results file")
     args = ap.parse_args(argv)
+    if args.remote:
+        args.chaos = "http://127.0.0.1:9"  # never fall back to (or clear faults on) a local chaos service
+        args.gateway = "http://127.0.0.1:9"
 
     if args.enrich:
         return enrich(args)
@@ -442,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.merge and prev_doc.get("duration_s"):
         doc["duration_s"] = round(prev_doc["duration_s"] + doc["duration_s"], 1)
     out.write_text(json.dumps(doc, indent=2, default=str))
-    (out.parent / "RESULTS.md").write_text(report.render(doc))
+    (out.parent / ("RESULTS.md" if out.name == "results.json" else out.stem.replace("results", "RESULTS") + ".md")).write_text(report.render(doc))
     log(f"wrote {out} and RESULTS.md; summary: {json.dumps(summary)}")
     return 0
 

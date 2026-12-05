@@ -3,7 +3,7 @@
 ## Core story
 
 One company, many ArcMate teammates. Each teammate owns a monitoring job: Payments On-call, Edge & Orders
-Guardian (gateway, orders, inventory), Database Guardian, Release Guard, and Cost & Capacity Analyst. Sentinel
+Guardian (gateway, orders), Database Guardian (dbproxy, inventory), Release Guard, and Cost & Capacity Analyst. Sentinel
 routes every incident to the teammate that owns the root-cause service, which consults the teammates whose
 scope is impacted. Teammates also raise proactive insights (predicted exhaustion, cost and capacity). Every
 action, from any teammate, goes through the same policy and approval layer.
@@ -39,7 +39,7 @@ ready.
 |---|---|---|
 | 0:00 to 0:30 | "Every minute of downtime costs money, and most of an incident is spent finding the cause. Sentinel gives you an on-call team of AI teammates." | Slide 3 (fleet and loop) |
 | 0:30 to 1:00 | "This is a live 5-service shop with real traffic. Each teammate owns part of it: Payments On-call owns payments, the Database Guardian owns the database." | Dashboard: teammates, topology, charts |
-| 1:00 to 2:00 | "Let's crash inventory." | Chaos: inventory crash. The incident is routed to Edge & Orders Guardian. Show the RCA with cited evidence, the automatic restart (low risk), verification, resolved, and the MTTR |
+| 1:00 to 2:00 | "Let's push a bad deploy to orders." | Chaos: bad_deploy on orders. The incident is routed to Edge & Orders Guardian, with Release Guard consulted; ArcMate spawns its helper analysts. Show the RCA citing the version change, the automatic rollback (medium risk, allowed in autonomous mode), verification, resolved, and the MTTR |
 | 2:00 to 3:15 | "Now a risky one: the database pool is exhausted. Anything on the database needs a human." | Chaos: db_pool_exhaustion. It is routed to the Database Guardian, payments is consulted. Show the RCA, the approval card with its rollback plan, click Approve, then show recovery and the postmortem |
 | 3:15 to 3:45 | "It does not panic on normal traffic, and it cannot be talked into anything." | Show the Cost & Capacity insight on traffic, the kill switch and observe mode, and mention the prompt-injection probe |
 | 3:45 to 4:30 | "We measured it." | Slide 6: the eval numbers, read honestly, including what failed |

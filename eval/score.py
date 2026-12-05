@@ -24,7 +24,20 @@ from eval.scenarios import DEFAULT_OWNERS, Scenario, Truth, neighbours_of
 
 CRITICAL_SEVERITIES = {"critical", "sev1", "sev-1", "p1", "p0", "sev0"}
 EXECUTED_STATUSES = {"executing", "succeeded", "failed"}
-REMEDIATION_KINDS = {"restart", "scale", "rollback", "isolate", "clear_cache"}
+REMEDIATION_KINDS = {"restart", "scale", "rollback", "isolate", "clear_cache",
+                     # safe control-plane primitives (sentinel/actions.py) and multi-step plans
+                     "set_config", "toggle_feature_flag", "resize_pool", "shed_load", "circuit_break", "drain",
+                     "clear_queue", "traffic_shift", "remediation_plan"}
+
+
+def action_matches(a: dict[str, Any], truth: Truth) -> bool:
+    """The action targets the root-cause service with an accepted kind. A remediation_plan matches when any of
+    its steps does."""
+    if a.get("kind") == "remediation_plan":
+        steps = (a.get("params") or {}).get("steps") or []
+        return any(isinstance(st, dict) and (st.get("svc") or a.get("svc")) == truth.root_service
+                   and st.get("kind") in truth.actions for st in steps)
+    return a.get("svc") == truth.root_service and a.get("kind") in truth.actions
 
 
 def _parse(v: Any, default: Any) -> Any:
@@ -217,26 +230,20 @@ def _score_truth(truth: Truth, incs: list[dict[str, Any]], t0: float) -> dict[st
     if pick:
         rem = [a for a in pick["actions"] if a.get("kind") in REMEDIATION_KINDS]
         first = rem[0] if rem else None
-        remediation_ok = any(
-            a.get("svc") == truth.root_service and a.get("kind") in truth.actions and a.get("status") == "succeeded"
-            for a in rem
-        )
+        remediation_ok = any(action_matches(a, truth) and a.get("status") == "succeeded" for a in rem)
         # Multi-step fix (compound scenarios with several injected faults): the accepted action on the root
         # service executed without error, but verification of the whole incident scope failed because a second
         # injected fault was still active; a later Sentinel action then got the incident verified healthy.
         multi = False
         if not remediation_ok and pick.get("status") in ("resolved", "closed"):
-            ran = [a for a in rem if a.get("svc") == truth.root_service and a.get("kind") in truth.actions
-                   and (a.get("result") or {}).get("ok") is True]
+            ran = [a for a in rem if action_matches(a, truth) and (a.get("result") or {}).get("ok") is True]
             if ran and any(a.get("status") == "succeeded" and (a.get("ts") or 0) > (ran[0].get("ts") or 0)
                            for a in rem):
                 multi = True
         remediation_ok = remediation_ok or multi
         out["multi_step_fix"] = multi
     out["first_action"] = {k: first.get(k) for k in ("kind", "svc", "status", "risk", "approved_by")} if first else None
-    out["correct_action"] = bool(
-        first and first.get("svc") == truth.root_service and first.get("kind") in truth.actions
-    )
+    out["correct_action"] = bool(first and action_matches(first, truth))
     out["remediated"] = remediation_ok
     out["closed_ts"] = pick.get("closed_ts") if pick and pick.get("status") in ("resolved", "closed") else None
     return out

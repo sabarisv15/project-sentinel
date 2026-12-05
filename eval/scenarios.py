@@ -48,7 +48,10 @@ DEFAULT_OWNERS = {
 
 # Actions are equivalent if they are in the same family. For example, "scale" is an acceptable
 # answer for a CPU spike, but "rollback" is not.
-ACTION_KINDS = ("restart", "scale", "rollback", "isolate", "unisolate", "clear_cache")
+ACTION_KINDS = ("restart", "scale", "rollback", "isolate", "unisolate", "clear_cache",
+                # safe control-plane primitives (sentinel/actions.py CATALOG)
+                "set_config", "toggle_feature_flag", "resize_pool", "shed_load", "circuit_break", "drain",
+                "clear_queue", "traffic_shift")
 
 # Risk levels that need a human approval before they run (CONTRACT.md safeguards).
 APPROVAL_REQUIRED_RISK = ("medium", "high")
@@ -102,7 +105,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         kind="single",
         description="A busy loop pins inventory's CPU. p95 latency rises on orders and gateway.",
         injections=(Injection("inventory", "cpu_spike"),),
-        truths=(Truth("inventory", "cpu_spike", ("restart", "scale")),),
+        truths=(Truth("inventory", "cpu_spike", ("restart", "scale", "shed_load")),),
     ),
     Scenario(
         id="S02_memory_leak_orders",
@@ -110,7 +113,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         kind="single",
         description="orders' RSS grows linearly. Sentinel should forecast the exhaustion ETA and restart before OOM.",
         injections=(Injection("orders", "memory_leak"),),
-        truths=(Truth("orders", "memory_leak", ("restart", "scale")),),
+        truths=(Truth("orders", "memory_leak", ("restart", "scale", "clear_cache", "drain")),),
         max_mttd_s=90.0,
         tags=("predictive",),
     ),
@@ -128,7 +131,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         kind="single",
         description="orders returns HTTP 500 for a large share of requests.",
         injections=(Injection("orders", "error_burst"),),
-        truths=(Truth("orders", "error_burst", ("restart", "rollback"), ("errors", "error_rate")),),
+        truths=(Truth("orders", "error_burst", ("restart", "rollback", "isolate", "drain", "toggle_feature_flag"), ("errors", "error_rate")),),
     ),
     Scenario(
         id="S05_crash_inventory",
@@ -146,7 +149,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         description="payments is bumped to a new version that has a bug. Errors start at the deploy event. "
         "Rollback needs human approval.",
         injections=(Injection("payments", "bad_deploy"),),
-        truths=(Truth("payments", "bad_deploy", ("rollback",), ("deploy", "regression")),),
+        truths=(Truth("payments", "bad_deploy", ("rollback", "traffic_shift", "toggle_feature_flag"), ("deploy", "regression")),),
         tags=("approval",),
     ),
     Scenario(
@@ -156,8 +159,17 @@ SCENARIOS: tuple[Scenario, ...] = (
         description="orders is bumped to a buggy version that can briefly take the service down. It must be "
         "diagnosed as bad_deploy (not crash) and rolled back, without escalation.",
         injections=(Injection("orders", "bad_deploy"),),
-        truths=(Truth("orders", "bad_deploy", ("rollback",), ("deploy", "regression")),),
+        truths=(Truth("orders", "bad_deploy", ("rollback", "traffic_shift", "toggle_feature_flag"), ("deploy", "regression")),),
         tags=("approval",),
+    ),
+    Scenario(
+        id="S12_memory_leak_payments",
+        title="Memory leak on payments (predictive)",
+        kind="single",
+        description="payments RSS grows linearly. Owned by Payments On-call; the restart is low risk.",
+        injections=(Injection("payments", "memory_leak"),),
+        truths=(Truth("payments", "memory_leak", ("restart", "scale", "clear_cache", "drain")),),
+        tags=("predictive",),
     ),
     Scenario(
         id="S07_db_pool_exhaustion",
@@ -165,7 +177,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         kind="single",
         description="dbproxy holds its connections. pool_in_use/pool_size reaches 1.0, and payments times out.",
         injections=(Injection("dbproxy", "db_pool_exhaustion"),),
-        truths=(Truth("dbproxy", "db_pool_exhaustion", ("restart", "clear_cache", "scale"), ("pool_exhaustion",)),),
+        truths=(Truth("dbproxy", "db_pool_exhaustion", ("restart", "clear_cache", "scale", "resize_pool", "set_config", "clear_queue"), ("pool_exhaustion",)),),
         tags=("approval", "db"),
     ),
     Scenario(
@@ -176,7 +188,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         "The root cause is payments' outbound client, not dbproxy (the fault only affects services that "
         "have dependencies).",
         injections=(Injection("payments", "dependency_timeout"),),
-        truths=(Truth("payments", "dependency_timeout", ("restart", "isolate"), ("timeout",)),),
+        truths=(Truth("payments", "dependency_timeout", ("restart", "isolate", "circuit_break", "set_config"), ("timeout",)),),
     ),
     Scenario(
         id="S09_cascade_db_to_gateway",
@@ -188,7 +200,7 @@ SCENARIOS: tuple[Scenario, ...] = (
             Injection("dbproxy", "db_pool_exhaustion"),
             Injection("payments", "latency", delay_s=10),
         ),
-        truths=(Truth("dbproxy", "db_pool_exhaustion", ("restart", "clear_cache", "scale"), ("pool_exhaustion",)),),
+        truths=(Truth("dbproxy", "db_pool_exhaustion", ("restart", "clear_cache", "scale", "resize_pool", "set_config", "clear_queue"), ("pool_exhaustion",)),),
         max_mttd_s=60.0,
         max_mttr_s=300.0,
         tags=("cascade", "approval"),
@@ -204,8 +216,8 @@ SCENARIOS: tuple[Scenario, ...] = (
             Injection("inventory", "cpu_spike", delay_s=5),
         ),
         truths=(
-            Truth("orders", "bad_deploy", ("rollback",), ("deploy", "regression")),
-            Truth("inventory", "cpu_spike", ("restart", "scale")),
+            Truth("orders", "bad_deploy", ("rollback", "traffic_shift", "toggle_feature_flag"), ("deploy", "regression")),
+            Truth("inventory", "cpu_spike", ("restart", "scale", "shed_load")),
         ),
         max_mttr_s=300.0,
         tags=("compound", "approval"),
@@ -250,6 +262,7 @@ RUN_ORDER = (
     "S09_cascade_db_to_gateway",
     "S10_compound_deploy_plus_cpu",
     "S11_bad_deploy_orders",
+    "S12_memory_leak_payments",
 )
 
 

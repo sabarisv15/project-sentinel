@@ -35,6 +35,7 @@ pytest tests/test_eval.py                  # unit tests for the scorer, judge an
 | S09 | dbproxy pool exhaustion, then payments latency 10 s later | dbproxy / db_pool_exhaustion (deepest cause) | restart, clear_cache, scale |
 | S10 | bad_deploy on orders + cpu_spike on inventory | both root causes | rollback orders; restart/scale inventory |
 | S11 | bad_deploy on orders (can briefly take it down) | orders / bad_deploy (not crash) | rollback, no escalation |
+| S12 | memory_leak on payments | payments / memory_leak (predictive) | restart, scale, clear_cache, drain |
 | N01 | 2.5x traffic surge for 60 s | no critical incident, no action | - |
 | N02 | diurnal ramp 1.5x -> 2x -> 0.3x -> 1x | no critical incident, no action | - |
 

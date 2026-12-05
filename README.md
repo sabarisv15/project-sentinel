@@ -6,7 +6,35 @@ safely, and checks that the fix worked. A human stays in control of anything ris
 Built for TRIVORA 2026, track AI x Cloud, challenge TRV/02 "Project Sentinel: Autonomous AI Operations".
 Everything in this repository was written during the hackathon.
 
-> Demo GIF: `docs/media/demo.gif` (placeholder; it is recorded from `make demo`)
+Live deployment (Google Cloud Run, asia-south1, ArcMate backend):
+[sentinel-529734450503.asia-south1.run.app](https://sentinel-529734450503.asia-south1.run.app).
+Reading is open to everyone; changes (chaos, approvals, mode) need the admin token.
+
+![ArcMate teammates](docs/screenshots/dashboard-tm-teammates.png)
+
+## One company, many ArcMate teammates
+
+Sentinel is staffed like an on-call team. Each ArcMate teammate owns one monitoring job, with its own
+scope, schedule, autonomy level and standing brief:
+
+| Teammate | Owns | Job |
+|---|---|---|
+| Payments On-call | payments | Checkout errors, latency and availability |
+| Edge & Orders Guardian | gateway, orders | User-facing errors and latency |
+| Database Guardian | dbproxy, inventory | Pool saturation and the data tier. Database actions always need a human |
+| Release Guard | all services (deploys) | Consulted on every deploy-related fault, proposes rollbacks |
+| Cost & Capacity Analyst | all services (cost, capacity) | Proactive right-sizing and capacity insights. Never handles incidents |
+
+When an incident opens, it is assigned to the teammate that owns the first service with symptoms. Once the
+RCA names the root-cause service, that service's owner takes over, and the earlier owner and any impacted
+scopes are consulted (Release Guard on deploy faults). The owner runs a multi-agent ArcMate investigation
+(logs, metrics and dependency analysts). Every action, whichever teammate proposes it, goes through the same
+policy and approval layer: low and medium risk run automatically in autonomous mode, and only critical
+actions wait for a person ([docs/POLICY.md](docs/POLICY.md)).
+
+![Incident owned by the Database Guardian, waiting for approval](docs/screenshots/dashboard-tm-incident-owner.png)
+
+## Dashboard
 
 ![Sentinel dashboard overview](docs/screenshots/dashboard-overview.png)
 

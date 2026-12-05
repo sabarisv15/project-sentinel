@@ -273,3 +273,14 @@ def test_multi_step_fix_counts_as_remediated():
     inc = _incident("dbproxy", "db_pool_exhaustion", [a1, a2], closed=T0 + 115)
     r = score(sc, {"t0": T0, "t_end": T0 + 200, "incidents": [inc], "recovered_ts": T0 + 121})
     assert r["remediated"] and r["truths"][0]["multi_step_fix"] and r["passed"]
+
+
+def test_new_primitives_and_plans_match():
+    from eval.score import action_matches
+    from eval.scenarios import by_id
+    t = by_id("S07_db_pool_exhaustion").truths[0]
+    assert action_matches({"kind": "resize_pool", "svc": "dbproxy"}, t)
+    assert not action_matches({"kind": "rollback", "svc": "dbproxy"}, t)
+    plan = {"kind": "remediation_plan", "svc": "payments",
+            "params": {"steps": [{"kind": "circuit_break", "svc": "payments"}, {"kind": "resize_pool", "svc": "dbproxy"}]}}
+    assert action_matches(plan, t)
