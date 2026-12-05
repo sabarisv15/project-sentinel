@@ -1,0 +1,40 @@
+2026-12-05T10:02:11Z ERROR checkout db pool exhausted (active=20 max=20 waiters=10)
+2026-12-05T10:02:16Z INFO payments request ok latency_ms=41
+2026-12-05T10:02:21Z INFO gateway request ok latency_ms=42
+2026-12-05T10:02:26Z WARN checkout slow query 812 ms SELECT * FROM carts
+2026-12-05T10:02:31Z INFO payments request ok latency_ms=44
+2026-12-05T10:02:36Z INFO gateway request ok latency_ms=45
+2026-12-05T10:02:41Z ERROR checkout db pool exhausted (active=20 max=20 waiters=16)
+2026-12-05T10:02:46Z INFO payments request ok latency_ms=47
+2026-12-05T10:02:51Z INFO gateway request ok latency_ms=48
+2026-12-05T10:02:56Z ERROR payments upstream timeout calling checkout after 3000 ms
+2026-12-05T10:02:01Z WARN checkout slow query 812 ms SELECT * FROM carts
+2026-12-05T10:02:06Z INFO gateway request ok latency_ms=51
+2026-12-05T10:03:11Z ERROR checkout db pool exhausted (active=20 max=20 waiters=22)
+2026-12-05T10:03:16Z INFO payments request ok latency_ms=53
+2026-12-05T10:03:21Z INFO gateway request ok latency_ms=54
+2026-12-05T10:03:26Z INFO checkout request ok latency_ms=55
+2026-12-05T10:03:31Z INFO payments request ok latency_ms=56
+2026-12-05T10:03:36Z WARN checkout slow query 812 ms SELECT * FROM carts
+2026-12-05T10:03:41Z ERROR checkout db pool exhausted (active=20 max=20 waiters=28)
+2026-12-05T10:03:46Z INFO payments request ok latency_ms=59
+2026-12-05T10:03:51Z INFO gateway request ok latency_ms=60
+2026-12-05T10:03:56Z INFO checkout request ok latency_ms=61
+2026-12-05T10:03:01Z INFO payments request ok latency_ms=62
+2026-12-05T10:03:06Z INFO gateway request ok latency_ms=63
+2026-12-05T10:04:11Z WARN checkout slow query 812 ms SELECT * FROM carts
+2026-12-05T10:04:16Z ERROR gateway 502 from checkout /api/cart
+2026-12-05T10:04:21Z INFO gateway request ok latency_ms=66
+2026-12-05T10:04:26Z INFO checkout request ok latency_ms=67
+2026-12-05T10:04:31Z INFO payments request ok latency_ms=68
+2026-12-05T10:04:36Z INFO gateway request ok latency_ms=69
+2026-12-05T10:04:41Z ERROR checkout db pool exhausted (active=20 max=20 waiters=40)
+2026-12-05T10:04:46Z WARN checkout slow query 812 ms SELECT * FROM carts
+2026-12-05T10:04:51Z INFO gateway request ok latency_ms=72
+2026-12-05T10:04:56Z INFO checkout request ok latency_ms=73
+2026-12-05T10:04:01Z INFO payments request ok latency_ms=74
+2026-12-05T10:04:06Z INFO gateway request ok latency_ms=75
+2026-12-05T10:05:11Z INFO checkout request ok latency_ms=76
+2026-12-05T10:05:16Z INFO payments request ok latency_ms=77
+2026-12-05T10:05:21Z WARN checkout slow query 812 ms SELECT * FROM carts
+2026-12-05T10:05:26Z INFO checkout request ok latency_ms=79

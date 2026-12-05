@@ -25,6 +25,11 @@ sandbox:
   auto_allow_deletes: false
   fail_closed: true
   network: true
+  # arc-harness defaults plus ImageMagick's config (convert/identify read delegates.xml and policy.xml from /etc).
+  # /usr/local and /opt (Python dist-packages, Node modules, /opt/arcnave/ms-playwright, /opt/arc) are always mounted
+  # read-only by the harness; deploy/verify_sandbox.sh checks this exact mount set.
+  ro_binds: ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/alternatives", "/etc/ssl", "/etc/python3",
+             "/etc/matplotlibrc", "/etc/fonts", "/etc/libreoffice", "/etc/ImageMagick-6"]
   # the sandbox's only network destination: Sentinel's agent gateway (allowlisted sentinelctl endpoints)
   web_domains: ["127.0.0.1:8010"]
   proxy_domains: ["127.0.0.1:8010"]
