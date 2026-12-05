@@ -185,8 +185,12 @@ def test_policy_risk_and_modes(db):
 
 def test_rate_limit(db):
     s = Safeguards(load_policy(), db=db)
+    limit = s.policy["rate_limits"]["per_service_actions"]
     iid = db.create_incident("t", "sev2", ["payments"], 10)
-    for _ in range(3):
+    for _ in range(limit - 1):
+        db.create_action(iid, "restart", "payments", {}, "succeeded", "low")
+    assert s.evaluate("restart", "payments", incident_services=["payments"]).verdict != "blocked"
+    for _ in range(1):
         db.create_action(iid, "restart", "payments", {}, "succeeded", "low")
     d = s.evaluate("restart", "payments", incident_services=["payments"])
     assert d.verdict == "blocked" and "rate limit" in " ".join(d.reasons)
@@ -362,3 +366,33 @@ def test_api_endpoints(tmp_path, monkeypatch):
         assert c.get("/api/kb").status_code == 200
         v = c.post(f"/api/incidents/{iid}/verify", json={"window_s": 1000}).json()
         assert "checks" in v and v["ok"] is False
+
+
+def test_deploy_revert_detection():
+    from sentinel.agents.investigator import _is_revert, _recent_deploys, _versions
+    assert _versions("1.2.0-rc1->1.3.0") == ("1.2.0-rc1", "1.3.0")
+    assert _is_revert("3.0.7->3.0.8", "3.0.8->3.0.7")
+    assert not _is_revert("3.0.7->3.0.8", "3.0.8->3.0.9")
+    now = 1000.0
+    ctx = {"incident": {"opened_ts": now}, "events": [
+        {"ts": now - 60, "svc": "payments", "kind": "deploy", "detail": "3.0.7->3.0.8"},
+        {"ts": now - 30, "svc": "payments", "kind": "action", "detail": "rolled back payments 3.0.8->3.0.7 ok=True"},
+        {"ts": now - 30, "svc": "payments", "kind": "deploy", "detail": "3.0.8->3.0.7"}]}
+    assert _recent_deploys(ctx, "payments") == []
+
+
+def test_latency_fallback_with_polluted_baseline():
+    """Whole window already faulty (e.g. brain restarted mid-fault): absolute latency vs deps still finds it."""
+    from sentinel.agents.investigator import fallback_rca, signals
+    flat = lambda v: {"now": v, "max": v, "min": v, "baseline": v, "mean": v, "peak": v, "peak_ts": 0}  # noqa: E731
+    lat = {"gateway": 940, "orders": 935, "payments": 970, "dbproxy": 20, "inventory": 30}
+    ctx = {"incident": {"opened_ts": 0, "services": ["gateway", "orders", "payments"]}, "logs": [], "events": [],
+           "metrics": {s: {"latency_p95_ms": flat(v), "cpu": flat(5), "error_rate": flat(0)} for s, v in lat.items()}}
+    ctx["signals"] = signals(ctx)
+    r = fallback_rca(ctx)
+    assert (r["fault"], r["root_cause_service"]) == ("latency", "payments")
+
+
+def test_rate_limit_env_override(monkeypatch):
+    monkeypatch.setenv("SENTINEL_RATE_PER_SVC", "2")
+    assert load_policy()["rate_limits"]["per_service_actions"] == 2
