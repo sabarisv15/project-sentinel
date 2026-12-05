@@ -116,6 +116,7 @@ class Fleet:
     def __init__(self, db, bus=None, ask_fn=None, consult_fn=None, register: bool = False):
         global _DEFAULT
         self.db = db
+        self.activity_hooks: list = []
         self.bus = bus
         self.ask_fn = ask_fn
         self.consult_fn = consult_fn  # (question, session_id) -> answer dict | None; default: ArcMate session
@@ -287,6 +288,11 @@ class Fleet:
         a = {"id": aid, "teammate_id": tid, "ts": ts, "kind": kind, "text": text, "severity": severity,
              "incident_id": incident_id, "data": data or {}}
         self._publish("activity", a)
+        for h in list(getattr(self, "activity_hooks", ())):  # ArcNave chat mirror (insights)
+            try:
+                h(a)
+            except Exception:
+                pass
         return a
 
     def activity(self, tid: int, limit: int = 50) -> list[dict]:
@@ -352,6 +358,11 @@ class Fleet:
               root: str | None = None) -> dict:
         if self.db.q("SELECT 1 FROM incident_assignments WHERE incident_id=? LIMIT 1", (incident_id,)):
             return self.assignment(incident_id)
+        # the incident title names the likely root ("inventory: latency (+2 impacted)"); the first anomaly is often
+        # an upstream symptom (gateway/orders), so prefer the title's service when it is part of the incident
+        head = (title or "").split(":", 1)[0].strip()
+        if head in services:
+            root = head
         root = root or (services[0] if services else None)
         sigs = incident_signals(title, anomalies)
         active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
@@ -385,9 +396,14 @@ class Fleet:
         return consults
 
     def add_consults(self, incident_id: int, services: list[str], title: str = "",
-                     anomalies: list[dict] | None = None, arcmate: bool = True) -> list[dict]:
+                     anomalies: list[dict] | None = None, arcmate: bool = True, reown: bool = True) -> list[dict]:
         """Re-evaluate consults once an incident's scope or title has grown (correlated services, RCA naming a
         bad deploy). Idempotent: only teammates not yet on the incident are added, and only they are consulted."""
+        head = (title or "").split(":", 1)[0].strip()
+        inc = self.db.get_incident(incident_id) or {}
+        if reown and head in services and not inc.get("rca"):
+            # pre-RCA the title's service is the likely root: hand ownership to the best-scoped teammate for it
+            self.on_rca(incident_id, {"root_cause_service": head, "fault": ""})
         with _CONSULT_LOCK:  # RCA can be posted from several threads; never add the same teammate twice
             rows = self.db.q("SELECT teammate_id FROM incident_assignments WHERE incident_id=?", (incident_id,))
             if not rows:
@@ -433,19 +449,22 @@ class Fleet:
         cur = next((r["teammate_id"] for r in rows if r["role"] == "owner"), None)
         active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
         if root:
-            # signals from the RCA + incident title, so an ArcMate onboarded for "<svc> latency" (services+signals)
-            # outranks the plain service owner; the current owner keeps the incident on a tie
-            inc0 = self.db.get_incident(incident_id) or {}
-            sigs = incident_signals(f"{fault} {rca.get('summary') or ''} {inc0.get('title') or ''}")
-            sigs |= set(_FAULT_SIGNALS.get(fault, ()))
-            scoped = [t for t in active if t["scope"].get("services")]
-            best, bscore = self._best(scoped, root, sigs)
-            if best is None:  # signals didn't match anyone: plain service ownership
-                best, bscore = self._best(scoped, root, set())
-            curt = next((t for t in scoped if t["id"] == cur), None)
-            if best and curt and self._score(curt, root, sigs) >= bscore:
-                best = curt
-            if best and best["scope"].get("services") and root in best["scope"]["services"] and best["id"] != cur:
+            # score with the incident's signals so a teammate scoped to (root, signal) beats a broader one that only
+            # lists the service; ties keep the current owner, then the oldest teammate
+            inc = self.db.get_incident(incident_id) or {}
+            sigs = incident_signals(f"{inc.get('title') or ''} {fault}",
+                                    [{"metric": e.get("metric", "")} for e in (rca.get("evidence") or [])
+                                     if isinstance(e, dict)])
+
+            def sc(t: dict) -> int:
+                if not (t["scope"].get("services") and root in t["scope"]["services"]):
+                    return 0
+                return self._score(t, root, sigs) or self._score(t, root, set())
+
+            best = max(active, key=lambda t: (sc(t), t["id"] == cur, -t["id"]), default=None)
+            cur_t = next((t for t in active if t["id"] == cur), None)
+            better = best is not None and sc(best) > 0 and (cur_t is None or sc(best) > sc(cur_t))
+            if better and best["id"] != cur:
                 if cur is not None:
                     self.db.x("UPDATE incident_assignments SET role='consult' WHERE incident_id=? AND teammate_id=?",
                               (incident_id, cur))
@@ -468,7 +487,8 @@ class Fleet:
             # deploy-signal teammates (Release Guard) join as consults and get a consult message (idempotent)
             inc = self.db.get_incident(incident_id) or {}
             svcs = list(dict.fromkeys((inc.get("services") or []) + ([root] if root else [])))
-            self.add_consults(incident_id, svcs, inc.get("title") or f"{root}: {fault}", [{"metric": fault}], arcmate)
+            self.add_consults(incident_id, svcs, inc.get("title") or f"{root}: {fault}", [{"metric": fault}], arcmate,
+                              reown=False)
         return self.assignment(incident_id)
 
     def waiting(self, incident_id: int, waiting: bool = True) -> None:
@@ -645,7 +665,11 @@ class Fleet:
     @staticmethod
     def session_id(tid: int) -> str:
         """Each teammate chats/investigates in its own ArcMate session inside arc-harness."""
-        return f"tm-{tid}"
+        try:  # the ArcNave teammate id (same number unless the ArcMate build assigned its own)
+            from .arcnave import arc_id
+            return f"tm-{arc_id(tid)}"
+        except Exception:
+            return f"tm-{tid}"
 
     def scoped_question(self, tid: int, text: str) -> str | None:
         t = self.get(tid)
