@@ -110,6 +110,8 @@ export interface Incident {
   priority_score: number;
   rca: RCA | null;
   phase?: string;
+  owner: { id: string; name: string; color?: string; letters?: string } | null;
+  consulted: { id: string; name: string; color?: string; letters?: string }[];
 }
 
 export interface IncidentDetail extends Incident {
