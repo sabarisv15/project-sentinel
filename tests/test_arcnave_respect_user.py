@@ -73,6 +73,25 @@ def _sync(fleet):
     return arcnave.sync_teammates(fleet.list())
 
 
+def _fleet_api(fleet):
+    """The Sentinel /api/teammates routes the sync uses, straight onto a Fleet."""
+    def api(method, path, body=None):
+        parts = path.strip("/").split("/")
+        if method == "POST" and parts == ["teammates"]:
+            return 201, fleet.create(body)
+        tid = int(parts[1])
+        if method == "PATCH":
+            return 200, fleet.update(tid, body)
+        if method == "DELETE":
+            return (200, {"ok": True}) if fleet.delete(tid) else (404, {})
+        if parts[-1] == "pause":
+            return 200, fleet.pause(tid)
+        if parts[-1] == "resume":
+            return 200, fleet.resume(tid)
+        return 404, {}
+    return api
+
+
 def by_name(fl, name):
     return next(t for t in fl.list() if t["name"] == name)
 
@@ -197,9 +216,7 @@ def test_user_created_arcmate_joins_fleet_and_owns_its_incidents(env):
     arc.tm["vague"] = {"id": "vague", "name": "Helper", "watches_label": "general stuff", "status": "active"}
     arc.tm["dup"] = {"id": "dup", "name": "Data Keeper", "watches_label": "database", "status": "active"}
 
-    def post(path, body):
-        assert path == "/teammates"
-        return 201, fleet.create(body)
+    post = _fleet_api(fleet)
     got = arcnave.import_user_arcmates(post, fleet.list())
     assert got == ["sentry-1"]  # archived, unscoped and Sentinel's own (by name) are never imported
     t = by_name(fleet, "Inventory Sentry")
@@ -219,3 +236,48 @@ def test_user_created_arcmate_joins_fleet_and_owns_its_incidents(env):
     iid2 = fleet.db.create_incident("inventory: crash", "sev3", ["inventory"], 50)
     fleet.route(iid2, ["inventory"], "inventory: crash")
     assert fleet.assignment(iid2)["owner"]["name"] == "Database Guardian"
+
+
+
+def test_imported_arcmate_autonomy_and_arcnave_lifecycle_flow_to_fleet(env):
+    arc, fleet = env
+    _sync(fleet)
+    api = _fleet_api(fleet)
+    arc.tm["s1"] = {"id": "s1", "name": "Inventory Sentry", "watches_label": "inventory", "autonomy": "review",
+                    "status": "active"}
+    arc.tm["s2"] = {"id": "s2", "name": "Pay Bot", "watches_label": "payments", "autonomy": "auto",
+                    "status": "active"}
+    arc.tm["s3"] = {"id": "s3", "name": "Cart Bot", "watches_label": "orders", "status": "active"}  # no autonomy
+    arcnave.import_user_arcmates(api, fleet.list())
+    assert by_name(fleet, "Inventory Sentry")["autonomy"] == "recommend"  # review -> a person OKs every fix
+    assert by_name(fleet, "Pay Bot")["autonomy"] == "autonomous"
+    assert by_name(fleet, "Cart Bot")["autonomy"] == "recommend"  # default is never autonomous
+    sid = by_name(fleet, "Inventory Sentry")["id"]
+    # a review-mode owner: even a low-risk fix waits for a person
+    from sentinel.agents.remediator import Remediator
+    iid = fleet.db.create_incident("inventory: memory leak", "sev3", ["inventory"], 50)
+    fleet.route(iid, ["inventory"], "inventory: memory leak")
+    assert fleet.assignment(iid)["owner"]["id"] == sid
+    from types import SimpleNamespace
+    assert Remediator._owner_reviews(SimpleNamespace(db=fleet.db), iid)
+    # ArcNave changes win for imported ArcMates: rename, autonomy, pause, resume, delete
+    arc.tm["s1"].update(name="Stock Sentry", role="Guards stock", autonomy="auto")
+    arcnave.import_user_arcmates(api, fleet.list())
+    t = fleet.get(sid)
+    assert not Remediator._owner_reviews(SimpleNamespace(db=fleet.db), iid)
+    assert t["name"] == "Stock Sentry" and t["role"] == "Guards stock" and t["autonomy"] == "autonomous"
+    arc.tm["s1"]["status"] = "paused"
+    arcnave.import_user_arcmates(api, fleet.list())
+    assert fleet.get(sid)["status"] == "paused"
+    assert fleet.assignment(iid)["owner"]["name"] == "Database Guardian"  # handed off at once
+    arc.tm["s1"]["status"] = "active"
+    arcnave.import_user_arcmates(api, fleet.list())
+    assert fleet.get(sid)["status"] == "on_duty"
+    del arc.tm["s1"]  # deleted in ArcNave (gone from the listing)
+    arcnave.import_user_arcmates(api, fleet.list())
+    assert fleet.get(sid) is None
+    arc.tm["s2"]["archived"] = True
+    arcnave.import_user_arcmates(api, fleet.list())
+    assert all(t["name"] != "Pay Bot" for t in fleet.list())
+    arcnave.import_user_arcmates(api, fleet.list())  # never re-imported
+    assert all(t["name"] not in ("Pay Bot", "Stock Sentry") for t in fleet.list())

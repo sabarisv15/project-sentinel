@@ -838,3 +838,29 @@ def test_detection_on_already_diagnosed_service_updates_open_incident():
     g3, new3 = c.ingest({"svc": "gateway", "metric": "error_rate", "kind": "threshold", "ts": t + 131, "value": 0.4,
                          "independent_root": "deploy 2.1.0->2.1.1"})
     assert new3 and g3 is not g
+
+
+def test_review_mode_owner_turns_auto_fix_into_approval(db):
+    """An owner ArcMate set to review ("I review everything", autonomy recommend): a fix the policy would run on
+    its own waits for a person instead; an autonomous owner keeps the policy's decision."""
+    from sentinel.agents.remediator import Remediator
+    from sentinel.bus import Bus
+    from sentinel.teammates import Fleet
+    fl = Fleet(db)
+    ex = HealingExecutor({"target": None, "fixes": set(), "fault": None})
+    r = Remediator(db, Bus(), Safeguards(load_policy(), db=db), executor=ex)
+    t = fl.create({"name": "Inventory Sentry", "scope": {"services": ["inventory"], "signals": []},
+                   "autonomy": "recommend"}, sweep=False)
+    rca = {"fault": "memory_leak", "root_cause_service": "inventory", "confidence": 0.9, "summary": "leak"}
+    iid = db.create_incident("inventory: memory leak", "sev3", ["inventory"], 10)
+    db.update_incident(iid, rca=rca)
+    fl.route(iid, ["inventory"], "inventory: memory leak")
+    assert fl.assignment(iid)["owner"]["id"] == t["id"]
+    a = r.propose(iid, "clear_cache", "inventory", {}, "leak", [], "arcmate")
+    assert a["status"] == "pending_approval" and any("set to review" in x for x in a["reasons"]), a
+    fl.update(t["id"], {"autonomy": "autonomous"})
+    iid2 = db.create_incident("inventory: memory leak", "sev3", ["inventory"], 10)
+    db.update_incident(iid2, rca=rca)
+    fl.route(iid2, ["inventory"], "inventory: memory leak")
+    b = r.propose(iid2, "clear_cache", "inventory", {}, "leak", [], "arcmate")
+    assert b["status"] == "approved", b

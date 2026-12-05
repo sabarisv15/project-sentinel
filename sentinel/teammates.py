@@ -238,9 +238,9 @@ class Fleet:
                          "('open','mitigating','investigating')")
         for r in rows:
             iid, tid = r["incident_id"], r["teammate_id"]
-            if self.available(tid):
-                continue
             old = self.get(tid)
+            if old is not None and old["enabled"] and old["status"] != "paused" and self.available(tid):
+                continue
             inc = self.db.get_incident(iid) or {}
             services = inc.get("services") or []
             head = (inc.get("title") or "").split(":", 1)[0].strip()
@@ -319,6 +319,11 @@ class Fleet:
     def delete(self, tid: int) -> bool:
         if self.get(tid) is None:
             return False
+        self.db.x("UPDATE teammates SET enabled=0 WHERE id=?", (tid,))
+        try:
+            self.handoff_unavailable()  # its open incidents go to the next best ArcMate (or unowned) first
+        except Exception:
+            pass
         self.db.x("DELETE FROM teammates WHERE id=?", (tid,))
         self.db.x("DELETE FROM teammate_activity WHERE teammate_id=?", (tid,))
         return True
@@ -339,6 +344,10 @@ class Fleet:
             return None
         self.db.x("UPDATE teammates SET status='paused', enabled=0 WHERE id=?", (tid,))
         self.activity_add(tid, "status", "Paused", "info")
+        try:
+            self.handoff_unavailable()
+        except Exception:
+            pass
         t = self.get(tid)
         self._publish("teammate", t)
         return t

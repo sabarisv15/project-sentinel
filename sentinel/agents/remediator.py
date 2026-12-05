@@ -111,6 +111,14 @@ class Remediator:
         return st
 
     # ---- proposing (shared by builtin agents and external agents via /api/actions/propose) ---------------
+    def _owner_reviews(self, incident_id: int) -> bool:
+        try:
+            rows = self.db.q("SELECT t.autonomy FROM incident_assignments a JOIN teammates t ON t.id=a.teammate_id "
+                             "WHERE a.incident_id=? AND a.role='owner' ORDER BY a.ts DESC LIMIT 1", (incident_id,))
+        except Exception:
+            return False  # no fleet tables (bare engine): policy alone decides
+        return bool(rows) and str(rows[0].get("autonomy") or "") == "recommend"
+
     def propose(self, incident_id: int, kind: str, svc: str, params: dict | None = None, rationale: str = "",
                 evidence=None, proposer: str = "remediator", runbook: str | None = None) -> dict:
         params = dict(params or {})
@@ -140,6 +148,12 @@ class Remediator:
         if dry is not None and not dry["ok"] and decision.verdict in ("execute", "needs_approval"):
             decision.verdict = "blocked"
             decision.reasons.append("dry-run pre-checks failed")
+        if decision.verdict == "execute" and self._owner_reviews(incident_id):
+            # the owning ArcMate is set to "I review everything" (autonomy recommend): a person OKs every fix
+            why = "the owning ArcMate is set to review: a person approves every fix"
+            decision.verdict = "needs_approval"
+            decision.approval_reasons.append(why)
+            decision.reasons.append(why)
         status = {"execute": "approved", "needs_approval": "pending_approval", "blocked": "blocked",
                   "recommend": "proposed"}[decision.verdict]
         full = {**params, "dry_run": dry, "rollback_plan": decision.rollback_plan, "rationale": rationale[:500],
