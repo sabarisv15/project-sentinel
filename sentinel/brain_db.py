@@ -18,13 +18,13 @@ CREATE INDEX IF NOT EXISTS ix_metrics ON metrics(svc, name, ts);
 CREATE TABLE IF NOT EXISTS logs(ts REAL, svc TEXT, level TEXT, msg TEXT, json TEXT);
 CREATE INDEX IF NOT EXISTS ix_logs ON logs(ts);
 CREATE TABLE IF NOT EXISTS events(ts REAL, svc TEXT, kind TEXT, detail TEXT);
-CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY AUTOINCREMENT, opened_ts REAL, closed_ts REAL,
+CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY, opened_ts REAL, closed_ts REAL,
   status TEXT, severity TEXT, title TEXT, services_json TEXT, rca_json TEXT, priority_score REAL);
-CREATE TABLE IF NOT EXISTS actions(id INTEGER PRIMARY KEY AUTOINCREMENT, incident_id INTEGER, ts REAL, kind TEXT,
+CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY, incident_id TEXT, ts REAL, kind TEXT,
   svc TEXT, params_json TEXT, status TEXT, approved_by TEXT, result_json TEXT, risk TEXT);
-CREATE TABLE IF NOT EXISTS timeline(incident_id INTEGER, ts REAL, actor TEXT, kind TEXT, text TEXT,
+CREATE TABLE IF NOT EXISTS timeline(incident_id TEXT, ts REAL, actor TEXT, kind TEXT, text TEXT,
   evidence_json TEXT);
-CREATE TABLE IF NOT EXISTS kb(id INTEGER PRIMARY KEY AUTOINCREMENT, signature TEXT, title TEXT, root_cause TEXT,
+CREATE TABLE IF NOT EXISTS kb(id TEXT PRIMARY KEY, signature TEXT, title TEXT, root_cause TEXT,
   resolution TEXT, outcome TEXT, ts REAL);
 """
 
@@ -62,7 +62,17 @@ class BrainDB:
     def q(self, sql: str, args: Iterable[Any] = ()) -> list[dict]:
         with self._lock:
             cur = self._conn.execute(sql, tuple(args))
-            return [dict(r) for r in cur.fetchall()]
+            rows = [dict(r) for r in cur.fetchall()]
+        for r in rows:  # infra's store declares ids as TEXT; normalise numeric ids back to int
+            for k in ("id", "incident_id"):
+                v = r.get(k)
+                if isinstance(v, str) and v.isdigit():
+                    r[k] = int(v)
+        return rows
+
+    def _next_id(self, table: str) -> int:
+        r = self.q(f"SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) + 1 AS n FROM {table}")
+        return int(r[0]["n"])
 
     def x(self, sql: str, args: Iterable[Any] = ()) -> int:
         with self._lock:
@@ -126,9 +136,12 @@ class BrainDB:
 
     def create_incident(self, title: str, severity: str, services: list[str], priority: float,
                         ts: float | None = None) -> int:
-        return self.x("INSERT INTO incidents(opened_ts, closed_ts, status, severity, title, services_json, rca_json,"
-                      " priority_score) VALUES(?,?,?,?,?,?,?,?)",
-                      (ts or time.time(), None, "open", severity, title, json.dumps(services), None, priority))
+        with self._lock:
+            iid = self._next_id("incidents")
+            self.x("INSERT INTO incidents(id, opened_ts, closed_ts, status, severity, title, services_json, rca_json,"
+                   " priority_score) VALUES(?,?,?,?,?,?,?,?,?)",
+                   (iid, ts or time.time(), None, "open", severity, title, json.dumps(services), None, priority))
+        return iid
 
     def update_incident(self, iid: int, **fields: Any) -> None:
         if not fields:
@@ -138,7 +151,7 @@ class BrainDB:
             if k == "services":
                 k, v = "services_json", json.dumps(v)
             elif k == "rca":
-                k, v = "rca_json", json.dumps(v)
+                k, v = "rca_json", json.dumps(v, default=str)
             cols.append(f"{k}=?")
             args.append(v)
         args.append(iid)
@@ -153,10 +166,10 @@ class BrainDB:
             sts = [s.strip() for s in status.split(",") if s.strip()]
             if sts == ["active"]:
                 sts = ["open", "mitigating"]
-            rows = self.q("SELECT * FROM incidents WHERE status IN (%s) ORDER BY id DESC LIMIT ?" % ",".join(
+            rows = self.q("SELECT * FROM incidents WHERE status IN (%s) ORDER BY CAST(id AS INTEGER) DESC LIMIT ?" % ",".join(
                 "?" * len(sts)), (*sts, limit))
         else:
-            rows = self.q("SELECT * FROM incidents ORDER BY id DESC LIMIT ?", (limit,))
+            rows = self.q("SELECT * FROM incidents ORDER BY CAST(id AS INTEGER) DESC LIMIT ?", (limit,))
         return [self._inc(r) for r in rows]
 
     # ---- actions ---------------------------------------------------------
@@ -167,17 +180,21 @@ class BrainDB:
 
     def create_action(self, incident_id: int, kind: str, svc: str, params: dict, status: str, risk: str,
                       ts: float | None = None) -> int:
-        return self.x("INSERT INTO actions(incident_id, ts, kind, svc, params_json, status, approved_by, result_json,"
-                      " risk) VALUES(?,?,?,?,?,?,?,?,?)",
-                      (incident_id, ts or time.time(), kind, svc, json.dumps(params), status, None, None, risk))
+        with self._lock:
+            aid = self._next_id("actions")
+            self.x("INSERT INTO actions(id, incident_id, ts, kind, svc, params_json, status, approved_by, result_json,"
+                   " risk) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (aid, incident_id, ts or time.time(), kind, svc, json.dumps(params, default=str), status, None,
+                    None, risk))
+        return aid
 
     def update_action(self, aid: int, **fields: Any) -> None:
         cols, args = [], []
         for k, v in fields.items():
             if k == "params":
-                k, v = "params_json", json.dumps(v)
+                k, v = "params_json", json.dumps(v, default=str)
             elif k == "result":
-                k, v = "result_json", json.dumps(v)
+                k, v = "result_json", json.dumps(v, default=str)
             cols.append(f"{k}=?")
             args.append(v)
         args.append(aid)
@@ -195,7 +212,7 @@ class BrainDB:
         if status:
             sql += " AND status=?"
             args.append(status)
-        return [self._act(r) for r in self.q(sql + " ORDER BY id", args)]
+        return [self._act(r) for r in self.q(sql + " ORDER BY CAST(id AS INTEGER)", args)]
 
     def count_actions_for_svc(self, svc: str, since: float) -> int:
         r = self.q("SELECT COUNT(*) n FROM actions WHERE svc=? AND ts>=? AND status IN "
@@ -207,7 +224,7 @@ class BrainDB:
                      ts: float | None = None) -> dict:
         ts = ts or time.time()
         self.x("INSERT INTO timeline VALUES(?,?,?,?,?,?)",
-               (incident_id, ts, actor, kind, text, json.dumps(evidence) if evidence is not None else None))
+               (incident_id, ts, actor, kind, text, json.dumps(evidence, default=str) if evidence is not None else None))
         return {"incident_id": incident_id, "ts": ts, "actor": actor, "kind": kind, "text": text,
                 "evidence": evidence}
 
@@ -220,8 +237,11 @@ class BrainDB:
     # ---- kb --------------------------------------------------------------
     def add_kb(self, signature: str, title: str, root_cause: str, resolution: str, outcome: str,
                ts: float | None = None) -> int:
-        return self.x("INSERT INTO kb(signature, title, root_cause, resolution, outcome, ts) VALUES(?,?,?,?,?,?)",
-                      (signature, title, root_cause, resolution, outcome, ts or time.time()))
+        with self._lock:
+            kid = self._next_id("kb")
+            self.x("INSERT INTO kb(id, signature, title, root_cause, resolution, outcome, ts) VALUES(?,?,?,?,?,?,?)",
+                   (kid, signature, title, root_cause, resolution, outcome, ts or time.time()))
+        return kid
 
     def list_kb(self, limit: int = 500) -> list[dict]:
-        return self.q("SELECT * FROM kb ORDER BY id DESC LIMIT ?", (limit,))
+        return self.q("SELECT * FROM kb ORDER BY CAST(id AS INTEGER) DESC LIMIT ?", (limit,))

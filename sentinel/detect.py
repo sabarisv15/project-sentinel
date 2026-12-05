@@ -21,7 +21,7 @@ METRIC_RULES: dict[str, dict] = {
     "latency_p95_ms": {"direction": 1, "min_scale": 15.0, "min_delta": 120.0, "hard": 1500.0, "unit": "ms"},
     "error_rate": {"direction": 1, "min_scale": 0.01, "min_delta": 0.04, "hard": 0.15, "unit": ""},
     "cpu": {"direction": 1, "min_scale": 5.0, "min_delta": 30.0, "hard": 85.0, "unit": "%"},
-    "rss_mb": {"direction": 1, "min_scale": 4.0, "min_delta": 40.0, "hard": None, "unit": "MB"},
+    "rss_mb": {"direction": 1, "min_scale": 4.0, "min_delta": 30.0, "hard": None, "unit": "MB"},
     "pool_util": {"direction": 1, "min_scale": 0.05, "min_delta": 0.3, "hard": 0.95, "unit": ""},
     "up": {"direction": -1, "min_scale": 0.1, "min_delta": 0.5, "hard": 0.5, "unit": ""},
     "health": {"direction": -1, "min_scale": 0.1, "min_delta": 0.4, "hard": 0.25, "unit": ""},
@@ -201,7 +201,7 @@ class Detector:
         if not pr:
             return []
         limit, min_slope = pr
-        pts = list(st.recent)[-30:]
+        pts = list(st.recent)[-12:]
         eta = forecast_eta(pts, limit, min_slope)
         if eta is not None and eta <= self.eta_horizon_s and not st.predicted:
             st.predicted = True

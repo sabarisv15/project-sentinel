@@ -68,9 +68,20 @@ class Engine:
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------------ lifecycle
+    def close_orphans(self) -> int:
+        """Incidents left open by a previous engine process have no blackboard: close them."""
+        n = 0
+        for inc in self.db.list_incidents(status="open,mitigating"):
+            if inc["id"] not in self.board.boards:
+                self.db.update_incident(inc["id"], status="closed", closed_ts=time.time())
+                self.db.add_timeline(inc["id"], "engine", "closed", "Closed on engine restart (stale incident)")
+                n += 1
+        return n
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        self.close_orphans()
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="sentinel-engine", daemon=True)
         self._thread.start()
@@ -125,7 +136,10 @@ class Engine:
         if ad["kind"] != "recovered":
             self.board.post(b.incident_id, "monitor", "correlated", f"Correlated: {ad['message']}", [ad])
         if changed:
-            self.db.update_incident(b.incident_id, services=b.services, severity=sev, priority_score=pr, title=title)
+            fields = {"services": b.services, "severity": sev, "priority_score": pr}
+            if b.rca is None:
+                fields["title"] = title
+            self.db.update_incident(b.incident_id, **fields)
             self.bus.publish("incident", self.db.get_incident(b.incident_id) | {"phase": b.phase})
 
     def _set_phase(self, b: IncidentBoard, phase: str, text: str | None = None, actor: str = "engine") -> None:
@@ -236,7 +250,12 @@ class Engine:
 
     def _store_rca(self, b: IncidentBoard, rca: dict, actor: str | None = None) -> None:
         b.rca = rca
-        self.db.update_incident(b.incident_id, rca=rca)
+        fields = {"rca": rca}
+        if rca.get("fault") and rca["fault"] != "unknown":
+            n = len(set(b.services) - {rca["root_cause_service"]})
+            fields["title"] = (f"{rca['root_cause_service']}: {rca['fault'].replace('_', ' ')}"
+                               + (f" (+{n} impacted)" if n else ""))
+        self.db.update_incident(b.incident_id, **fields)
         src = rca.get("source")
         self.board.post(b.incident_id, actor or ("investigator" if src in ("llm", "fallback") else str(src)), "rca",
                         f"Root cause: {rca['fault']} on {rca['root_cause_service']} (confidence "

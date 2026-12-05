@@ -32,6 +32,13 @@ class Monitor:
             self.last_metric_rowid = int(r[0]["r"] or 0)
             r = self.db.q("SELECT COALESCE(MAX(rowid), 0) AS r FROM logs")
             self.last_log_rowid = int(r[0]["r"] or 0)
+            # warm-up: learn baselines from history but never alert on it (old faults must not reopen)
+            hist = self.db.q("SELECT rowid, ts, svc, name, value FROM metrics WHERE rowid>? ORDER BY rowid",
+                             (self.last_metric_rowid,))
+            for h in hist:
+                self.last_metric_rowid = h["rowid"]
+                self.detector.update(h["svc"], h["name"], h["value"], h["ts"])
+            self.detector.reset()
         rows = self.db.q("SELECT rowid, ts, svc, name, value FROM metrics WHERE rowid>? ORDER BY rowid LIMIT 20000",
                          (self.last_metric_rowid,))
         out: list[Anomaly] = []

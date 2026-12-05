@@ -41,6 +41,9 @@ def _post(system: str, messages: list[dict], max_tokens: int = 1200, temperature
     headers = {"x-api-key": cfg["api_key"], "anthropic-version": "2023-06-01", "content-type": "application/json"}
     body = {"model": cfg["model"], "max_tokens": max_tokens, "temperature": temperature, "system": system,
             "messages": messages}
+    if os.environ.get("SENTINEL_LLM_THINKING", "0") != "1":
+        # hybrid-reasoning models (e.g. Qwen) otherwise spend the whole budget on thinking blocks
+        body["thinking"] = {"type": "disabled"}
     STATS["calls"] += 1
     t0 = time.time()
     r = httpx.post(url, headers=headers, json=body, timeout=cfg["timeout"])
