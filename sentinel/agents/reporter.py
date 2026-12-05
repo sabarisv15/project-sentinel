@@ -54,7 +54,7 @@ class Reporter:
         sev = {"sev1": "High", "sev2": "Medium", "sev3": "Low"}.get(str(inc.get("severity")), str(inc.get("severity")))
         status = {"resolved": "Fixed", "mitigating": "Being fixed"}.get(str(inc["status"]), "Still open")
         svcs = ", ".join(plain._cap(plain.svc_name(x)) for x in inc["services"])
-        lines = [f"# Incident report: INC-{inc['id']}", "", f"**{plain.incident_line(inc)}**", "",
+        lines = [f"# Incident report: {plain.incident_line(inc)}", "",
                  "| Status | Priority | Started | Fixed at | Time to fix | Affected |", "|---|---|---|---|---|---|",
                  f"| {status} | {sev} | {when(inc['opened_ts'])} | {when(inc['closed_ts'])} | "
                  f"{plain.mmss(dur)} | {svcs} |", "",
@@ -88,7 +88,8 @@ class Reporter:
                 if ver:
                     detail += f"; check afterwards: {ver.get('detail', '')}"
                 ok = {"succeeded": "Worked", "failed": "Didn't work", "pending_approval": "Waiting for OK",
-                      "denied": "Not allowed", "blocked": "Not allowed", "reverted": "Undone"}.get(a["status"],
+                      "denied": "Not allowed", "blocked": "Not allowed", "reverted": "Undone",
+                      "cancelled": "No longer needed"}.get(a["status"],
                                                                                               a["status"])
                 by = a.get("approved_by") or "-"
                 by = "Automatically (safe step)" if str(by).startswith("policy:") else by

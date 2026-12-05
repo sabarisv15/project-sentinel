@@ -469,9 +469,7 @@ class Engine:
         acts = self.db.list_actions(b.incident_id)
         pending = [a for a in acts if a["status"] in ("pending_approval", "proposed")]
         if self._all_recovered(b, quiet_s=self.recovered_quiet_s):
-            for a in pending:
-                self.db.update_action(a["id"], status="blocked", result={
-                    "ok": False, "detail": "not needed: health restored without it"})
+            self._withdraw_pending(b.incident_id)
             return self._resolve(b, "health restored while awaiting approval; pending actions withdrawn"
                                  if pending else "health restored after the pending actions expired or were rejected",
                                  outcome="self-recovered")
@@ -638,9 +636,26 @@ class Engine:
                             res["checks"])
             self._start_rediagnosis(b)
 
+    NO_LONGER_NEEDED = "No longer needed: the incident is resolved"
+
+    def _withdraw_pending(self, iid: int) -> list[int]:
+        """A resolved incident leaves no question open: every approval still waiting for it is cancelled (status
+        ``cancelled``), so its card says "No longer needed" and a late click cannot run the fix."""
+        done = []
+        for a in self.db.list_actions(iid):
+            if a["status"] in ("pending_approval", "proposed"):
+                self.db.update_action(a["id"], status="cancelled", result={"ok": False, "detail": self.NO_LONGER_NEEDED})
+                done.append(a["id"])
+        if done:
+            self.board.post(iid, "safeguards", "approval_withdrawn",
+                            f"Withdrew {len(done)} pending approval(s): the incident is resolved")
+            self.bus.publish("action", {"incident_id": iid, "cancelled": done})
+        return done
+
     def _resolve(self, b: IncidentBoard, why: str, outcome: str) -> None:
         now = time.time()
         self.db.update_incident(b.incident_id, status="resolved", closed_ts=now)
+        self._withdraw_pending(b.incident_id)
         self._set_phase(b, "reporting", f"Incident resolved: {why}", "engine")
         g = self._group(b)
         self.correlator.close(b.group_key, now)

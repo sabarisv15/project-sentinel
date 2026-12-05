@@ -71,7 +71,9 @@ def test_incident_report_download_and_history_api(client):
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/markdown")
     assert "attachment" in r.headers["content-disposition"] and f"incident-INC-{a}-report.md" in r.headers[
         "content-disposition"]
-    assert r.text.startswith(f"# Incident report: INC-{a}") and h.report_path(a).exists()
+    first = r.text.splitlines()[0]
+    assert first.startswith("# Incident report: ") and "INC-" not in first and len(first) > 20  # plain title only
+    assert h.report_path(a).exists()
     assert c.get("/api/incidents/999/report.md").status_code == 404
     j = c.get("/api/history", params={"since": "2026-12-06 13:00", "until": "2026-12-06 14:00",
                                       "tz": "Asia/Kolkata"}).json()
