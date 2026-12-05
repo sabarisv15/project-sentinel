@@ -271,7 +271,7 @@ def start_arcmate() -> bool:
             out = open(REPO / "var" / "arcmate.log", "ab")
             _proc = subprocess.Popen([b, "arcmate", "serve", "--config", str(CONFIG)], cwd=str(REPO), env=_arcmate_env(),
                                      stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-            log(f"started ArcMate pid {_proc.pid}")
+            log(f"started ArcMate pid {_proc.pid} (sandbox={sandbox_mode()}, model={MODEL}, bin={arc_bin()})")
         end = time.time() + 20
         while time.time() < end:
             if healthy():
