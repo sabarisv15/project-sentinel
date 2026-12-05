@@ -88,7 +88,8 @@ def evaluate_one(investigate, cap: dict[str, Any], src: EvidenceSource, use_llm:
             "predicted": [rca.get("root_cause_service"), rca.get("fault")], "confidence": rca.get("confidence"),
             "rca_service_correct": svc_ok, "rca_correct": fault_ok, "runbook_mentions_expected": run_ok,
             "grounding_rate": v["grounding_rate"], "judge_ok": v["ok"], "ungrounded": v["ungrounded"],
-            "structural_errors": v["structural_errors"]}
+            "structural_errors": v["structural_errors"], "citations_dropped": rca.get("citations_dropped"),
+            "citations_kept": len(rca.get("evidence") or [])}
 
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -104,6 +105,8 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "served_by_llm": sum(r["source"] == "llm" for r in rows),
         "served_by_fallback": sum(r["source"] == "fallback" for r in rows),
         "errors": sum(bool(r["error"]) for r in rows),
+        "citations_dropped": sum(int(r.get("citations_dropped") or 0) for r in rows),
+        "citations_kept": sum(int(r.get("citations_kept") or 0) for r in rows),
     }
 
 

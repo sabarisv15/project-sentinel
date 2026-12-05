@@ -40,17 +40,40 @@ eval suite on the demo system ([eval/RESULTS.md](../eval/RESULTS.md)).
 - Every RCA cites evidence, and the grounding judge checks it.
 - A human always approves rollbacks, database actions and isolation.
 
-## Pricing sketch
+## Pricing sketch: pay per ArcMate teammate
+
+The product is a company staffed by ArcMates: customers hire teammates the way they hire on-call staff, and
+each teammate keeps an auditable chat log of every error it handled and every action it took. Onboarding a
+new teammate took 20.1 s on our Cloud Run deployment, so adding a seat is self-serve.
+
+Sentinel is sold the way a company staffs on-call: you "hire" ArcMate teammates, and each one owns a
+monitoring job with its own scope, schedule, autonomy level and brief. Every incident is routed to the
+teammate that owns the root-cause service, and teammates whose scope is impacted are consulted.
+Every action still goes through the same policy and approval layer, whatever the teammate.
+
+| Teammate (example) | Owns | Typical job |
+|---|---|---|
+| Payments On-call | payments | Checkout errors and latency, payment-path incidents |
+| Edge & Orders Guardian | gateway, orders | User-facing errors and latency at the edge |
+| Database Guardian | dbproxy (stateful), inventory | Pool saturation and data-tier health; any action on the database needs a human |
+| Release Guard | all services, deploy events | Bad deploys and rollback proposals |
+| Cost & Capacity Analyst | all services | Proactive capacity and cost insights (traffic trends, over-provisioning) |
 
 | Plan | Price | Includes |
 |---|---|---|
-| Community | Free, self-hosted | Detection, RCA with the rule-based fallback, observe and assist modes, single node |
-| Team | About USD 15 per monitored service per month | LLM RCA, autonomous low-risk runbooks, approvals in Slack and the dashboard, postmortems, KB |
-| Business | About USD 40 per service per month | Cloud Run, Kubernetes and VM executors, SSO, audit export, custom runbooks and policies, ArcMate multi-agent investigations |
+| Community | Free, self-hosted | Detection, built-in agents with the rule-based fallback, observe and assist modes, 1 teammate |
+| Team | About USD 29 per teammate per month (up to 10 services per teammate) | LLM RCA, autonomous low-risk runbooks, approvals in the dashboard, postmortems, KB, routing and consults |
+| Business | About USD 79 per teammate per month | Cloud Run, Kubernetes and VM executors, SSO, audit export, custom runbooks and policies, predictive and cost insights, priority support |
 
-Unit economics: the LLM is called about once per incident with a bounded context of a few thousand tokens.
-With a flash-class model this costs a small fraction of a cent per incident, so gross margin is driven by
-hosting, not by inference.
+Why per teammate: buyers already think in on-call headcount, so the comparison is "a teammate for USD 29 to 79
+a month versus a share of a 24x7 SRE rotation". A team of 5 teammates on the Business plan costs about USD
+400 a month; one prevented hour of checkout downtime (see the cost model above) usually pays for it.
+
+Unit economics: the built-in investigator calls the LLM about once per incident with a bounded context of a
+few thousand tokens, which is a small fraction of a cent per incident with a flash-class model. ArcMate
+multi-agent investigations use more tokens (several analyst agents and tool calls), and the ArcMate model
+gateway caps spend per session, so the per-teammate price covers the inference cost with room to spare.
+Hosting, not inference, drives gross margin.
 
 ## Go-to-market
 

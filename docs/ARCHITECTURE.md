@@ -47,20 +47,58 @@ flowchart LR
 | Store | SQLite in WAL mode (tables: metrics, logs, events, incidents, actions, timeline, kb) | `sentinel/store.py` |
 | Detector | Statistical anomaly detection and predictive time-to-threshold | `sentinel/detect.py` |
 | Correlator | Groups anomalies into incidents using the dependency graph, and scores severity and priority | `sentinel/correlate.py` |
+| Engine | The control loop. Each incident gets a blackboard record that the agents share, and slow work (LLM and executor calls) runs in a worker pool so detection never stalls | `sentinel/engine.py`, `sentinel/agents/blackboard.py` |
 | Agents | Monitor, Investigator, Remediator, Verifier and Reporter | `sentinel/agents/` |
-| Policy | Modes, risk gates, rate limits, blast radius, dry run and kill switch | `sentinel/policy.yaml` |
+| Knowledge base | Past incidents, retrieved by signature match plus TF-IDF cosine | `sentinel/kb.py` |
+| Policy | Modes, risk gates, rate limits, blast radius, dry run and kill switch | `sentinel/policy.yaml`, `sentinel/safeguards.py` |
+| Event bus | In-process pub/sub that feeds the `/api/events` SSE stream | `sentinel/bus.py` |
 | Executor | `LocalExecutor` (supervisor) and `CloudRunExecutor` (revisions, max-instances, traffic split) | `sentinel/executor.py` |
 | API | REST and SSE on :8000. It also serves the dashboard | `sentinel/api.py` |
 | Dashboard | Vite, React and TypeScript, with a mock mode when the API is absent | `dashboard/` |
-| ArcMate backend (optional) | `SENTINEL_AGENT_BACKEND=arcmate` opens one ArcMate multi-agent session per incident. It investigates only through `sentinelctl` | `sentinel/agents/arcmate_backend.py`, `sentinel/cli.py`, `arcmate/` |
+| ArcMate backend | `SENTINEL_AGENT_BACKEND=arcmate` (the Cloud Run default) opens one ArcMate multi-agent session per incident. It investigates only through `sentinelctl`, which talks to an allowlisted loopback agent gateway | `sentinel/agents/arcmate_backend.py`, `sentinel/cli.py`, `arcmate/` |
 | Eval | Ground-truth scenarios, scorer, grounding judge and LLM-vs-fallback replay | `eval/` |
 
-## ArcMate investigation backend (optional)
+## ArcMate teammate fleet
 
-The built-in agents are the default. With `SENTINEL_AGENT_BACKEND=arcmate`, the Investigator gives the incident
+`sentinel/teammates.py` keeps a registry of ArcMate teammates in the brain SQLite DB (tables `teammates`,
+`teammate_activity` and `incident_assignments`). Each teammate has a scope (services and signals), an autonomy
+level (`autonomous` or `recommend`), a schedule of proactive jobs (a baseline sweep every 5 to 15 minutes),
+a standing brief, and running stats (incidents handled, MTTR, success rate, estimated spend).
+
+| Seeded teammate (slug) | Scope |
+|---|---|
+| Payments On-call (`payments-oncall`) | payments |
+| Edge & Orders Guardian (`edge-orders`) | gateway, orders |
+| Database Guardian (`db-guardian`) | dbproxy, inventory |
+| Release Guard (`release-guard`) | deploy signals on all services |
+| Cost & Capacity Analyst (`cost-capacity`) | cost and capacity signals; recommend only, never owns incidents |
+
+Routing: when an incident opens, it goes to the teammate that owns the first service with symptoms. Once the
+RCA is stored, the owner of `root_cause_service` takes over, the previous owner becomes a consult, and the
+timeline records "assigned to <name> (root cause on <svc>)". Faults that involve a deploy, rollback or release
+add Release Guard as a consult. Paused teammates are skipped. Incidents expose `owner_teammate` and
+`consulted_teammates`, and the eval scores routing from them.
+
+Onboarding (`sentinel/onboarding.py`, `POST /api/teammates/onboard`): a user types a goal, Sentinel infers the
+services in scope from the topology, proposes thresholds from observed baselines, and asks only what it cannot
+infer (scope, thresholds, autonomy, escalation, hours, signals, runbook notes, schedule). `confirm` creates the
+teammate, which goes on duty right away. The LLM only phrases the questions, while the ids, suggestions and draft are
+deterministic. `python -m eval.onboarding_check` tests this end to end.
+
+Whatever teammate proposes an action, it goes through the same `Remediator` and policy: the legacy runbooks
+plus the safe control-plane primitives in `sentinel/actions.py` (`set_config`, `toggle_feature_flag`,
+`resize_pool`, `shed_load`, `circuit_break`, `drain`, `clear_queue`, `traffic_shift`) and ordered
+`remediation_plan`s. Each primitive validates bounds, snapshots, executes, verifies and undoes on failure. A plan
+takes the highest risk of its steps and reverts its applied steps in reverse order if one fails.
+
+## ArcMate investigation backend
+
+Locally the built-in agents are the default; the Cloud Run deploy uses ArcMate. With `SENTINEL_AGENT_BACKEND=arcmate`, the Investigator gives the incident
 to ArcMate, a multi-agent coworker built during the event on top of the owner's pre-existing arc-harness
 engine (disclosed in [DISCLOSURE.md](DISCLOSURE.md)). ArcMate can reach Sentinel only through the
-`sentinelctl` CLI, and every action it proposes still goes through Sentinel's policy engine.
+`sentinelctl` CLI and the loopback agent gateway (:8010, allowlisted: reads, RCA submit, action propose,
+verify, timeline note; approve, mode, chaos and kill switch return 403). Every action it proposes still goes
+through Sentinel's policy engine. It runs in a bubblewrap sandbox with no other network access.
 
 ```mermaid
 flowchart LR
@@ -71,7 +109,8 @@ flowchart LR
   ROOT --> H2[metrics analyst]
   ROOT --> H3[dependency / deploy analyst]
   H1 & H2 & H3 -->|sandboxed bash, restricted to| CLI[sentinelctl<br/>context, metrics, logs, topology,<br/>kb search, rca submit, action propose, verify]
-  CLI --> API[Sentinel API]
+  CLI --> GW[agent gateway :8010<br/>allowlist, forces source=arcmate]
+  GW --> API[Sentinel API]
   API --> POL{Policy engine}
   BE -.timeout / error.-> FB[built-in agents + rule fallback]
   AM -->|progress| TL[incident timeline]
@@ -144,24 +183,33 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TB
-  dev[git push main] --> build[Cloud Build / docker build<br/>deploy/Dockerfile]
-  build --> ar[(Artifact Registry)]
-  ar --> cr[Cloud Run service: sentinel<br/>all-in-one container]
+  dev[deploy/cloudrun.sh] --> build[Cloud Build<br/>deploy/Dockerfile, 2 stages:<br/>node builds dashboard, python:3.12-slim runtime]
+  build --> ar[(Artifact Registry<br/>asia-south1-docker.pkg.dev/PROJECT/sentinel)]
+  ar --> cr[Cloud Run service: sentinel<br/>asia-south1, gen2, 2 vCPU / 2 GiB<br/>min = max = 1, CPU always allocated]
+  sm[(Secret Manager<br/>SENTINEL_LLM_API_KEY)] -->|--set-secrets| cr
   subgraph cr_inner[Container]
-    sup[supervisor] --> svcs[5 demo services + chaos + loadgen]
-    sup --> sen[collector + agents + API :8080]
+    sup[sentinel.supervisor] --> svcs[5 demo services + chaos + loadgen]
+    sup --> sen[collector + engine/agents + API + dashboard on PORT 8080]
   end
   cr --- cr_inner
   user[Judge / operator browser] -->|HTTPS| cr
-  sen -->|Anthropic Messages API| llm[(LLM endpoint)]
-  sen -->|CloudRunExecutor: revisions, traffic, max-instances| crapi[Cloud Run Admin API]
-  sen --> logs[Cloud Logging stdout]
+  sen -->|Anthropic Messages API| llm[(Qwen 3.8 Flash endpoint)]
+  sen -.SENTINEL_EXECUTOR=cloudrun.-> crapi[Cloud Run Admin API v2<br/>sentinel-svc services]
+  sen --> logs[Cloud Logging, stdout]
 ```
 
-- One all-in-one container (`deploy/Dockerfile`) runs everything under the supervisor, so the demo works the
-  same in the cloud and on a laptop. `deploy/deploy.sh` builds it and deploys it to Cloud Run.
-- In the cloud, Sentinel can manage real Cloud Run services through `CloudRunExecutor`. Rollback moves traffic
-  to the previous revision, scale changes max-instances, and restart deploys a new revision.
+- `deploy/cloudrun.sh` (alias `deploy/deploy.sh`) builds the image with Cloud Build, pushes it to Artifact
+  Registry, and deploys it to Cloud Run in `asia-south1`. `deploy/service.yaml` is the declarative
+  equivalent (`gcloud run services replace`).
+- The container runs everything under the supervisor, so the cloud demo behaves exactly like `make dev`.
+  The API and dashboard listen on `$PORT` (8080). The health check is `/api/overview`.
+- The LLM key comes from Secret Manager. It is never baked into the image.
+- In the container, actions use `LocalExecutor` (the supervisor). With `SENTINEL_EXECUTOR=cloudrun`, Sentinel
+  manages real Cloud Run services named `sentinel-<svc>` through the Cloud Run Admin API v2:
+  - restart deploys a new revision by bumping a template annotation
+  - scale changes the min and max instance counts
+  - rollback sends 100% of traffic to the previous ready revision
+  - isolate sets ingress to internal only
 
 ## Reliability
 
@@ -172,7 +220,7 @@ flowchart TB
 | Prompt injection through logs | Log lines are passed as quoted data inside a fenced block, and the system prompt says they are never instructions. Output is schema-checked. The eval includes an injection probe |
 | An action makes things worse | A rollback plan is recorded before every action. The Verifier checks health after the action and proposes the next alternative or escalates |
 | Alert storms | Correlation merges anomalies on connected services into one incident |
-| A Sentinel process crashes | The supervisor restarts its own components. State lives in SQLite (WAL), so it survives restarts |
+| A Sentinel process crashes | The supervisor restarts its own processes (collector, API and engine, chaos, loadgen). Demo services are not restarted automatically, because that would hide Sentinel's role (`SENTINEL_AUTORESTART=1` turns it on). State lives in SQLite (WAL), so it survives restarts |
 | Collector lag | Scraping is pull-based with timeouts. A missed scrape is recorded as an availability signal, not as a gap |
 
 ## Scalability
@@ -183,7 +231,10 @@ flowchart TB
   Postgres or Cloud SQL, with metrics in Prometheus or Cloud Monitoring, for a fleet.
 - Detection costs O(1) per sample (EWMA and rolling MAD). The LLM is called only once per incident, not per
   sample, so model cost grows with the number of incidents, not with the volume of traffic.
-- Cloud Run scales the HTTP front end. Agent work is driven by incidents and is small.
+- The demo container is pinned to one instance (min = max = 1), because the demo system's state (SQLite, the
+  demo services) lives inside it. In production you would split it: the monitored services run as their
+  own Cloud Run services (and `CloudRunExecutor` scales them), and Sentinel runs as one small always-on
+  instance with a managed database.
 
 ## Cost decisions
 
@@ -193,7 +244,7 @@ flowchart TB
 | LLM only for RCA and reports, once per incident | A few thousand tokens per incident. A fast, low-cost model (Qwen 3.8 Flash) is enough |
 | Bounded context (top-N log lines, summarised metric windows) | Caps the number of tokens per call and keeps latency predictable |
 | Rule-based fallback | No hard dependency on a paid API, and free when the LLM is disabled |
-| Single Cloud Run container, min-instances 0 to 1 | Pay per use for a demo. Set min-instances to 1 for always-on monitoring |
+| One Cloud Run instance, 2 vCPU / 2 GiB, CPU always allocated, min = max = 1 | Monitoring must run between requests (collector, loadgen, agent loops), so CPU throttling is off. That costs about one always-on small instance. Scale-to-zero would save money but would stop monitoring |
 | SQLite | Zero ops cost. Move to a managed database only when needed |
 
 ## Failure handling inside Sentinel
