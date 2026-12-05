@@ -537,7 +537,7 @@ def make_app(name: str, register) -> FastAPI:
         dur = time.perf_counter() - t0
         rt.metrics.observe(route, code, dur)
         latency_ms = round(dur * 1000, 1)
-        if level == "INFO" and latency_ms > 1000:
+        if level == "INFO" and latency_ms > 500:
             level, msg = "WARN", "slow request"
         if level != "INFO" or random.random() < 0.35:  # sample successful request logs
             rt.log.log(level, msg, trace_id=trace_id, route=route, method=request.method, code=code,

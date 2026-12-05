@@ -1,0 +1,31 @@
+# Declarative equivalent of deploy/cloudrun.sh (gcloud run services replace deploy/service.yaml --region asia-south1)
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: sentinel
+  labels: {app: sentinel}
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/startup-cpu-boost: "true"
+        run.googleapis.com/execution-environment: gen2
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 3600
+      containers:
+        - image: asia-south1-docker.pkg.dev/PROJECT/sentinel/sentinel:latest
+          ports: [{containerPort: 8080}]
+          resources: {limits: {cpu: "2", memory: 2Gi}}
+          env:
+            - {name: SENTINEL_EXECUTOR, value: local}
+            - {name: SENTINEL_LLM_MODEL, value: qwen3.8-flash}
+            - name: SENTINEL_LLM_API_KEY
+              valueFrom: {secretKeyRef: {name: SENTINEL_LLM_API_KEY, key: latest}}
+          startupProbe:
+            httpGet: {path: /api/overview, port: 8080}
+            periodSeconds: 5
+            failureThreshold: 24

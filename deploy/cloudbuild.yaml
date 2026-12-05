@@ -1,0 +1,8 @@
+# Used by deploy/cloudrun.sh: builds deploy/Dockerfile and pushes to Artifact Registry.
+substitutions:
+  _IMAGE: asia-south1-docker.pkg.dev/PROJECT/sentinel/sentinel:latest
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "deploy/Dockerfile", "-t", "${_IMAGE}", "."]
+images: ["${_IMAGE}"]
+timeout: 1200s
