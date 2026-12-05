@@ -516,6 +516,7 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
     after, seen_agents, seen_mail, final, tr = start_after, {}, 0, None, None
     end = time.time() + timeout_s
     quiet_since = None
+    user_msgs = 0  # the first user message after start_after is our own brief
     # helpers / mail that already exist belong to earlier work in this (persistent) session
     for a in _agents(sid):
         seen_agents[(a.get("path"), str(a.get("task") or "")[:200])] = str(a.get("status") or "")
@@ -550,6 +551,12 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
         code, msgs = _am("GET", f"/v1/sessions/{sid}/messages?after={after}")
         for m in (msgs if code == 200 and isinstance(msgs, list) else []):
             after = max(after, int(m.get("id") or 0))
+            if m.get("role") == "user" and m.get("kind") not in ("event", "system"):
+                user_msgs += 1
+                if user_msgs > 1 and final is not None:
+                    # a person is now chatting with this ArcMate: its replies are not this incident's report
+                    return {"final": final, "timed_out": False, "agents": [k[0] for k in seen_agents],
+                            "usage": None, "superseded": True}
             if m.get("role") != "assistant":
                 continue
             if m.get("kind") == "final":
@@ -578,7 +585,7 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
                 to, frm, text = row[1], row[2], row[5]
             except (IndexError, TypeError):
                 continue
-            if frm and frm.startswith("/root/") and to == "/root":
+            if frm and frm.startswith("/root/") and to == "/root" and "without a report" not in str(text):
                 who = frm.rsplit("/", 1)[-1].replace("_", " ").capitalize()
                 emit(f"{who}: {str(text)[:1200]}", f"arcmate:{frm}", "finding")
         seen_mail = len(mail)

@@ -27,6 +27,7 @@ import json
 import os
 import queue
 import re
+from datetime import datetime
 import threading
 import time
 from pathlib import Path
@@ -479,6 +480,17 @@ _METRIC = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{2,40})\s*=\s*(-?\d+(?:\.\d+)?%?)(
 SUMMARY_MAX = 360
 
 
+_EPOCH = re.compile(r"(?<![\w.])1[6-9]\d{8}(?:\.\d+)?(?![\w.])")  # raw epoch seconds -> local clock time
+
+
+def _clock(ts: float) -> str:
+    try:
+        from .history import get_tz
+        return datetime.fromtimestamp(ts, get_tz(None)).strftime("%H:%M:%S")
+    except Exception:
+        return "-"
+
+
 def _cut(s: str, n: int) -> str:
     """Shorten to <= n chars at a clause/word boundary, ending with an ellipsis."""
     if len(s) <= n:
@@ -498,6 +510,7 @@ def summarise(text: str, max_sentences: int = 3, max_len: int = SUMMARY_MAX) -> 
     full = (text or "").strip()
     if not full:
         return "", False
+    full = _EPOCH.sub(lambda m: _clock(float(m.group(0))), full)
     head = re.split(r"\n\s*(?:Evidence|Details|Raw|Helper[^\n]*):\s*\n", full, maxsplit=1)[0]
     prose = re.sub(r"\s+", " ", head.replace("**", "")).strip()
     sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", prose) if x.strip()]
@@ -523,7 +536,7 @@ def summarise(text: str, max_sentences: int = 3, max_len: int = SUMMARY_MAX) -> 
         summary = summary.rstrip(" ,;:=-") + "…"
     metrics, seen = [], set()
     for k, v in _METRIC.findall(full):
-        if k.lower() not in seen and not k.isdigit():
+        if k.lower() not in seen and not k.isdigit() and not re.search(r"(^|_)(ts|time|at)$", k.lower()):
             seen.add(k.lower())
             metrics.append(f"{k.replace('_', ' ')} {v}")
         if len(metrics) >= 4:

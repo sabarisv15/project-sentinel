@@ -32,6 +32,9 @@ ACTION_TEXT = {
 _FIXED = {"Asia/Kolkata": 330, "IST": 330, "Asia/Calcutta": 330, "UTC": 0, "GMT": 0, "Z": 0}
 
 
+_CLOCK = re.compile(r"(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)?")
+
+
 def default_tz() -> str:
     return os.environ.get("SENTINEL_TZ") or "UTC"
 
@@ -51,7 +54,7 @@ def get_tz(name: str | None) -> tzinfo:
         raise ValueError(f"unknown time zone {name!r}")
 
 
-def parse_time(s: Any, tz: tzinfo, now: float | None = None) -> float:
+def parse_time(s: Any, tz: tzinfo, now: float | None = None, past: bool = True) -> float:
     """'13:00', '1pm', '1:30 pm', '2026-12-06 13:00', ISO, epoch seconds, '-2h' / '90m' / '3600' (ago), 'now'.
     A bare clock time is today in ``tz`` (yesterday if that is still in the future)."""
     now = time.time() if now is None else now
@@ -65,7 +68,7 @@ def parse_time(s: Any, tz: tzinfo, now: float | None = None) -> float:
             return v  # epoch
         return now - v * {"s": 1, "sec": 1, None: 1, "m": 60, "min": 60, "h": 3600, "hr": 3600,
                           "d": 86400}[m.group(2)]
-    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)?", t)
+    m = _CLOCK.fullmatch(t)
     if m:
         h, mi, se = int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0)
         if m.group(4) == "pm" and h < 12:
@@ -73,7 +76,7 @@ def parse_time(s: Any, tz: tzinfo, now: float | None = None) -> float:
         if m.group(4) == "am" and h == 12:
             h = 0
         base = datetime.fromtimestamp(now, tz).replace(hour=h, minute=mi, second=se, microsecond=0)
-        if base.timestamp() > now + 60:
+        if past and base.timestamp() > now + 60:
             base -= timedelta(days=1)
         return base.timestamp()
     try:
@@ -158,9 +161,15 @@ def chaos_in(since: float, until: float, tz: tzinfo) -> list[dict]:
 
 def window(db, since: Any = "-1h", until: Any = "now", tz_name: str | None = None, limit: int = 50) -> dict:
     tz = get_tz(tz_name)
-    t0, t1 = parse_time(since, tz), parse_time(until, tz)
+    now = time.time()
+    t0 = parse_time(since, tz, now)
+    t1 = parse_time(until, tz, now, past=False)  # "until 1:30am" may be later today
+    if t1 < t0 and _CLOCK.fullmatch(str(until).strip().lower()):
+        t1 += 86400  # 23:00 -> 01:00 spans midnight
     if t1 < t0:
         t0, t1 = t1, t0
+    if t0 <= now:
+        t1 = min(t1, now)
     rows = [i for i in db.list_incidents(limit=1000)
             if i["opened_ts"] <= t1 and (i.get("closed_ts") or time.time()) >= t0]
     rows.sort(key=lambda i: i["opened_ts"])

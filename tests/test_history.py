@@ -108,3 +108,21 @@ def test_sentinelctl_window_flags(monkeypatch, capsys):
         path=p, params=params) or {"answer": "0 incident(s)"})
     assert cli.main(["incidents", "--since", "13:00", "--until", "14:00", "--tz", "Asia/Kolkata"]) == 0
     assert seen["path"] == "/history" and seen["params"] == {"since": "13:00", "until": "14:00", "tz": "Asia/Kolkata"}
+
+
+def test_window_until_later_today_and_midnight(monkeypatch, tmp_path):
+    db = BrainDB(str(tmp_path / "w.db"))
+    now = _at(1, 4, day=6)
+    monkeypatch.setattr(h.time, "time", lambda: now)
+    w = h.window(db, "12:30am", "1:30am", "Asia/Kolkata")
+    assert w["window"]["since"] == "06 Dec 00:30" and w["window"]["until"] == "06 Dec 01:04"
+    w = h.window(db, "23:00", "00:30", "Asia/Kolkata")
+    assert w["window"]["since"] == "05 Dec 23:00" and w["window"]["until"] == "06 Dec 00:30"
+
+
+def test_card_scrubs_epochs(monkeypatch):
+    monkeypatch.setenv("SENTINEL_TZ", "Asia/Kolkata")
+    from sentinel import arcnave
+    body, _ = arcnave.summarise("payments deployed 3.0.8 (deploy_ts 1796499151.18) and health dropped. "
+                                "error_rate=0.66 deploy_ts=1796499151.18")
+    assert "1796499151" not in body and "deploy ts" not in body and "error rate 0.66" in body
