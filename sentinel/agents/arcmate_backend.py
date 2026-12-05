@@ -219,9 +219,41 @@ def _arcmate_env() -> dict:
     port = urllib.parse.urlsplit(ARCMATE_URL).port
     if port:
         env.setdefault("ARCMATE_PORT", str(port))
-    if not shutil.which("bwrap") or os.environ.get("SENTINEL_ARCMATE_SANDBOX") == "unshare":
-        env.setdefault("ARCNAVE_SANDBOX_BACKEND", "unshare")
+    # ArcMate never needs Sentinel's admin token or the executor's credentials; keep them out of its process tree
+    for k in ("SENTINEL_ADMIN_TOKEN", "SENTINEL_API_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_ACCESS_TOKEN"):
+        env.pop(k, None)
+    mode = sandbox_mode()
+    if mode == "unsafe":
+        env["ARCNAVE_SANDBOX_BACKEND"] = "unsafe"
+        env["ARCNAVE_ALLOW_UNSAFE_SANDBOX"] = "1"
     return env
+
+
+_SANDBOX: str | None = None
+
+
+def sandbox_mode() -> str:
+    """bwrap when user namespaces work here (network-isolated; only the agent gateway is reachable), else "unsafe":
+    commands run as the container user with the harness's permission deny rules, and Sentinel's API auth
+    (SENTINEL_ADMIN_TOKEN, never given to ArcMate) still blocks approve/chaos/mode. SENTINEL_ARCMATE_SANDBOX forces one."""
+    global _SANDBOX
+    if _SANDBOX:
+        return _SANDBOX
+    forced = os.environ.get("SENTINEL_ARCMATE_SANDBOX", "").strip().lower()
+    if forced in ("bwrap", "unsafe"):
+        _SANDBOX = forced
+        return forced
+    ok = False
+    if shutil.which("bwrap"):
+        try:
+            ok = subprocess.run(["bwrap", "--unshare-user", "--unshare-net", "--unshare-pid", "--ro-bind", "/", "/",
+                                 "--proc", "/proc", "--dev", "/dev", "true"], capture_output=True, timeout=10).returncode == 0
+        except Exception:
+            ok = False
+    _SANDBOX = "bwrap" if ok else "unsafe"
+    if not ok:
+        log("bubblewrap unavailable here (no user namespaces?); ArcMate runs commands unsandboxed with deny rules")
+    return _SANDBOX
 
 
 def start_arcmate() -> bool:
@@ -267,7 +299,7 @@ def status() -> dict:
     except Exception:
         pass
     return {"backend": "arcmate", "healthy": isinstance(h, dict) and h.get("status") == "ok", "url": ARCMATE_URL,
-            "model": MODEL, "binary": arc_bin(), "live_sessions": (h or {}).get("live_sessions") if isinstance(h, dict) else None}
+            "model": MODEL, "binary": arc_bin(), "sandbox": sandbox_mode(), "live_sessions": (h or {}).get("live_sessions") if isinstance(h, dict) else None}
 
 
 # --------------------------------------------------------------------------------------------- incident flow
