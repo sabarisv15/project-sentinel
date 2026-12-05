@@ -122,11 +122,14 @@ def fleet_id(aid: str) -> str | None:
 
 
 def _save_ids(ids: dict[str, str]) -> None:
+    global _IDS, _IDS_MTIME
+    _IDS = {str(k): str(v) for k, v in ids.items()}  # this process sees its own write at once (same-mtime writes)
     try:
         _var().mkdir(parents=True, exist_ok=True)
         tmp = _ids_file().with_suffix(".tmp")
         tmp.write_text(json.dumps(ids))
         tmp.replace(_ids_file())
+        _IDS_MTIME = _ids_file().stat().st_mtime
     except OSError:
         pass
 
@@ -257,7 +260,7 @@ def sync_teammates(fleet_list: list[dict]) -> dict:
             edited = set(cur.get("user_edited") or cur.get("edited_fields") or [])
             patch = {}
             for k in SYNC_FIELDS:
-                if prof[k] == cur.get(k) or k in edited:
+                if prof[k] == cur.get(k) or k in edited or (rec.get("imported") and k != "instructions"):
                     continue
                 if k in written:
                     if cur.get(k) != written[k]:
@@ -347,7 +350,71 @@ def _availability_loop(fleet, stop: threading.Event | None = None, every_s: floa
         (stop or threading.Event()).wait(every_s)
 
 
-def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.0) -> None:
+_ALIASES = {  # plain words people type in "Watches" -> Sentinel services / signals
+    "database": ["dbproxy"], "db": ["dbproxy"], "dbproxy": ["dbproxy"], "stock": ["inventory"],
+    "inventory": ["inventory"], "website": ["gateway"], "site": ["gateway"], "gateway": ["gateway"],
+    "edge": ["gateway"], "orders": ["orders"], "order": ["orders"], "checkout": ["payments"],
+    "payments": ["payments"], "payment": ["payments"],
+}
+_SIG_ALIASES = {"release": "deploy", "releases": "deploy", "deploy": "deploy", "deploys": "deploy", "cost": "cost",
+                "spending": "cost", "spend": "cost", "capacity": "capacity"}
+
+
+def scope_from_text(*texts: str) -> dict:
+    """Services / signals a user-created ArcMate watches, from its watches label, scope, name and role."""
+    from .topology import TOPOLOGY
+    words = re.findall(r"[a-z]+", " ".join(str(t or "") for t in texts).lower())
+    svcs, sigs = [], []
+    for w in words:
+        for s in ([w] if w in TOPOLOGY.nodes else []) + _ALIASES.get(w, []):
+            if s in TOPOLOGY.nodes and s not in svcs:
+                svcs.append(s)
+        if w in _SIG_ALIASES and _SIG_ALIASES[w] not in sigs:
+            sigs.append(_SIG_ALIASES[w])
+    return {"services": svcs, "signals": sigs}
+
+
+def import_user_arcmates(api_post, fleet_list: list[dict] | None = None) -> list[str]:
+    """ArcMates people created in ArcNave (not Sentinel's) join the Sentinel fleet so they can own incidents.
+    Only active/paused ones that watch something Sentinel knows; deleted/archived are never imported; each is
+    imported once (mapping kept in arcnave_ids.json); built-ins stay the fallback (routing by scope score)."""
+    code, have = _list_arcmates()
+    if code != 200:
+        return []
+    ids, st = dict(_load_ids()), _load_sync()
+    fleet_list = fleet_list or []
+    mine = set(ids.values()) | {ids.get(str(t.get("id")), str(t.get("id"))) for t in fleet_list}
+    names = {str(t.get("name") or "").lower() for t in fleet_list} | {
+        plain.display_name(t.get("name")).lower() for t in fleet_list}
+    done = []
+    for aid, cur in have.items():
+        if aid in mine or arc_state(cur) in ("deleted", "archived") or str(cur.get("name") or "").lower() in names:
+            continue  # Sentinel's own ArcMates (by id or name, even if the id map was lost), or gone
+        if any(r.get("arc_id") == aid for r in st.values() if isinstance(r, dict)):
+            continue  # imported before (its fleet teammate may have been removed since): never re-import
+        scope = scope_from_text(cur.get("watches_label"), cur.get("scope"), cur.get("name"), cur.get("role"))
+        if not (scope["services"] or scope["signals"]):
+            continue  # watches nothing Sentinel knows (yet): no incidents to route; retried next cycle
+        body = {"name": str(cur.get("name") or f"ArcMate {aid}")[:80], "role": str(cur.get("role") or "")[:200],
+                "scope": scope, "meta": {"arcnave_id": aid, "imported": True}}
+        c, r = api_post("/teammates", body)
+        fid = str((r or {}).get("id") or "") if c in (200, 201) and isinstance(r, dict) else ""
+        if not fid:
+            _log(f"import ArcMate {aid}: POST /api/teammates -> {c} {str(r)[:200]}")
+            continue
+        ids[fid] = aid
+        st[fid] = {"created": time.time(), "state": arc_state(cur), "imported": True, "arc_id": aid,
+                   "written": {k: cur.get(k) for k in SYNC_FIELDS if cur.get(k) is not None}}
+        mine.add(aid)
+        done.append(aid)
+        _log(f"imported user ArcMate {aid} ({body['name']}) as fleet teammate {fid}: {scope}")
+    if done:
+        _save_ids(ids)
+        _save_sync(st)
+    return done
+
+
+def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.0, api_post=None) -> None:
     """Runs next to the supervised ArcMate (arcmate_backend.serve): keeps the ArcNave teammates in step with the fleet
     (onboarding can add teammates at any time). ``api_get(path)`` -> (code, json) against the Sentinel API."""
     last = None
@@ -357,6 +424,14 @@ def sync_loop(api_get, stop: threading.Event | None = None, every_s: float = 30.
         try:
             code, d = api_get("/teammates")
             lst = d.get("teammates") if isinstance(d, dict) else d
+            if (api_post is not None and last is not None and code == 200 and isinstance(lst, list)
+                    and os.environ.get("SENTINEL_ARCNAVE_IMPORT", "1") != "0"):
+                try:
+                    if import_user_arcmates(api_post, lst):
+                        code, d = api_get("/teammates")  # the fleet changed: sync the new teammate now
+                        lst = d.get("teammates") if isinstance(d, dict) else d
+                except Exception as e:
+                    _log(f"import error: {e}")
             if code == 200 and isinstance(lst, list):
                 sig = json.dumps([(t.get("id"), t.get("name"), t.get("role"), t.get("scope")) for t in lst],
                                  sort_keys=True, default=str)

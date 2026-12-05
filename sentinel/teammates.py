@@ -400,7 +400,9 @@ class Fleet:
             return 0
         if sigs and not (sigs & signals):
             return 0
-        return (4 if svcs else 1) + (2 if sigs else 0)
+        # a narrower (single-service) scope wins a tie: a user-created "Inventory Sentry" owns inventory incidents,
+        # the broader built-in stays the fallback (built-in scopes don't overlap, so their routing is unchanged)
+        return (4 if svcs else 1) + (2 if sigs else 0) + (1 if len(svcs) == 1 else 0)
 
     @staticmethod
     def _consult_match(t: dict, services: list[str], sigs: set[str]) -> bool:

@@ -186,3 +186,36 @@ def test_unowned_incident_posts_to_overview(env, feed):
         assert arc.feed and arc.feed[0]["data"]["unowned"] is True and arc.feed[0]["title"].startswith("Unowned")
     else:  # no workspace feed endpoint: first ACTIVE ArcMate (not the archived #1) with data.unowned
         assert "1" not in arc.chat and arc.chat["2"][0]["data"]["unowned"] is True
+
+
+def test_user_created_arcmate_joins_fleet_and_owns_its_incidents(env):
+    arc, fleet = env
+    _sync(fleet)
+    arc.tm["sentry-1"] = {"id": "sentry-1", "name": "Inventory Sentry", "role": "Watches stock",
+                          "watches_label": "Stock and inventory", "status": "active"}
+    arc.tm["gone"] = {"id": "gone", "name": "Old", "watches_label": "payments", "archived": True}
+    arc.tm["vague"] = {"id": "vague", "name": "Helper", "watches_label": "general stuff", "status": "active"}
+    arc.tm["dup"] = {"id": "dup", "name": "Data Keeper", "watches_label": "database", "status": "active"}
+
+    def post(path, body):
+        assert path == "/teammates"
+        return 201, fleet.create(body)
+    got = arcnave.import_user_arcmates(post, fleet.list())
+    assert got == ["sentry-1"]  # archived, unscoped and Sentinel's own (by name) are never imported
+    t = by_name(fleet, "Inventory Sentry")
+    assert t["scope"]["services"] == ["inventory"] and arcnave.arc_id(t["id"]) == "sentry-1"
+    assert arcnave.import_user_arcmates(post, fleet.list()) == []  # once only
+    before = dict(arc.tm["sentry-1"])
+    _sync(fleet)
+    after = arc.tm["sentry-1"]
+    assert after["name"] == "Inventory Sentry" and after.get("watches_label") == before["watches_label"]
+    assert after.get("role") == "Watches stock"  # the user's profile is never overwritten
+    assert "sentry-1" not in arc.creates()
+    # an inventory incident is routed to the user's ArcMate (exact scope), built-ins stay the fallback
+    iid = fleet.db.create_incident("inventory: memory leak", "sev3", ["inventory"], 50)
+    fleet.route(iid, ["inventory"], "inventory: memory leak")
+    assert fleet.assignment(iid)["owner"]["name"] == "Inventory Sentry"
+    fleet.pause(t["id"])  # paused: the built-in Data Keeper is the fallback
+    iid2 = fleet.db.create_incident("inventory: crash", "sev3", ["inventory"], 50)
+    fleet.route(iid2, ["inventory"], "inventory: crash")
+    assert fleet.assignment(iid2)["owner"]["name"] == "Database Guardian"

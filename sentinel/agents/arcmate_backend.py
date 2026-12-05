@@ -911,6 +911,7 @@ def serve() -> None:
         from .. import arcnave
         if arcnave.enabled():
             threading.Thread(target=arcnave.sync_loop, args=(lambda p: _api("GET", p, timeout=10),),
+                             kwargs={"api_post": lambda p, b: _api("POST", p, b, timeout=10)},
                              name="arcnave-sync", daemon=True).start()
     except Exception as e:
         log(f"arcnave sync not started: {e}", error=True)
