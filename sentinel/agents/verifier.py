@@ -6,6 +6,11 @@ import time
 
 from ..detect import linear_fit
 
+# memory_leak verification: RSS growth must have flattened over enough post-action samples
+LEAK_MIN_SAMPLES = 5
+LEAK_MIN_SPAN_S = 16.0
+LEAK_MAX_SLOPE = 0.3  # MB/s
+
 
 class Verifier:
     name = "verifier"
@@ -55,11 +60,18 @@ class Verifier:
                 if fault == "db_pool_exhaustion" or "pool_util" in latest:
                     add("pool_util", lambda v: v < 0.9, "<0.9")
                 if fault == "memory_leak":
-                    pts = [(r["ts"], r["value"]) for r in rows if r["name"] == "rss_mb"][-10:]
-                    if len(pts) >= 4:
+                    # a leak is only fixed when growth stops: thresholds alone pass right after a partial cleanup
+                    # (e.g. a cache clear) while RSS keeps climbing. Require a flat slope over enough fresh samples.
+                    pts = [(r["ts"], r["value"]) for r in rows if r["name"] == "rss_mb"][-15:]
+                    span = pts[-1][0] - pts[0][0] if pts else 0.0
+                    if len(pts) >= LEAK_MIN_SAMPLES and span >= LEAK_MIN_SPAN_S:
                         slope = linear_fit(pts)[0]
                         checks.append({"svc": svc, "name": "rss_slope_mb_s", "value": round(slope, 3),
-                                       "ok": slope < 0.5, "threshold": "<0.5"})
+                                       "ok": slope < LEAK_MAX_SLOPE, "threshold": f"<{LEAK_MAX_SLOPE}"})
+                    else:
+                        checks.append({"svc": svc, "name": "rss_slope_mb_s", "value": None, "ok": False,
+                                       "threshold": f"need >={LEAK_MIN_SAMPLES} rss samples over "
+                                                    f">={LEAK_MIN_SPAN_S:.0f}s (have {len(pts)} over {span:.0f}s)"})
         ok = bool(checks) and all(c["ok"] for c in checks)
         bad = [f"{c['svc']}.{c['name']}={c['value']} (want {c['threshold']})" for c in checks if not c["ok"]]
         detail = "all checks healthy" if ok else ("unhealthy: " + ", ".join(bad[:6]))

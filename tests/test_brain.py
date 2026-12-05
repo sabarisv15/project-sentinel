@@ -794,3 +794,28 @@ def test_compound_bad_deploy_gateway_and_pool_dbproxy_two_incidents(db, clock):
     assert all(a["svc"] != "dbproxy" for a in db.list_actions(gw["id"])), db.list_actions(gw["id"])
     assert any(a["svc"] == "dbproxy" for a in db.list_actions(dbi["id"]))
     assert any(a["svc"] == "gateway" and a["kind"] == "rollback" for a in db.list_actions(gw["id"]))
+
+
+# ------------------------------------------------------------------ leak verification: slope must flatten
+def test_leak_verification_requires_flat_rss_slope(db):
+    from sentinel.agents.verifier import Verifier
+    v = Verifier(db)
+    t0 = time.time() - 100
+
+    def write(ts, rss):
+        for k, val in (("up", 1.0), ("error_rate", 0.0), ("latency_p95_ms", 22.0), ("rss_mb", rss)):
+            db.add_metric("inventory", k, val, ts=ts)
+
+    for i in range(3):  # too few samples right after the action: not verified yet
+        write(t0 + 2 * i, 222 + 3 * i)
+    r = v.check(["inventory"], "inventory", "memory_leak", since=t0 - 1)
+    assert not r["ok"] and "rss_slope_mb_s" in r["detail"], r
+    for i in range(3, 12):  # still climbing ~1.5 MB/s after a cache clear: the fix did not hold
+        write(t0 + 2 * i, 222 + 3 * i)
+    r = v.check(["inventory"], "inventory", "memory_leak", since=t0 - 1)
+    assert not r["ok"] and any(c["name"] == "rss_slope_mb_s" and not c["ok"] for c in r["checks"]), r
+    t1 = t0 + 40  # after a restart: RSS back to baseline and flat
+    for i in range(10):
+        write(t1 + 2 * i, 55 + (0.1 if i % 2 else 0))
+    r = v.check(["inventory"], "inventory", "memory_leak", since=t1 - 1)
+    assert r["ok"], r
