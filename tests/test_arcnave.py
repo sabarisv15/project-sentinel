@@ -113,3 +113,24 @@ def test_insights_rate_limited(tmp_path):
     m = arcnave.Mirror(None, post_fn=lambda a, e: (201, {}))
     a = {"teammate_id": 5, "kind": "insight", "text": "replicas could shrink", "severity": "info", "ts": 1}
     assert len(m.translate_activity(a)) == 1 and m.translate_activity(a) == []
+
+
+def test_resync_requires_admin(monkeypatch, var):
+    c = _client(monkeypatch, var)
+    assert c.post("/api/arcnave/resync").status_code == 401
+
+
+def test_sync_logs_failed_create(monkeypatch, capsys, var):
+    calls = []
+
+    def fake(method, path, body=None, timeout=10.0):
+        calls.append((method, path))
+        if method == "GET":
+            return 200, {"teammates": []}
+        if method == "POST":
+            return 400, {"error": "name: give the teammate a name"}
+        return 200, {}
+    monkeypatch.setattr(arcnave, "_am", fake)
+    res = arcnave.sync_teammates([{"id": 1, "name": "Payments On-call", "scope": {"services": ["payments"]}}])
+    out = capsys.readouterr().out
+    assert res["ok"] and "POST /v1/teammates id=1 -> 400" in out and "sync done" in out
