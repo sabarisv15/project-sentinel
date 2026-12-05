@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from typing import Any
@@ -73,6 +74,16 @@ def incident_signals(title: str, anomalies: list[dict] | None = None) -> set[str
     return out
 
 
+SEED_SLUGS = {"Payments On-call": "payments-oncall", "Edge & Orders Guardian": "edge-orders",
+              "Database Guardian": "db-guardian", "Release Guard": "release-guard",
+              "Cost & Capacity Analyst": "cost-capacity"}
+
+
+def slug_for(name: str) -> str:
+    """Stable human id used by the eval/UI (seeded teammates have fixed slugs)."""
+    return SEED_SLUGS.get(name) or re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-") or "teammate"
+
+
 META_KEYS = ("created_by", "thresholds", "auto_heal", "critical_requires_human", "escalation", "maintenance_window",
              "onboarding_sid")
 _DEFAULT: "Fleet | None" = None
@@ -123,7 +134,7 @@ class Fleet:
 
     def _row(self, r: dict) -> dict:
         n = r["incidents_handled"] or 0
-        return {"id": int(r["id"]), "name": r["name"], "role": r["role"] or "", "color": r["color"] or "#20808D",
+        return {"id": int(r["id"]), "slug": slug_for(r["name"]), "name": r["name"], "role": r["role"] or "", "color": r["color"] or "#20808D",
                 "scope": _loads(r["scope_json"], {"services": [], "signals": []}),
                 "autonomy": r["autonomy"] or "autonomous", "schedule": _loads(r["schedule_json"], []),
                 "instructions": r["instructions"] or "", "status": r["status"], "enabled": bool(r["enabled"]),
@@ -332,7 +343,8 @@ class Fleet:
             if owner and t["id"] == owner["id"]:
                 continue
             tsv = t["scope"].get("services") or []
-            if tsv and set(tsv) & set(services):
+            tsig = set(t["scope"].get("signals") or [])
+            if (tsv and set(tsv) & set(services)) or (not tsv and tsig and tsig & sigs):
                 consults.append(t)
                 self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
                           (incident_id, t["id"], "consult", now))
@@ -348,12 +360,58 @@ class Fleet:
             t = self.get(a["teammate_id"])
             if t is None:
                 continue
-            ref = {"id": t["id"], "name": t["name"], "color": t["color"]}
+            ref = {"id": t["id"], "slug": t["slug"], "name": t["name"], "color": t["color"]}
             if a["role"] == "owner":
                 owner = ref
             else:
                 consults.append(ref)
         return {"owner": owner, "consults": consults}
+
+    def _add_consult(self, incident_id: int, t: dict, why: str) -> None:
+        self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
+                  (incident_id, t["id"], "consult", time.time()))
+        self.db.add_timeline(incident_id, "fleet", "consult", f"consulting {t['name']}",
+                             {"teammate_id": t["id"], "why": why})
+        self.activity_add(t["id"], "consult", f"Consulted on INC-{incident_id}: {why}", "info", incident_id)
+
+    def on_rca(self, incident_id: int, rca: dict) -> dict:
+        """Once the root cause is known: the root-cause service's owner leads (reassign if needed), and a deploy
+        fault (bad_deploy / rollback) brings in the deploy-signal teammates (Release Guard) as consults."""
+        root = rca.get("root_cause_service")
+        fault = str(rca.get("fault") or "")
+        rows = self.db.q("SELECT * FROM incident_assignments WHERE incident_id=?", (incident_id,))
+        if not rows:
+            return self.assignment(incident_id)
+        on_it = {r["teammate_id"]: r["role"] for r in rows}
+        cur = next((r["teammate_id"] for r in rows if r["role"] == "owner"), None)
+        active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
+        if root:
+            best = max(active, key=lambda t: (self._score(t, root, set()) if t["scope"].get("services") else 0,
+                                              -t["id"]), default=None)
+            if best and best["scope"].get("services") and root in best["scope"]["services"] and best["id"] != cur:
+                if cur is not None:
+                    self.db.x("UPDATE incident_assignments SET role='consult' WHERE incident_id=? AND teammate_id=?",
+                              (incident_id, cur))
+                    t = self.get(cur)
+                    if t and t["current_incident_id"] == incident_id:
+                        self.set_status(cur, "on_duty", None)
+                if best["id"] in on_it:
+                    self.db.x("UPDATE incident_assignments SET role='owner' WHERE incident_id=? AND teammate_id=?",
+                              (incident_id, best["id"]))
+                else:
+                    self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
+                              (incident_id, best["id"], "owner", time.time()))
+                    on_it[best["id"]] = "owner"
+                self.db.add_timeline(incident_id, "fleet", "assigned",
+                                     f"assigned to {best['name']} (root cause on {root})", {"teammate_id": best["id"]})
+                self.activity_add(best["id"], "assigned", f"Took over INC-{incident_id}: root cause on {root}",
+                                  "warn", incident_id)
+                self.set_status(best["id"], "investigating", incident_id)
+        if "deploy" in fault or "rollback" in fault or "release" in fault:
+            for t in active:
+                if t["id"] not in on_it and "deploy" in (t["scope"].get("signals") or []):
+                    self._add_consult(incident_id, t, f"deploy fault ({fault}) on {root}")
+        return self.assignment(incident_id)
 
     def waiting(self, incident_id: int, waiting: bool = True) -> None:
         """Policy (#17): a teammate is only waiting_on_you when a CRITICAL action needs a human."""

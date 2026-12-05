@@ -306,6 +306,7 @@ class Engine:
             fields["title"] = (f"{rca['root_cause_service']}: {rca['fault'].replace('_', ' ')}"
                                + (f" (+{n} impacted)" if n else ""))
         self.db.update_incident(b.incident_id, **fields)
+        self._fleet("on_rca", b.incident_id, rca)
         src = rca.get("source")
         self.board.post(b.incident_id, actor or ("investigator" if src in ("llm", "fallback") else str(src)), "rca",
                         f"Root cause: {rca['fault']} on {rca['root_cause_service']} (confidence "
