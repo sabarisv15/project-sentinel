@@ -89,5 +89,8 @@ def test_api_onboarding(tmp_path, monkeypatch):
         assert c.get(f"/api/teammates/onboard/{sid}").json()["done"]
         r = c.post(f"/api/teammates/onboard/{sid}/confirm", headers=h)
         assert r.status_code == 200 and r.json()["teammate"]["name"]
+        tid = r.json()["teammate"]["id"]
+        t = c.get(f"/api/teammates/{tid}").json()  # persisted in the fleet registry, on duty, swept
+        assert t["status"] == "on_duty" and t["name"] == r.json()["teammate"]["name"]
         assert c.post("/api/teammates/onboard/nope/answer", headers=h,
                       json={"question_id": "scope", "answer": "x"}).status_code == 404

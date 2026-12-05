@@ -439,6 +439,11 @@ def teammate_body(s: dict) -> dict:
 
 
 def _registry_create(body: dict, engine_fn: Callable[[], Any] | None) -> dict:
+    # Preferred: the engine's Fleet (sentinel/teammates.py) persists to SQLite, goes On duty and sweeps at once.
+    if engine_fn is not None:
+        fl = getattr(engine_fn(), "fleet", None)
+        if fl is not None and callable(getattr(fl, "create", None)):
+            return fl.create(body)
     try:
         from . import teammates as tm  # type: ignore[attr-defined]
     except ImportError:
