@@ -106,6 +106,9 @@ def apply_fault(fault: str, target: str, t: float, m: dict[str, dict[str, float]
         dep = TOPOLOGY.deps(target)[0] if TOPOLOGY.deps(target) else target
         m[target]["latency_p95_ms"] = 2050
         m[target]["error_rate"] = 0.5
+        if dep in m and dep != target:  # the caller's requests never reach the callee: it goes idle, not unhealthy
+            m[dep]["rps"] = 0.0
+            m[dep]["cpu"] = 0.3
         logs.append((ts, target, "ERROR", f"timeout calling {dep}", {"dep": dep, "error": "ReadTimeout",
                                                                       "code": 504}))
         for s in up_chain:
