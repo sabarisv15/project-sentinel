@@ -18,7 +18,9 @@ llm:
   nothink_temperature: 0.7
   nothink_top_p: 0.8
   nothink_presence_penalty: 1.5
-  max_retries: 10
+  max_retries: 1
+  # one model call: at most 120 s, then cancelled and sent once more (ArcMate's gateway: resilience in sentinel.yaml)
+  timeout_s: 120
 
 sandbox:
   backend: bwrap

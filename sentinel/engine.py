@@ -644,6 +644,11 @@ class Engine:
 
     def propose(self, incident_id: int, kind: str, svc: str, params: dict | None, rationale: str, evidence,
                 proposer: str) -> dict:
+        inc = self.db.get_incident(incident_id)
+        if inc and inc.get("status") in ("resolved", "closed") and str(proposer).startswith("arcmate"):
+            # an agent still working after Sentinel resolved the incident must not act on it any more
+            raise ValueError(f"INC-{incident_id} is already {inc['status']}; no further actions. Write your short "
+                             "report instead.")
         res = self.remediator.propose(incident_id, kind, svc, params, rationale, evidence, proposer)
         b = self.board.get(incident_id)
         if b is not None:

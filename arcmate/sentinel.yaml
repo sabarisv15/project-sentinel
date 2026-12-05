@@ -54,6 +54,10 @@ team:
   isolated_workspaces: false
   sub_max_steps: 8
 
+# model gateway: a model call that takes over 120 s is cancelled and retried once (2 attempts), instead of the
+# harness default of 600 s x 5; Sentinel's own watchdog (SENTINEL_ARCMATE_MODEL_CALL_CAP_S) backs this up
+resilience: {attempt_timeout_s: 120, max_attempts: 2, total_budget_s: 260}
+
 scheduler: {enabled: false, tick_s: 5, utc_offset_min: 330}
 server: {host: 127.0.0.1, port: 47970, token_env: ARCMATE_TOKEN}
 # headless: no human sits at ArcMate; anything that would need ArcMate-side confirmation is denied

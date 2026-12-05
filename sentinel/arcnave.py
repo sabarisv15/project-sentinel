@@ -570,6 +570,27 @@ def _cut(s: str, n: int) -> str:
     return w.rstrip(" ,;:=-") + "…"
 
 
+FEED_SUMMARY_MAX = 80
+
+
+def feed_summary(text: str, max_len: int = FEED_SUMMARY_MAX) -> str:
+    """One short line (<= 80 chars, data.summary) for the Overview feed: what was found, not "INC-2: finding".
+    Keeps the speaker ("Metrics analyst: ...") and the first sentence, cut at a word boundary with "…"."""
+    t = _EPOCH.sub(lambda m: _clock(float(m.group(0))), (text or "").strip())
+    t = re.sub(r"\*\*|__|[`#>]", "", t)
+    t = re.sub(r"(^|\n)\s*(?:\d+[.)]|[-•])\s+", r"\1", t)  # list markers
+    t = re.sub(r"\s+", " ", t).strip()
+    who, rest = (t.split(": ", 1) if re.match(r"^[A-Z][\w &-]{0,30}: ", t) else ("", t))
+    rest = re.sub(r"^(?:\d+[.)]|[-•])\s+", "", rest)
+    rest = re.split(r"(?<=[.!?;])\s", rest, maxsplit=1)[0].rstrip(" .;")
+    out = f"{who}: {rest}" if who else rest
+    if len(out) <= max_len:
+        return out
+    cut = out[:max_len - 1]
+    cut = cut[:cut.rfind(" ")] if " " in cut[max_len // 2:] else cut
+    return cut.rstrip(" ,;:-—(") + "…"
+
+
 def summarise(text: str, max_sentences: int = 3, max_len: int = SUMMARY_MAX) -> tuple[str, bool]:
     """Card text: 1-3 complete sentences (raw key=value helper dumps skipped) plus a 'Key metrics' line.
     Returns (summary, shortened); when shortened the full text belongs in data.full."""
@@ -637,6 +658,8 @@ def to_event(ev: dict) -> dict:
            "data": {k: ev[k] for k in ("step", "incident_title", "severity", "report_url", "report_label", "helpers")
                     if ev.get(k) is not None}}
     ts = float(ev.get("ts") or time.time())  # the ORIGINAL Sentinel event time, not the mirror post time
+    if kind != "approval":
+        out["data"]["summary"] = feed_summary(str(ev.get("summary") or full or title))
     out["data"]["ts"] = round(ts, 3)
     out["data"]["created_at"] = datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds")
     out["created_at"] = out["data"]["created_at"]
