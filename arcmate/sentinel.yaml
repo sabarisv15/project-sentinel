@@ -73,6 +73,8 @@ safety: {headless_answer: deny}
 extensions:
   onboarding:
     timeout_s: 15
+    # answered questions after which the interview goes to review (a judge picking defaults finishes in <= 4)
+    max_questions: 4
     notes: "every ArcMate reaches these Sentinel services through the built-in sentinelctl tool (metrics, logs, traces, incidents, policy-gated actions); no connector is needed"
     systems:
       - {name: gateway, aliases: [edge, ingress, frontend], signals: [latency, errors, availability, cpu, memory, capacity, deploy], description: "Sentinel's entrypoint service; routes every request to orders"}

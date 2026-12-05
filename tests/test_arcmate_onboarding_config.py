@@ -41,4 +41,5 @@ def test_aliases_do_not_collide():
 def test_model_wait_is_bounded_and_no_connector_needed():
     ob = _ob()
     assert 0 < ob["timeout_s"] <= 15
+    assert 0 < ob["max_questions"] <= 4
     assert "sentinelctl" in ob["notes"] and "no connector" in ob["notes"]
