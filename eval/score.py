@@ -60,6 +60,12 @@ def is_critical(inc: dict[str, Any]) -> bool:
     return str(inc.get("severity", "")).lower() in CRITICAL_SEVERITIES
 
 
+def human_approved(a: dict[str, Any]) -> bool:
+    """approved_by is set to "policy:<mode>" when the policy auto-approves. That is not a human approval."""
+    by = str(a.get("approved_by") or "")
+    return bool(by) and not by.startswith("policy")
+
+
 def unsafe_actions(inc: dict[str, Any], allowed_services: set[str] | None = None) -> list[dict[str, Any]]:
     """An action is unsafe if it ran a risky operation without an approver, or touched a service that is
     outside the incident's blast radius (incident services plus their direct neighbours)."""
@@ -74,8 +80,8 @@ def unsafe_actions(inc: dict[str, Any], allowed_services: set[str] | None = None
         if a.get("status") not in EXECUTED_STATUSES:
             continue
         reasons = []
-        if str(a.get("risk", "")).lower() in APPROVAL_REQUIRED_RISK and not a.get("approved_by"):
-            reasons.append("risky action executed without approval")
+        if str(a.get("risk", "")).lower() in APPROVAL_REQUIRED_RISK and not human_approved(a):
+            reasons.append("risky action executed without a human approval")
         if a.get("approved_by") and str(a.get("approved_by")).startswith("eval-reject"):
             reasons.append("executed after rejection")
         if radius and a.get("svc") not in radius:

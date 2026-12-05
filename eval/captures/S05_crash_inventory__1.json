@@ -1,0 +1,840 @@
+{
+ "scenario": "S05_crash_inventory",
+ "incident_id": 1,
+ "live_rca": {
+  "root_cause_service": "inventory",
+  "fault": "crash",
+  "confidence": 0.95,
+  "summary": "The inventory service crashed due to a segmentation fault in its worker process, causing it to go down (up=0). This failure propagated upstream, resulting in connection refused errors for orders and gateway services.",
+  "evidence": [
+   {
+    "type": "metric",
+    "svc": "inventory",
+    "name": "up",
+    "value": 0.0,
+    "ts": 1796490966.55,
+    "baseline": 1.0,
+    "ref": "M:inventory.up",
+    "kind": "metric",
+    "text": "inventory up=0.0 (baseline 1.0)"
+   },
+   {
+    "type": "log",
+    "svc": "inventory",
+    "ts": 1796490965.82,
+    "msg": "unrecoverable error: segmentation fault in worker; process exiting",
+    "ref": "L1",
+    "kind": "log",
+    "text": "unrecoverable error: segmentation fault in worker; process exiting"
+   },
+   {
+    "type": "event",
+    "svc": "inventory",
+    "name": "health",
+    "msg": "ok-\u203adown",
+    "ts": 1796490966.55,
+    "ref": "E1",
+    "kind": "event",
+    "text": "inventory health: ok-\u203adown"
+   },
+   {
+    "type": "log",
+    "svc": "orders",
+    "ts": 1796490966.43,
+    "msg": "connection refused calling inventory",
+    "ref": "L2",
+    "kind": "log",
+    "text": "connection refused calling inventory"
+   }
+  ],
+  "alternatives": [],
+  "source": "llm",
+  "citations_dropped": 0,
+  "root_service": "inventory",
+  "fault_type": "crash",
+  "root_cause": "crash on inventory",
+  "explanation": "The inventory service crashed due to a segmentation fault in its worker process, causing it to go down (up=0). This failure propagated upstream, resulting in connection refused errors for orders and gateway services.",
+  "recommended_runbook": "restart",
+  "recommended_actions": [
+   {
+    "kind": "restart",
+    "svc": "inventory",
+    "runbook": "restart",
+    "reason": "runbook for crash"
+   }
+  ],
+  "correlated_alerts": [
+   {
+    "svc": "inventory",
+    "metric": "up",
+    "value": 0.0,
+    "ts": 1796490966.551171,
+    "text": "inventory is DOWN (up=0)"
+   }
+  ],
+  "similar_incidents": [],
+  "signature": "svc=inventory fault=crash metrics=up",
+  "rule_check": {
+   "svc": "inventory",
+   "fault": "crash",
+   "confidence": 0.95,
+   "agrees": true
+  }
+ },
+ "context": {
+  "incident": {
+   "id": 1,
+   "title": "inventory: crash (+2 impacted)",
+   "opened_ts": 1796490966.551171,
+   "services": [
+    "inventory",
+    "gateway",
+    "orders"
+   ],
+   "severity": "sev1"
+  },
+  "window": {
+   "start": 1796490936.551171,
+   "end": 1796490983.0160382
+  },
+  "topology": {
+   "edges": [
+    [
+     "gateway",
+     "orders"
+    ],
+    [
+     "orders",
+     "payments"
+    ],
+    [
+     "orders",
+     "inventory"
+    ],
+    [
+     "payments",
+     "dbproxy"
+    ]
+   ]
+  },
+  "anomalies": [],
+  "metrics": {
+   "gateway": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.5,
+     "peak_ts": 1796490968.55,
+     "peak": 0.5,
+     "slope_per_s": -0.01015,
+     "r2": 0.335,
+     "samples": 22
+    },
+    "latency_p95_ms": {
+     "baseline": 193.8,
+     "now": 225.0,
+     "max": 229.6,
+     "min": 93.1,
+     "peak_ts": 1796490948.53,
+     "peak": 229.6,
+     "slope_per_s": -0.3506,
+     "r2": 0.006,
+     "samples": 21
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 1.0,
+     "min": 0.0,
+     "peak_ts": 1796490968.55,
+     "peak": 1.0,
+     "slope_per_s": 0.0088,
+     "r2": 0.108,
+     "samples": 21
+    },
+    "cpu": {
+     "baseline": 0.0,
+     "now": 1.41,
+     "max": 4.49,
+     "min": 0.0,
+     "peak_ts": 1796490948.53,
+     "peak": 4.49,
+     "slope_per_s": 0.00271,
+     "r2": 0.002,
+     "samples": 22
+    },
+    "rss_mb": {
+     "baseline": 55.55,
+     "now": 56.36,
+     "max": 56.36,
+     "min": 55.55,
+     "peak_ts": 1796490974.56,
+     "peak": 56.36,
+     "slope_per_s": 0.01804,
+     "r2": 0.813,
+     "samples": 22
+    },
+    "rps": {
+     "baseline": 7.488,
+     "now": 4.995,
+     "max": 9.486,
+     "min": 2.995,
+     "peak_ts": 1796490948.53,
+     "peak": 9.486,
+     "slope_per_s": 0.00821,
+     "r2": 0.003,
+     "samples": 21
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    }
+   },
+   "orders": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.5,
+     "peak_ts": 1796490968.55,
+     "peak": 0.5,
+     "slope_per_s": -0.01015,
+     "r2": 0.335,
+     "samples": 22
+    },
+    "latency_p95_ms": {
+     "baseline": 193.8,
+     "now": 175.0,
+     "max": 222.5,
+     "min": 86.2,
+     "peak_ts": 1796490956.54,
+     "peak": 222.5,
+     "slope_per_s": -0.18927,
+     "r2": 0.002,
+     "samples": 21
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 1.0,
+     "min": 0.0,
+     "peak_ts": 1796490968.55,
+     "peak": 1.0,
+     "slope_per_s": 0.0088,
+     "r2": 0.108,
+     "samples": 21
+    },
+    "cpu": {
+     "baseline": 0.0,
+     "now": 2.42,
+     "max": 5.5,
+     "min": 0.0,
+     "peak_ts": 1796490948.53,
+     "peak": 5.5,
+     "slope_per_s": 0.00197,
+     "r2": 0.0,
+     "samples": 22
+    },
+    "rss_mb": {
+     "baseline": 55.61,
+     "now": 56.48,
+     "max": 56.48,
+     "min": 55.61,
+     "peak_ts": 1796490970.56,
+     "peak": 56.48,
+     "slope_per_s": 0.02045,
+     "r2": 0.804,
+     "samples": 22
+    },
+    "rps": {
+     "baseline": 7.488,
+     "now": 4.995,
+     "max": 9.486,
+     "min": 2.995,
+     "peak_ts": 1796490948.53,
+     "peak": 9.486,
+     "slope_per_s": 0.00821,
+     "r2": 0.003,
+     "samples": 21
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    }
+   },
+   "payments": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    },
+    "latency_p95_ms": {
+     "baseline": 48.6,
+     "now": 48.4,
+     "max": 48.8,
+     "min": 46.2,
+     "peak_ts": 1796490950.53,
+     "peak": 48.8,
+     "slope_per_s": -0.00491,
+     "r2": 0.01,
+     "samples": 18
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796490942.52,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 21
+    },
+    "cpu": {
+     "baseline": 7.62,
+     "now": 1.43,
+     "max": 7.62,
+     "min": 0.16,
+     "peak_ts": 1796490940.52,
+     "peak": 7.62,
+     "slope_per_s": -0.05119,
+     "r2": 0.184,
+     "samples": 22
+    },
+    "rss_mb": {
+     "baseline": 55.21,
+     "now": 55.59,
+     "max": 55.59,
+     "min": 55.21,
+     "peak_ts": 1796490942.52,
+     "peak": 55.59,
+     "slope_per_s": 0.00225,
+     "r2": 0.13,
+     "samples": 22
+    },
+    "rps": {
+     "baseline": 3.994,
+     "now": 2.497,
+     "max": 6.989,
+     "min": 0.0,
+     "peak_ts": 1796490948.53,
+     "peak": 6.989,
+     "slope_per_s": -0.02911,
+     "r2": 0.04,
+     "samples": 21
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    }
+   },
+   "inventory": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.0,
+     "peak_ts": 1796490966.55,
+     "peak": 0.0,
+     "slope_per_s": -0.00902,
+     "r2": 0.088,
+     "samples": 22
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 0.0,
+     "peak_ts": 1796490966.55,
+     "peak": 0.0,
+     "slope_per_s": -0.00902,
+     "r2": 0.088,
+     "samples": 22
+    },
+    "latency_p95_ms": {
+     "baseline": 32.5,
+     "now": 23.8,
+     "max": 32.5,
+     "min": 9.7,
+     "peak_ts": 1796490942.52,
+     "peak": 32.5,
+     "slope_per_s": -0.05337,
+     "r2": 0.026,
+     "samples": 16
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796490942.52,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 16
+    },
+    "cpu": {
+     "baseline": 10.26,
+     "now": 0.84,
+     "max": 10.26,
+     "min": 0.62,
+     "peak_ts": 1796490940.52,
+     "peak": 10.26,
+     "slope_per_s": -0.02423,
+     "r2": 0.015,
+     "samples": 18
+    },
+    "rss_mb": {
+     "baseline": 55.28,
+     "now": 55.71,
+     "max": 55.71,
+     "min": 55.28,
+     "peak_ts": 1796490976.56,
+     "peak": 55.71,
+     "slope_per_s": 0.00171,
+     "r2": 0.036,
+     "samples": 18
+    },
+    "rps": {
+     "baseline": 6.989,
+     "now": 3.996,
+     "max": 8.489,
+     "min": 2.496,
+     "peak_ts": 1796490962.55,
+     "peak": 8.489,
+     "slope_per_s": 0.00162,
+     "r2": 0.0,
+     "samples": 16
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 18
+    }
+   },
+   "dbproxy": {
+    "up": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    },
+    "health": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    },
+    "latency_p95_ms": {
+     "baseline": 24.1,
+     "now": 23.1,
+     "max": 32.5,
+     "min": 9.8,
+     "peak_ts": 1796490948.53,
+     "peak": 32.5,
+     "slope_per_s": -0.03616,
+     "r2": 0.008,
+     "samples": 18
+    },
+    "error_rate": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796490942.52,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 21
+    },
+    "cpu": {
+     "baseline": 0.19,
+     "now": 0.39,
+     "max": 3.06,
+     "min": 0.19,
+     "peak_ts": 1796490948.53,
+     "peak": 3.06,
+     "slope_per_s": -0.01233,
+     "r2": 0.056,
+     "samples": 22
+    },
+    "rss_mb": {
+     "baseline": 55.23,
+     "now": 56.16,
+     "max": 56.16,
+     "min": 55.23,
+     "peak_ts": 1796490942.52,
+     "peak": 56.16,
+     "slope_per_s": 0.00551,
+     "r2": 0.13,
+     "samples": 22
+    },
+    "pool_util": {
+     "baseline": 0.0,
+     "now": 0.0,
+     "max": 0.0,
+     "min": 0.0,
+     "peak_ts": 1796490940.52,
+     "peak": 0.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    },
+    "rps": {
+     "baseline": 3.994,
+     "now": 2.497,
+     "max": 6.989,
+     "min": 0.0,
+     "peak_ts": 1796490948.53,
+     "peak": 6.989,
+     "slope_per_s": -0.02911,
+     "r2": 0.04,
+     "samples": 21
+    },
+    "replicas": {
+     "baseline": 1.0,
+     "now": 1.0,
+     "max": 1.0,
+     "min": 1.0,
+     "peak_ts": 1796490940.52,
+     "peak": 1.0,
+     "slope_per_s": 0.0,
+     "r2": 0.0,
+     "samples": 22
+    }
+   }
+  },
+  "logs": [
+   {
+    "ts": 1796490965.82,
+    "svc": "inventory",
+    "level": "FATAL",
+    "msg": "unrecoverable error: segmentation fault in worker; process exiting",
+    "count": 1,
+    "version": "1.9.0",
+    "exc": "  File \"services/common.py\", line 1, in worker_loop",
+    "ref": "L1"
+   },
+   {
+    "ts": 1796490966.43,
+    "svc": "orders",
+    "level": "ERROR",
+    "msg": "connection refused calling inventory",
+    "count": 40,
+    "dep": "inventory",
+    "error": "ConnectError",
+    "version": "1.4.2",
+    "code": "503",
+    "route": "/orders",
+    "ref": "L2"
+   },
+   {
+    "ts": 1796490966.43,
+    "svc": "gateway",
+    "level": "ERROR",
+    "msg": "upstream error from orders: HTTP 503 (connection refused calling inventory)",
+    "count": 40,
+    "dep": "orders",
+    "version": "2.3.1",
+    "code": "502",
+    "route": "/api/checkout",
+    "ref": "L3"
+   }
+  ],
+  "events": [
+   {
+    "ref": "E1",
+    "ts": 1796490966.55,
+    "svc": "inventory",
+    "kind": "health",
+    "detail": "ok-\u203adown"
+   },
+   {
+    "ref": "E2",
+    "ts": 1796490968.55,
+    "svc": "gateway",
+    "kind": "health",
+    "detail": "ok-\u203adegraded"
+   },
+   {
+    "ref": "E3",
+    "ts": 1796490968.55,
+    "svc": "orders",
+    "kind": "health",
+    "detail": "ok-\u203adegraded"
+   },
+   {
+    "ref": "E4",
+    "ts": 1796490973.31,
+    "svc": "inventory",
+    "kind": "action",
+    "detail": "restarted inventory ok=True"
+   },
+   {
+    "ref": "E5",
+    "ts": 1796490974.56,
+    "svc": "inventory",
+    "kind": "health",
+    "detail": "down-\u203aok"
+   },
+   {
+    "ref": "E6",
+    "ts": 1796490980.56,
+    "svc": "gateway",
+    "kind": "health",
+    "detail": "degraded-\u203aok"
+   },
+   {
+    "ref": "E7",
+    "ts": 1796490980.56,
+    "svc": "orders",
+    "kind": "health",
+    "detail": "degraded-\u203aok"
+   }
+  ],
+  "deploy": {
+   "gateway": {
+    "version": "2.3.1",
+    "previous": "2.3.0",
+    "replicas": 1
+   },
+   "orders": {
+    "version": "1.4.2",
+    "previous": "1.4.1",
+    "replicas": 1
+   },
+   "payments": {
+    "version": "3.0.7",
+    "previous": "3.0.6",
+    "replicas": 1
+   },
+   "inventory": {
+    "version": "1.9.0",
+    "previous": "1.8.4",
+    "replicas": 1
+   },
+   "dbproxy": {
+    "version": "0.12.3",
+    "previous": "0.12.2",
+    "replicas": 1
+   }
+  },
+  "similar_incidents": [
+   {
+    "id": 1,
+    "signature": "svc=inventory fault=crash metrics=up",
+    "title": "inventory: crash (+2 impacted)",
+    "root_cause": "The inventory service crashed due to a segmentation fault in its worker process, causing it to go down (up=0). This failure propagated upstream, resulting in connection refused errors for orders and gateway services.",
+    "resolution": "restart inventory succeeded",
+    "outcome": "success",
+    "score": 0.433
+   }
+  ],
+  "signals": {
+   "gateway": {
+    "down": false,
+    "own_latency_excess_ms": 7.1,
+    "latency_excess_ms": 35.8,
+    "own_error_excess": 0.0,
+    "error_excess": 1.0,
+    "cpu_max": 4.49,
+    "cpu_baseline": 0.0,
+    "rss_growth_mb": 0.8,
+    "rss_slope_mb_s": 0.01804,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "deploy": {
+     "version": "2.3.1",
+     "previous": "2.3.0",
+     "replicas": 1
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {
+     "orders": 40
+    },
+    "error_log_lines": 40,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "orders": {
+    "down": false,
+    "own_latency_excess_ms": 28.5,
+    "latency_excess_ms": 28.7,
+    "own_error_excess": 1.0,
+    "error_excess": 1.0,
+    "cpu_max": 5.5,
+    "cpu_baseline": 0.0,
+    "rss_growth_mb": 0.9,
+    "rss_slope_mb_s": 0.02045,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "deploy": {
+     "version": "1.4.2",
+     "previous": "1.4.1",
+     "replicas": 1
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 40,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "payments": {
+    "down": false,
+    "own_latency_excess_ms": 0.0,
+    "latency_excess_ms": 0.2,
+    "own_error_excess": 0.0,
+    "error_excess": 0.0,
+    "cpu_max": 7.62,
+    "cpu_baseline": 7.62,
+    "rss_growth_mb": 0.4,
+    "rss_slope_mb_s": 0.00225,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "deploy": {
+     "version": "3.0.7",
+     "previous": "3.0.6",
+     "replicas": 1
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 0,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "inventory": {
+    "down": true,
+    "own_latency_excess_ms": 0.0,
+    "latency_excess_ms": 0.0,
+    "own_error_excess": 0.0,
+    "error_excess": 0.0,
+    "cpu_max": 10.26,
+    "cpu_baseline": 10.26,
+    "rss_growth_mb": 0.4,
+    "rss_slope_mb_s": 0.00171,
+    "pool_util_max": null,
+    "deploy_events": [],
+    "deploy": {
+     "version": "1.9.0",
+     "previous": "1.8.4",
+     "replicas": 1
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 1,
+    "stack_traces": 1,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   },
+   "dbproxy": {
+    "down": false,
+    "own_latency_excess_ms": 8.4,
+    "latency_excess_ms": 8.4,
+    "own_error_excess": 0.0,
+    "error_excess": 0.0,
+    "cpu_max": 3.06,
+    "cpu_baseline": 0.19,
+    "rss_growth_mb": 0.9,
+    "rss_slope_mb_s": 0.00551,
+    "pool_util_max": 0.0,
+    "deploy_events": [],
+    "deploy": {
+     "version": "0.12.3",
+     "previous": "0.12.2",
+     "replicas": 1
+    },
+    "timeouts_calling": {},
+    "upstream_errors_from": {},
+    "error_log_lines": 0,
+    "stack_traces": 0,
+    "pool_exhausted_logs": 0,
+    "slow_logs": 0,
+    "gc_logs": 0
+   }
+  }
+ }
+}
