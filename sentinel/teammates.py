@@ -5,6 +5,8 @@ incident_assignments). All public methods are thread-safe via BrainDB's lock.
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 from typing import Any
 
@@ -14,7 +16,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS teammates(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, role TEXT, color TEXT,
   scope_json TEXT, autonomy TEXT, schedule_json TEXT, instructions TEXT, status TEXT, created_ts REAL,
   enabled INTEGER, current_incident_id INTEGER, incidents_handled INTEGER DEFAULT 0, auto_resolved INTEGER DEFAULT 0,
-  mttr_total_s REAL DEFAULT 0, successes INTEGER DEFAULT 0, spend_usd REAL DEFAULT 0, last_sweep_ts REAL DEFAULT 0);
+  mttr_total_s REAL DEFAULT 0, successes INTEGER DEFAULT 0, spend_usd REAL DEFAULT 0, last_sweep_ts REAL DEFAULT 0,
+  meta_json TEXT);
 CREATE TABLE IF NOT EXISTS teammate_activity(id INTEGER PRIMARY KEY AUTOINCREMENT, teammate_id INTEGER, ts REAL,
   kind TEXT, text TEXT, severity TEXT, incident_id INTEGER, data_json TEXT);
 CREATE INDEX IF NOT EXISTS ix_tm_act ON teammate_activity(teammate_id, ts);
@@ -70,15 +73,45 @@ def incident_signals(title: str, anomalies: list[dict] | None = None) -> set[str
     return out
 
 
+META_KEYS = ("created_by", "thresholds", "auto_heal", "critical_requires_human", "escalation", "maintenance_window",
+             "onboarding_sid")
+_DEFAULT: "Fleet | None" = None
+
+
+def get_registry() -> "Fleet":
+    """The process-wide fleet (the engine's, once it has started). Used by sentinel/onboarding.py."""
+    global _DEFAULT
+    if _DEFAULT is None:
+        from .brain_db import BrainDB
+        _DEFAULT = Fleet(BrainDB())
+    return _DEFAULT
+
+
+def create_teammate(body: dict) -> dict:
+    """Module-level create used by the onboarding adapter: persists to SQLite and runs the first sweep."""
+    return get_registry().create(body)
+
+
+def _arcmate_enabled() -> bool:
+    return os.environ.get("SENTINEL_TEAMMATE_ARCMATE", "1") != "0"
+
+
 class Fleet:
-    def __init__(self, db, bus=None, ask_fn=None):
+    def __init__(self, db, bus=None, ask_fn=None, consult_fn=None, register: bool = False):
+        global _DEFAULT
         self.db = db
         self.bus = bus
         self.ask_fn = ask_fn
+        self.consult_fn = consult_fn  # (question, session_id) -> answer dict | None; default: ArcMate session
         with db._lock:
             db._conn.executescript(SCHEMA)
+            cols = {r[1] for r in db._conn.execute("PRAGMA table_info(teammates)")}
+            if "meta_json" not in cols:
+                db._conn.execute("ALTER TABLE teammates ADD COLUMN meta_json TEXT")
             db._conn.commit()
         self.seed()
+        if register:
+            _DEFAULT = self
 
     # ------------------------------------------------------------------ helpers
     def _publish(self, kind: str, data: dict) -> None:
@@ -98,7 +131,8 @@ class Fleet:
                 "stats": {"incidents_handled": n, "auto_resolved": r["auto_resolved"] or 0,
                           "mttr_s": round(r["mttr_total_s"] / n, 1) if n else None,
                           "success_rate": round((r["successes"] or 0) / n, 3) if n else None,
-                          "spend_usd": round(r["spend_usd"] or 0.0, 4)}}
+                          "spend_usd": round(r["spend_usd"] or 0.0, 4)},
+                "meta": _loads(r.get("meta_json"), {})}
 
     def seed(self) -> None:
         if self.db.q("SELECT COUNT(*) n FROM teammates")[0]["n"]:
@@ -141,6 +175,9 @@ class Fleet:
                                 "every_s": max(10, int(j.get("every_s") or 300))} for j in sch]
         if "enabled" in body:
             out["enabled"] = bool(body["enabled"])
+        meta = {k: body[k] for k in META_KEYS if k in body}
+        if meta:
+            out["meta"] = meta
         return out
 
     # ------------------------------------------------------------------ CRUD
@@ -155,11 +192,11 @@ class Fleet:
         v = self.validate(body)
         now = time.time()
         tid = self.db.x("INSERT INTO teammates(name, role, color, scope_json, autonomy, schedule_json, instructions,"
-                        " status, created_ts, enabled, last_sweep_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        " status, created_ts, enabled, last_sweep_ts, meta_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                         (v["name"], v.get("role", ""), v.get("color") or "#20808D",
                          json.dumps(v.get("scope", {"services": [], "signals": []})), v.get("autonomy", "autonomous"),
                          json.dumps(v.get("schedule", DEFAULT_SCHEDULE)), v.get("instructions", ""), "on_duty", now,
-                         1, now if sweep else 0))
+                         1, now if sweep else 0, json.dumps(v.get("meta", {}), default=str)))
         self.activity_add(tid, "status", "On duty", "info")
         if sweep:
             self.sweep(tid, now)
@@ -173,8 +210,8 @@ class Fleet:
         v = self.validate(body, partial=True)
         cols, args = [], []
         for k, val in v.items():
-            if k in ("scope", "schedule"):
-                k, val = k + "_json", json.dumps(val)
+            if k in ("scope", "schedule", "meta"):
+                k, val = k + "_json", json.dumps(val, default=str)
             elif k == "enabled":
                 val = 1 if val else 0
             cols.append(f"{k}=?")
@@ -319,6 +356,10 @@ class Fleet:
         return {"owner": owner, "consults": consults}
 
     def waiting(self, incident_id: int, waiting: bool = True) -> None:
+        """Policy (#17): a teammate is only waiting_on_you when a CRITICAL action needs a human."""
+        if waiting and not any(a.get("risk") == "critical" for a in self.db.list_actions(incident_id)
+                               if a.get("status") in ("pending_approval", "pending")):
+            return
         for a in self.db.q("SELECT * FROM incident_assignments WHERE incident_id=? AND role='owner'", (incident_id,)):
             self.set_status(a["teammate_id"], "waiting_on_you" if waiting else "investigating", incident_id,
                             f"Waiting on your approval for INC-{incident_id}" if waiting else None)
@@ -351,6 +392,66 @@ class Fleet:
             if t and t["status"] != "paused" and t["current_incident_id"] in (incident_id, None):
                 self.set_status(tid, "on_duty", None)
 
+    def brief(self, tid: int) -> str:
+        """Session brief for the teammate's own ArcMate session (tm-<id>): role, scope, autonomy, instructions."""
+        t = self.get(tid)
+        if t is None:
+            return ""
+        svcs = ", ".join(t["scope"].get("services") or []) or "all services"
+        sigs = ", ".join(t["scope"].get("signals") or []) or "all signals"
+        auto = ("act autonomously within policy; wait for a human only on critical actions"
+                if t["autonomy"] == "autonomous" else "recommend only; never execute actions yourself")
+        return (f"You are {t['name']}, a Sentinel ArcMate teammate. Role: {t['role']}. Scope: services [{svcs}], "
+                f"signals [{sigs}]. Autonomy: {auto}. Session {self.session_id(tid)} is yours: keep memory of your "
+                f"scope across incidents. Instructions: {t['instructions'] or 'none'}")
+
+    def consult(self, incident_id: int, title: str = "", arcmate: bool = True) -> list[dict]:
+        """Send the incident to each consulted teammate's own session; replies land in the incident timeline.
+        ArcMate replies arrive asynchronously; without ArcMate a builtin scoped check answers (labelled)."""
+        asg = self.assignment(incident_id)
+        owner = (asg.get("owner") or {}).get("name", "the owner")
+        out = []
+        for c in asg.get("consults") or []:
+            q = (f"{self.brief(c['id'])}\n\nConsult request: INC-{incident_id} \"{title}\" is owned by {owner}. "
+                 f"From your scope only, what do you see and what should {owner} know? Reply in 2-3 sentences.")
+            if arcmate and _arcmate_enabled():
+                th = threading.Thread(target=self._consult_one, args=(incident_id, c, q), daemon=True,
+                                      name=f"consult-{incident_id}-{c['id']}")
+                th.start()
+                out.append({"teammate_id": c["id"], "async": True, "thread": th})
+            else:
+                out.append({"teammate_id": c["id"], "async": False, **self._consult_builtin(incident_id, c)})
+        return out
+
+    def _consult_one(self, incident_id: int, c: dict, q: str) -> None:
+        ans = None
+        try:
+            if self.consult_fn is not None:
+                ans = self.consult_fn(q, self.session_id(c["id"]))
+            else:
+                from .agents import arcmate_backend  # type: ignore
+                ans = arcmate_backend.ask(q, session_hint=self.session_id(c["id"]), timeout_s=90)
+        except Exception:
+            ans = None
+        if not ans or not ans.get("answer"):
+            self._consult_builtin(incident_id, c)
+            return
+        text = str(ans["answer"])[:1500]
+        self.db.add_timeline(incident_id, f"teammate:{c['name']}", "consult_reply", f"{c['name']}: {text}",
+                             {"teammate_id": c["id"], "session": self.session_id(c["id"]),
+                              "source": ans.get("source", "arcmate")})
+        self.activity_add(c["id"], "reply", text, "info", incident_id, {"source": ans.get("source", "arcmate")})
+
+    def _consult_builtin(self, incident_id: int, c: dict) -> dict:
+        t = self.get(c["id"]) or {}
+        findings = self._check(t) if t else []
+        text = ("; ".join(f["text"] for f in findings[:4]) or "nothing abnormal in my scope") + \
+            " (builtin check, ArcMate unavailable)"
+        self.db.add_timeline(incident_id, f"teammate:{c['name']}", "consult_reply", f"{c['name']}: {text}",
+                             {"teammate_id": c["id"], "source": "builtin"})
+        self.activity_add(c["id"], "reply", text, "info", incident_id, {"source": "builtin"})
+        return {"text": text}
+
     # ------------------------------------------------------------------ proactive loop
     def sweep(self, tid: int, now: float | None = None) -> list[dict]:
         """Cheap baseline sweep over the teammate's services -> insight activity records."""
@@ -359,8 +460,25 @@ class Fleet:
             return []
         now = now or time.time()
         svcs = t["scope"].get("services") or list(TOPOLOGY.nodes)
-        sigs = set(t["scope"].get("signals") or [])
         latest = self.db.latest_metrics(window_s=60)
+        findings = self._check(t, now, latest)
+        for f in findings:
+            self.activity_add(tid, "insight", f["text"], f["severity"], None, f | {"source": "builtin-sweep"})
+        checked = [s for s in svcs if s in latest]
+        summary = (f"Baseline sweep: {len(checked)}/{len(svcs)} services reporting, "
+                   + (f"{len(findings)} finding(s)" if findings else "all within SLO"))
+        self.activity_add(tid, "sweep", summary, "warn" if findings else "info", None,
+                          {"services": svcs, "findings": len(findings), "source": "builtin-sweep"})
+        self.db.x("UPDATE teammates SET last_sweep_ts=?, spend_usd=spend_usd+? WHERE id=?",
+                  (now, SWEEP_COST_USD, tid))
+        return findings
+
+    def _check(self, t: dict, now: float | None = None, latest: dict | None = None) -> list[dict]:
+        """Deterministic scoped health check (no writes)."""
+        now = now or time.time()
+        svcs = t["scope"].get("services") or list(TOPOLOGY.nodes)
+        sigs = set(t["scope"].get("signals") or [])
+        latest = latest if latest is not None else self.db.latest_metrics(window_s=60)
         findings: list[dict] = []
 
         def add(svc, sev, text, **data):
@@ -390,15 +508,6 @@ class Fleet:
                 if cpu is not None and cpu < 5 and (m.get("replicas") or 1) > 1:
                     add(s, "info", f"{s} is idle at {cpu:.1f}% CPU with spare replicas - consider scaling down",
                         cpu=cpu)
-        for f in findings:
-            self.activity_add(tid, "insight", f["text"], f["severity"], None, f | {"source": "builtin-sweep"})
-        checked = [s for s in svcs if s in latest]
-        summary = (f"Baseline sweep: {len(checked)}/{len(svcs)} services reporting, "
-                   + (f"{len(findings)} finding(s)" if findings else "all within SLO"))
-        self.activity_add(tid, "sweep", summary, "warn" if findings else "info", None,
-                          {"services": svcs, "findings": len(findings), "source": "builtin-sweep"})
-        self.db.x("UPDATE teammates SET last_sweep_ts=?, spend_usd=spend_usd+? WHERE id=?",
-                  (now, SWEEP_COST_USD, tid))
         return findings
 
     def tick(self, now: float | None = None) -> int:
@@ -425,8 +534,8 @@ class Fleet:
             return None
         svcs = ", ".join(t["scope"].get("services") or []) or "all services"
         sigs = ", ".join(t["scope"].get("signals") or []) or "all signals"
-        return (f"You are {t['name']} ({t['role']}). Your scope: services [{svcs}], signals [{sigs}]. "
-                f"Answer only about your scope. {t['instructions']}\nQuestion: {text}")
+        return (f"{self.brief(tid)}\nAnswer only about your scope (services [{svcs}], signals [{sigs}]).\n"
+                f"Question: {text}")
 
     def message(self, tid: int, text: str) -> dict | None:
         q = self.scoped_question(tid, text)
