@@ -76,6 +76,7 @@ class Engine:
         self.verify_n = int(vp.get("healthy_samples", 3))
         self.max_attempts = int(vp.get("max_attempts", 3))
         self.approval_timeout = float(self.policy.get("approval", {}).get("timeout_s", 900))
+        self.recovered_quiet_s = float(os.environ.get("SENTINEL_AWAIT_RECOVERED_S", "60"))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.last_tick: float | None = None
@@ -252,11 +253,13 @@ class Engine:
             return
         if b.phase in ("remediating", "awaiting_approval", "escalated"):
             if self._follow_actions(b, now):
+                if b.phase == "awaiting_approval" and not b.busy:
+                    self._awaiting_step(b)
                 return
         if b.phase == "remediating":
             return self._next_option(b)
         if b.phase == "awaiting_approval":
-            return
+            return self._awaiting_step(b)
         if b.phase == "verifying":
             return self._verify_step(b, now)
         if b.phase == "escalated":
@@ -406,6 +409,21 @@ class Engine:
                                                             f"{a['svc']} (risk {a['risk']}): {why}", "safeguards")
                 return True
         return False
+
+    def _awaiting_step(self, b: IncidentBoard) -> None:
+        """Never sit in awaiting_approval forever: close it once health is restored, or escalate if nothing is pending."""
+        acts = self.db.list_actions(b.incident_id)
+        pending = [a for a in acts if a["status"] in ("pending_approval", "proposed")]
+        if self._all_recovered(b, quiet_s=self.recovered_quiet_s):
+            for a in pending:
+                self.db.update_action(a["id"], status="blocked", result={
+                    "ok": False, "detail": "not needed: health restored without it"})
+            return self._resolve(b, "health restored while awaiting approval; pending actions withdrawn"
+                                 if pending else "health restored after the pending actions expired or were rejected",
+                                 outcome="self-recovered")
+        if not pending:
+            self._set_phase(b, "escalated", "No approved action (expired or rejected) - escalated to on-call "
+                                            "with the RCA and evidence", "remediator")
 
     def _next_option(self, b: IncidentBoard) -> None:
         attempts = len([t for t in b.tried if t.get("outcome") in ("succeeded", "failed")])
