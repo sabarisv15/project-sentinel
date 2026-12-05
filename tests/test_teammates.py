@@ -226,6 +226,45 @@ def test_api_onboarding_confirm_persists(tmp_path, monkeypatch):
         d = c.get(f"/api/teammates/{t['id']}").json()
         assert d["name"] == t["name"] and any(a["kind"] == "sweep" for a in d["activity"])
         assert len(c.get("/api/teammates").json()) == 6
+
+
+def test_signal_only_teammate_consulted_on_matching_signal(fleet):
+    db = fleet.db
+    iid = db.create_incident("gateway: bad deploy", "sev1", ["gateway"], 89)
+    asg = fleet.route(iid, ["gateway"], "gateway: bad deploy")
+    assert asg["owner"]["name"] == "Edge & Orders Guardian"
+    assert [c["name"] for c in asg["consults"]] == ["Release Guard"]
+    iid2 = db.create_incident("payments: down", "sev1", ["payments"], 90)
+    assert fleet.route(iid2, ["payments"], "payments: down")["consults"] == []
+
+
+def test_ask_locks_are_per_session():
+    from sentinel.agents import arcmate_backend as ab
+    a, b = ab._session_lock("tm-4"), ab._session_lock("sentinel-ops-chat")
+    assert a is not b and a is ab._session_lock("tm-4")
+    with a:
+        assert b.acquire(timeout=0.1)
+        b.release()
+
+
+def test_add_consults_after_scope_or_rca_grows(fleet):
+    db = fleet.db
+    iid = db.create_incident("gateway: down", "sev1", ["gateway"], 89)
+    assert fleet.route(iid, ["gateway"], "gateway: down")["consults"] == []
+    seen = []
+    fleet.consult_fn = lambda q, sid: seen.append(sid) or {"answer": "deploy 2.3.2 is new", "source": "arcmate"}
+    for r in fleet.add_consults(iid, ["gateway"], "gateway: bad deploy", [{"metric": "bad_deploy"}]):
+        r["thread"].join(5)
+    assert seen == ["tm-4"]
+    assert fleet.add_consults(iid, ["gateway"], "gateway: bad deploy") == []  # idempotent
+    for r in fleet.add_consults(iid, ["gateway", "dbproxy"], "gateway: bad deploy"):
+        r["thread"].join(5)
+    assert seen == ["tm-4", "tm-3"]
+    names = [c["name"] for c in fleet.assignment(iid)["consults"]]
+    assert names == ["Release Guard", "Database Guardian"]
+    assert len([t for t in db.timeline(iid) if t["kind"] == "consult_reply"]) == 2
+
+
 def test_bad_deploy_root_owner_leads_release_guard_consulted(fleet):
     db = fleet.db
     # symptoms first show on gateway; RCA finds a bad deploy on payments
@@ -234,6 +273,10 @@ def test_bad_deploy_root_owner_leads_release_guard_consulted(fleet):
     a = fleet.on_rca(iid, {"root_cause_service": "payments", "fault": "bad_deploy"})
     assert a["owner"]["slug"] == "payments-oncall"
     assert {"edge-orders", "release-guard"} <= {c["slug"] for c in a["consults"]}
+    # Release Guard was actually consulted (builtin reply here), not just listed
+    assert any(t["kind"] == "consult_reply" and t["text"].startswith("Release Guard") for t in db.timeline(iid))
+    assert len(fleet.on_rca(iid, {"root_cause_service": "payments", "fault": "bad_deploy"})["consults"]) == \
+        len(a["consults"])  # idempotent
     assert by_name(fleet, "Edge & Orders Guardian")["status"] == "on_duty"
     assert by_name(fleet, "Payments On-call")["status"] == "investigating"
 
