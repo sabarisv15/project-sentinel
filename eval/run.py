@@ -48,7 +48,10 @@ class System:
         self.api = api.rstrip("/")
         self.chaos = chaos.rstrip("/")
         self.gateway = gateway.rstrip("/")
-        self.c = httpx.Client(timeout=timeout)
+        # Mutating API endpoints need X-Sentinel-Token when SENTINEL_ADMIN_TOKEN is set.
+        tok = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
+        self.c = httpx.Client(timeout=timeout,
+                              headers={"X-Sentinel-Token": tok} if tok else None)
 
     # --- reads
     def overview(self) -> dict[str, Any]:
