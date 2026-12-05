@@ -250,6 +250,10 @@ def _arcmate_env() -> dict:
     port = urllib.parse.urlsplit(ARCMATE_URL).port
     if port:
         env.setdefault("ARCMATE_PORT", str(port))
+    if b and "ARCMATE_WEB_DIR" not in env:  # ArcNave web app (apps/web) shipped next to the binary
+        web = Path(b).resolve().parent / "apps" / "web"
+        if web.is_dir():
+            env["ARCMATE_WEB_DIR"] = str(web)
     # ArcMate never needs Sentinel's admin token or the executor's credentials; keep them out of its process tree
     for k in ("SENTINEL_ADMIN_TOKEN", "SENTINEL_API_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_ACCESS_TOKEN"):
         env.pop(k, None)
@@ -690,6 +694,13 @@ def serve() -> None:
         log("gateway already running elsewhere")
     if os.environ.get("SENTINEL_ARCMATE_SELFTEST", "1") != "0":
         threading.Thread(target=selftest, name="arcmate-selftest", daemon=True).start()
+    try:  # ArcNave: mirror the Sentinel fleet 1:1 into ArcMate teammates (same tm-<id> sessions)
+        from .. import arcnave
+        if arcnave.enabled():
+            threading.Thread(target=arcnave.sync_loop, args=(lambda p: _api("GET", p, timeout=10),),
+                             name="arcnave-sync", daemon=True).start()
+    except Exception as e:
+        log(f"arcnave sync not started: {e}", error=True)
     while True:
         if not healthy():
             start_arcmate()

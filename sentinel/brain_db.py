@@ -44,6 +44,7 @@ def _loads(s: Any, default: Any) -> Any:
 
 class BrainDB:
     def __init__(self, path: str | None = None):
+        self.timeline_hooks: list = []
         self.path = path or default_path()
         if self.path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
@@ -227,8 +228,14 @@ class BrainDB:
         ts = ts or time.time()
         self.x("INSERT INTO timeline VALUES(?,?,?,?,?,?)",
                (incident_id, ts, actor, kind, text, json.dumps(evidence, default=str) if evidence is not None else None))
-        return {"incident_id": incident_id, "ts": ts, "actor": actor, "kind": kind, "text": text,
-                "evidence": evidence}
+        entry = {"incident_id": incident_id, "ts": ts, "actor": actor, "kind": kind, "text": text,
+                 "evidence": evidence}
+        for h in list(getattr(self, "timeline_hooks", ())):  # ArcNave chat mirror; must never break the engine
+            try:
+                h(entry)
+            except Exception:
+                pass
+        return entry
 
     def timeline(self, incident_id: int) -> list[dict]:
         rows = self.q("SELECT * FROM timeline WHERE incident_id=? ORDER BY ts, rowid", (incident_id,))
