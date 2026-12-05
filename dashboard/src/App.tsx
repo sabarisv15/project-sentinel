@@ -5,6 +5,7 @@ import { IncidentDetail } from "./components/IncidentDetail";
 import { IncidentList, sortIncidents } from "./components/IncidentList";
 import { KnowledgeBase } from "./components/KnowledgeBase";
 import { useHashRoute } from "./lib/hooks";
+import { NewArcMatePage } from "./pages/NewArcMate";
 import { OverviewPage } from "./pages/Overview";
 import { AppProvider, useApp } from "./state";
 
@@ -48,7 +49,8 @@ function Routes() {
       <a href="#main" className="sr-only">Skip to content</a>
       <Header page={page} />
       <main id="main">
-        {page === "incidents" ? <IncidentsPage id={arg} />
+        {page === "teammates" && arg === "new" ? <NewArcMatePage />
+          : page === "incidents" ? <IncidentsPage id={arg} />
           : page === "kb" ? <KnowledgeBase />
           : page === "ask" ? <AskSentinel />
           : page === "chaos" ? <ChaosPage />
