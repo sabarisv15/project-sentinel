@@ -56,6 +56,14 @@ _lock = threading.Lock()
 _proc: subprocess.Popen | None = None
 _gw: ThreadingHTTPServer | None = None
 _chat_lock = threading.Lock()
+_session_locks: dict[str, threading.Lock] = {}
+
+
+def _session_lock(sid: str) -> threading.Lock:
+    """One lock per ArcMate session: a teammate consult waiting ~90s on tm-4 must not block ops chat or other
+    teammates' consults (a single global lock serialised them all)."""
+    with _chat_lock:
+        return _session_locks.setdefault(sid, threading.Lock())
 CHAT_SESSION = "sentinel-ops-chat"
 
 
@@ -594,7 +602,7 @@ def ask(question: str, session_hint: str | None = None, timeout_s: float = 60.0)
             return None
         sid = session_hint or CHAT_SESSION
         _am("POST", "/v1/sessions", {"id": sid, "model": MODEL})
-        with _chat_lock:
+        with _session_lock(sid):
             if any(str(a.get("status") or "") in BUSY for a in _agents(sid)):
                 _am("POST", f"/v1/sessions/{sid}/interrupt", {"agent": "/root", "close": False})
             text = ("Ops chat question from the Sentinel dashboard. Use the `sentinel-oncall` skill's sentinelctl commands "

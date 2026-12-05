@@ -76,6 +76,7 @@ def incident_signals(title: str, anomalies: list[dict] | None = None) -> set[str
 META_KEYS = ("created_by", "thresholds", "auto_heal", "critical_requires_human", "escalation", "maintenance_window",
              "onboarding_sid")
 _DEFAULT: "Fleet | None" = None
+_CONSULT_LOCK = threading.Lock()
 
 
 def get_registry() -> "Fleet":
@@ -319,7 +320,6 @@ class Fleet:
             if s > best:
                 owner, best = t, s
         now = time.time()
-        consults = []
         if owner:
             self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
                       (incident_id, owner["id"], "owner", now))
@@ -328,11 +328,21 @@ class Fleet:
             self.activity_add(owner["id"], "assigned", f"Assigned INC-{incident_id}: {title}", "warn", incident_id)
             self.db.x("UPDATE teammates SET spend_usd=spend_usd+? WHERE id=?", (INCIDENT_COST_USD, owner["id"]))
             self.set_status(owner["id"], "investigating", incident_id)
+        self._add_consult_rows(incident_id, active, services, sigs, title, owner, now)
+        return self.assignment(incident_id)
+
+    def _add_consult_rows(self, incident_id: int, active: list[dict], services: list[str], sigs: set[str],
+                          title: str, owner: dict | None, now: float, skip: set[int] | None = None) -> list[dict]:
+        consults = []
         for t in active:
-            if owner and t["id"] == owner["id"]:
+            if (owner and t["id"] == owner["id"]) or (skip and t["id"] in skip):
                 continue
             tsv = t["scope"].get("services") or []
-            if tsv and set(tsv) & set(services):
+            tsig = set(t["scope"].get("signals") or [])
+            # service-scoped teammates whose services are touched, plus signal-only teammates (Release Guard on a
+            # deploy, Cost & Capacity on capacity) whose signals match: a single-service bad deploy still gets a
+            # second opinion from Release Guard
+            if (tsv and set(tsv) & set(services)) or (not tsv and tsig and tsig & sigs):
                 consults.append(t)
                 self.db.x("INSERT INTO incident_assignments(incident_id, teammate_id, role, ts) VALUES(?,?,?,?)",
                           (incident_id, t["id"], "consult", now))
@@ -340,7 +350,24 @@ class Fleet:
                                      {"teammate_id": t["id"]})
                 self.activity_add(t["id"], "consult", f"Consulted on INC-{incident_id}: {title}", "info",
                                   incident_id)
-        return self.assignment(incident_id)
+        return consults
+
+    def add_consults(self, incident_id: int, services: list[str], title: str = "",
+                     anomalies: list[dict] | None = None, arcmate: bool = True) -> list[dict]:
+        """Re-evaluate consults once an incident's scope or title has grown (correlated services, RCA naming a
+        bad deploy). Idempotent: only teammates not yet on the incident are added, and only they are consulted."""
+        with _CONSULT_LOCK:  # RCA can be posted from several threads; never add the same teammate twice
+            rows = self.db.q("SELECT teammate_id FROM incident_assignments WHERE incident_id=?", (incident_id,))
+            if not rows:
+                return []
+            have = {r["teammate_id"] for r in rows}
+            owner = self.assignment(incident_id).get("owner") or None
+            active = [t for t in self.list() if t["enabled"] and t["status"] != "paused"]
+            new = self._add_consult_rows(incident_id, active, services, incident_signals(title, anomalies), title,
+                                         owner, time.time(), skip=have)
+        if not new:
+            return []
+        return self.consult(incident_id, title, arcmate, only={t["id"] for t in new})
 
     def assignment(self, incident_id: int) -> dict:
         owner, consults = None, []
@@ -405,13 +432,16 @@ class Fleet:
                 f"signals [{sigs}]. Autonomy: {auto}. Session {self.session_id(tid)} is yours: keep memory of your "
                 f"scope across incidents. Instructions: {t['instructions'] or 'none'}")
 
-    def consult(self, incident_id: int, title: str = "", arcmate: bool = True) -> list[dict]:
+    def consult(self, incident_id: int, title: str = "", arcmate: bool = True,
+                only: set[int] | None = None) -> list[dict]:
         """Send the incident to each consulted teammate's own session; replies land in the incident timeline.
         ArcMate replies arrive asynchronously; without ArcMate a builtin scoped check answers (labelled)."""
         asg = self.assignment(incident_id)
         owner = (asg.get("owner") or {}).get("name", "the owner")
         out = []
         for c in asg.get("consults") or []:
+            if only is not None and c["id"] not in only:
+                continue
             q = (f"{self.brief(c['id'])}\n\nConsult request: INC-{incident_id} \"{title}\" is owned by {owner}. "
                  f"From your scope only, what do you see and what should {owner} know? Reply in 2-3 sentences.")
             if arcmate and _arcmate_enabled():

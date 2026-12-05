@@ -168,6 +168,8 @@ class Engine:
             if b.rca is None:
                 fields["title"] = title
             self.db.update_incident(b.incident_id, **fields)
+            self._fleet("add_consults", b.incident_id, list(b.services), fields.get("title") or title,
+                        list(g.anomalies), agent_backend() == "arcmate")
             self.bus.publish("incident", self.db.get_incident(b.incident_id) | {"phase": b.phase})
 
     def _set_phase(self, b: IncidentBoard, phase: str, text: str | None = None, actor: str = "engine") -> None:
@@ -306,6 +308,9 @@ class Engine:
             fields["title"] = (f"{rca['root_cause_service']}: {rca['fault'].replace('_', ' ')}"
                                + (f" (+{n} impacted)" if n else ""))
         self.db.update_incident(b.incident_id, **fields)
+        # the RCA can widen scope or name a deploy: bring in teammates that now match (e.g. Release Guard)
+        self._fleet("add_consults", b.incident_id, list(b.services), fields.get("title") or "",
+                    [{"metric": rca.get("fault") or ""}], agent_backend() == "arcmate")
         src = rca.get("source")
         self.board.post(b.incident_id, actor or ("investigator" if src in ("llm", "fallback") else str(src)), "rca",
                         f"Root cause: {rca['fault']} on {rca['root_cause_service']} (confidence "
