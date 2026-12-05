@@ -16,6 +16,7 @@ All access to Sentinel goes through `sentinelctl` (run it with bash). Output is 
 | Command | What |
 |---|---|
 | `sentinelctl context INC` | incident, anomalies, metric summaries (baseline/now/peak/slope), log refs, events, deploy info, similar past incidents |
+| `sentinelctl incidents --since 13:00 --until 14:00 --tz Asia/Kolkata` | what broke in a time window: plain-language `answer` + one `summary` line per incident (cause, fix, time to resolve) + chaos tests. Use it for any question about the past instead of guessing |
 | `sentinelctl overview` / `sentinelctl topology` | live status of every service / dependency graph |
 | `sentinelctl metrics SVC --name NAME --since 600` | series summary (first/last/min/max/mean) + tail. Names: latency_p95_ms, error_rate, cpu, rss_mb, pool_util, health, rps, log_errors |
 | `sentinelctl logs SVC --level error --since 600 --grep TEXT --limit 50` | log lines |
@@ -45,6 +46,7 @@ the helpers' deeper evidence confirm or correct it while Sentinel's policy (and,
 3. Helpers: each has a narrow brief with the incident id, uses only sentinelctl, makes at most 4 calls, and reports
    within 45 s with evidence (metric name + values + timestamps, log `ref`/line, event):
    - `metrics_analyst`: which service degraded first, which metric, how far from baseline, trend (leak? saturation?).
+   Helper reports are at most 5 plain lines (numbers rounded); the exact values go into the RCA evidence.
    - `logs_analyst`: error signatures, exceptions, timeouts, which dependency the errors point at.
    - `deps_analyst`: topology walk upstream/downstream, recent deploys/version changes, kb matches.
 4. `wait_agents` with `timeout_s: 60`, then reconcile. The root cause is the most upstream service whose own signal
@@ -77,7 +79,16 @@ RCA schema (`sentinelctl rca submit INC --json '...'` or `--file rca.json`):
 6. Read the result: `succeeded` -> `sentinelctl verify INC`; `pending_approval` -> a human approves in the dashboard,
    note it and poll `action status` a few times; `blocked`/`failed` -> read `detail`/`reasons`, then propose the next
    best alternative (at most 2 proposals total) or stop and explain.
-7. Final answer: root cause, evidence, action and its outcome, verification result, what a human should do next.
+7. Final answer: 2-4 plain sentences: the cause, the fix and whether it worked, time to resolve, and anything a
+   human should do next. Sentinel writes the full technical incident report (`/api/incidents/INC/report.md`).
+
+## Chat style
+
+Everything you write is shown to people in a chat. Each update is 1-3 short plain-English sentences: what is wrong,
+what you are doing, the result. No epoch timestamps, metric dumps, JSON or slopes in chat; round numbers and say
+them in words ("errors jumped to 40%", "memory almost full"). Evidence goes in the RCA, not the chat. Helpers report
+to you in at most 5 plain lines. For questions about the past ("what broke between 1 and 2pm?") run
+`sentinelctl incidents --since 13:00 --until 14:00 --tz Asia/Kolkata` and answer from it in one or two sentences.
 
 ## Safety rules (non-negotiable)
 

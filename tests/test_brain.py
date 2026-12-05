@@ -441,7 +441,7 @@ def test_api_endpoints(tmp_path, monkeypatch):
                       json={"actor": "arcmate", "kind": "note", "text": "hi"}).status_code == 200
         d = c.get(f"/api/incidents/{iid}").json()
         assert d["rca"]["fault"] == "crash" and d["actions"] and d["timeline"]
-        assert "# Postmortem" in c.get(f"/api/report/{iid}").text
+        assert "# Incident report" in c.get(f"/api/report/{iid}").text
         assert c.post("/api/killswitch", headers=h, json={"engaged": True}).json()["killswitch"] is True
         assert c.get("/api/logs", params={"svc": "payments", "since": 0}).json()
         ans = c.post("/api/ask", json={"question": "what is wrong with payments?"}).json()

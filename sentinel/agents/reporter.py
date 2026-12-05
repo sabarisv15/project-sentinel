@@ -1,4 +1,4 @@
-"""Reporter agent: postmortem markdown + knowledge-base entry (what happened, why, what fixed it)."""
+"""Reporter agent: incident report markdown + knowledge-base entry (what happened, why, what fixed it)."""
 from __future__ import annotations
 
 import time
@@ -39,7 +39,7 @@ class Reporter:
         acts = self.db.list_actions(incident_id)
         tl = self.db.timeline(incident_id)
         dur = (inc["closed_ts"] or time.time()) - inc["opened_ts"]
-        lines = [f"# Postmortem: INC-{inc['id']} {inc['title']}", "",
+        lines = [f"# Incident report: INC-{inc['id']} {inc['title']}", "",
                  f"- **Status:** {inc['status']}  |  **Severity:** {inc['severity']}  |  "
                  f"**Priority:** {inc.get('priority_score')}",
                  f"- **Opened:** {_t(inc['opened_ts'])}  |  **Closed:** {_t(inc['closed_ts'])}  |  "

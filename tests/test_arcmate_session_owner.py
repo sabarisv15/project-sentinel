@@ -86,3 +86,26 @@ def test_mirror_retitle_and_interrupted_report(tmp_path, monkeypatch):
     pm = [e for e in evs if e["kind"] == "resolved"]
     assert pm and all("[interrupted]" not in e["body"] for e in evs) and "Incident report pending" in pm[-1]["body"]
     assert pm[-1]["data"]["incident_title"] == "payments: memory growth"
+
+
+def test_user_chat_after_report_is_not_mirrored_as_incident(monkeypatch):
+    posted = []
+    monkeypatch.setattr(ab, "timeline", lambda iid, text, actor="arcmate", kind="agent", evidence=None:
+                        posted.append((str(iid), kind, text)))
+    monkeypatch.setattr(ab.time, "sleep", lambda s: None)
+    msgs = [{"id": 1, "role": "user", "text": "NEW Sentinel incident INC-4"},
+            {"id": 2, "role": "assistant", "kind": "final", "text": "INC-4: bad deploy, rolled back."},
+            {"id": 3, "role": "user", "text": "what broke between 1 and 2pm?"},
+            {"id": 4, "role": "assistant", "kind": "final", "text": "Between 1 and 2pm: nothing."}]
+
+    def fake_am(method, path, body=None, timeout=10):
+        if "/messages" in path:
+            return 200, [m for m in msgs if m["id"] > int(path.rsplit("=", 1)[1])]
+        if path.endswith("/trace"):
+            return 200, {"mail": []}
+        return 200, {"agents": [{"path": "/root", "status": "running"}]}
+    monkeypatch.setattr(ab, "_am", fake_am)
+    ab.SESSION_OWNER["tm-9"] = "4"
+    r = ab._stream("tm-9", "4", 30, None)
+    assert r.get("superseded") and any("rolled back" in t for _, _, t in posted)
+    assert not any("nothing" in t for _, _, t in posted)

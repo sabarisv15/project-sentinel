@@ -27,6 +27,7 @@ import json
 import os
 import queue
 import re
+from datetime import datetime
 import threading
 import time
 from pathlib import Path
@@ -129,6 +130,21 @@ def _save_ids(ids: dict[str, str]) -> None:
 
 
 # ------------------------------------------------------------------------------------------ teammate sync
+def chat_style() -> str:
+    tz = os.environ.get("SENTINEL_TZ") or "UTC"
+    return CHAT_STYLE.replace("Asia/Kolkata", tz)
+
+
+CHAT_STYLE = (
+    "How you write in chat (people read it, and every word costs tokens): each message is 1-3 short plain-English "
+    "sentences (what is wrong, what you are doing, the result). No raw epoch timestamps, no metric dumps, no JSON, "
+    "no slopes; round numbers and say them in words (\"errors tripled\", \"memory near the limit\"). Detailed "
+    "evidence belongs in the RCA and the incident report, not in chat. When an incident is resolved, wrap up in 2-4 "
+    "sentences: cause, fix, time to resolve. Sentinel writes the full incident report (.md) automatically.\n"
+    "Questions about the past (\"what broke between 1 and 2pm?\", \"anything since lunch?\"): run "
+    "`sentinelctl incidents --since 13:00 --until 14:00 --tz Asia/Kolkata` (times as the user said them; use the "
+    "user's time zone, Asia/Kolkata unless they say otherwise) and answer from its `answer`/`summary` lines in plain "
+    "language. Never guess from memory; if it returns nothing, say nothing broke in that window.")
 def _profile(t: dict) -> dict:
     sc = t.get("scope") or {}
     svcs, sigs = sc.get("services") or [], sc.get("signals") or []
@@ -138,7 +154,8 @@ def _profile(t: dict) -> dict:
     instr = (instr + "\n\n" if instr else "") + (
         "You are a Sentinel on-call ArcMate. Investigate with the `sentinel-oncall` skill (sentinelctl); never touch "
         "infrastructure directly: every remediation goes through `sentinelctl action propose`, which Sentinel's policy "
-        "approves, queues for a human (critical) or blocks. Cite metric values and log lines as evidence.")
+        "approves, queues for a human (critical) or blocks. Evidence (metric values, log lines) goes in the RCA.\n\n"
+        + chat_style())
     return {"name": t.get("name") or f"Teammate {t.get('id')}", "role": (t.get("role") or "Sentinel on-call")[:200],
             "instructions": instr[:10000], "scope": scope.strip(", ") or "the whole Sentinel fleet",
             "autonomy": "auto" if t.get("autonomy") in ("auto", "autonomous", None, "") else "review",
@@ -387,6 +404,21 @@ class Mirror:
             ev = _fmt_evidence(e.get("evidence"))
             body = text + (f"\n\nEvidence:\n{ev}" if ev else "")
             out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: root cause", "body": body}))
+        elif kind == "report" and actor == "reporter":
+            return []  # "report written; KB entry #n": the resolved card carries the download instead
+        elif kind in ("reporting", "report"):
+            pm = {"report_url": f"/api/incidents/{iid}/report.md", "report_label": "Download incident report (.md)"}
+            if kind == "reporting":
+                from .history import resolution_summary
+                try:
+                    body = resolution_summary(self.db, int(iid)) or text
+                except Exception:
+                    body = text
+                out.append((owner, base | pm | {"kind": "incident_step", "title": f"INC-{iid}: resolved",
+                                                "body": body}))
+            else:  # the ArcMate's own wrap-up
+                out.append((owner, base | pm | {"kind": "incident_step", "title": f"INC-{iid}: wrap-up",
+                                                "body": text}))
         else:
             body = text
             if kind == "detected":
@@ -448,6 +480,17 @@ _METRIC = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{2,40})\s*=\s*(-?\d+(?:\.\d+)?%?)(
 SUMMARY_MAX = 360
 
 
+_EPOCH = re.compile(r"(?<![\w.])1[6-9]\d{8}(?:\.\d+)?(?![\w.])")  # raw epoch seconds -> local clock time
+
+
+def _clock(ts: float) -> str:
+    try:
+        from .history import get_tz
+        return datetime.fromtimestamp(ts, get_tz(None)).strftime("%H:%M:%S")
+    except Exception:
+        return "-"
+
+
 def _cut(s: str, n: int) -> str:
     """Shorten to <= n chars at a clause/word boundary, ending with an ellipsis."""
     if len(s) <= n:
@@ -467,6 +510,7 @@ def summarise(text: str, max_sentences: int = 3, max_len: int = SUMMARY_MAX) -> 
     full = (text or "").strip()
     if not full:
         return "", False
+    full = _EPOCH.sub(lambda m: _clock(float(m.group(0))), full)
     head = re.split(r"\n\s*(?:Evidence|Details|Raw|Helper[^\n]*):\s*\n", full, maxsplit=1)[0]
     prose = re.sub(r"\s+", " ", head.replace("**", "")).strip()
     sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", prose) if x.strip()]
@@ -492,7 +536,7 @@ def summarise(text: str, max_sentences: int = 3, max_len: int = SUMMARY_MAX) -> 
         summary = summary.rstrip(" ,;:=-") + "…"
     metrics, seen = [], set()
     for k, v in _METRIC.findall(full):
-        if k.lower() not in seen and not k.isdigit():
+        if k.lower() not in seen and not k.isdigit() and not re.search(r"(^|_)(ts|time|at)$", k.lower()):
             seen.add(k.lower())
             metrics.append(f"{k.replace('_', ' ')} {v}")
         if len(metrics) >= 4:
@@ -519,11 +563,13 @@ def to_event(ev: dict) -> dict:
     iid = ev.get("incident_id")
     title = str(ev.get("title") or kind)[:200]
     full = str(ev.get("full") or ev.get("body") or "")[:19000]
-    body, shortened = (full, False) if kind == "approval" else summarise(full)
+    body, shortened = (full, False) if kind == "approval" else summarise(
+        full, 4 if kind == "resolved" else 3, 480 if kind == "resolved" else SUMMARY_MAX)
     out = {"kind": kind, "title": title, "body": body, "severity": sev, "source": "sentinel",
            "status": {"open": "open", "investigating": "investigating", "mitigating": "mitigated",
                       "resolved": "resolved"}.get(str(ev.get("status") or ""), str(ev.get("status") or "")) or None,
-           "data": {k: ev[k] for k in ("step", "incident_title", "severity") if ev.get(k) is not None}}
+           "data": {k: ev[k] for k in ("step", "incident_title", "severity", "report_url", "report_label")
+                    if ev.get(k) is not None}}
     if shortened:
         out["data"]["full"] = full  # "Open details" / "Show more" in the ArcNave card
     if iid is not None:
