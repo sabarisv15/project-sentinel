@@ -139,7 +139,8 @@ def _am(method: str, path: str, body: Any = None, timeout: float = 15.0) -> tupl
 def _admin_headers() -> dict:
     # the admin token lives only here (gateway / backend); ArcMate's sandbox never sees it
     t = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
-    return {"X-Sentinel-Token": t} if t else {}
+    # agent identity: never gets the SENTINEL_OPEN anonymous-admin grant
+    return {"X-Sentinel-Token": t, "X-Sentinel-Agent": "arcmate"} if t else {"X-Sentinel-Agent": "arcmate"}
 
 
 def _api(method: str, path: str, body: Any = None, timeout: float = 15.0) -> tuple[int, Any]:
