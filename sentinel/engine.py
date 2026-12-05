@@ -229,6 +229,10 @@ class Engine:
                 self.board.post(b.incident_id, "engine", "fallback", f"ArcMate unavailable ({type(e).__name__}: "
                                                                      f"{str(e)[:120]}); using builtin agents")
                 rca = None
+            else_note = rca is None
+            if else_note and not any(t.get("kind") == "fallback" for t in self.db.timeline(b.incident_id)[-5:]):
+                self.board.post(b.incident_id, "engine", "fallback", "ArcMate returned no RCA; using builtin agents "
+                                                                       "(details: GET /api/arcmate/status)")
             if rca is not None:
                 try:
                     rca = self.validate_rca(rca, ctx)

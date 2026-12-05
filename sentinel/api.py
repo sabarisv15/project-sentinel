@@ -518,6 +518,13 @@ async def ask(body: dict = Body(...)):
     return await asyncio.to_thread(_ask_sync, q)
 
 
+@app.get("/api/arcmate/status")
+def arcmate_status():
+    """ArcMate backend diagnostics: process, sandbox mode, reachability, last error, recent logs (secrets redacted)."""
+    from .agents import arcmate_backend
+    return arcmate_backend.diagnostics()
+
+
 @app.get("/api/engine")
 def engine_status():
     return engine().status()
