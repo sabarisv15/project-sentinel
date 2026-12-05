@@ -7,6 +7,8 @@ import random
 
 from .topology import TOPOLOGY
 
+CUSTOM: dict = {"log_line": "judge: payment token vault returned garbage", "error_rate": 0.4, "latency_ms": 600,
+                "rss_growth_mb_s": 0}  # params of the judge "custom" fault in synthetic telemetry
 BASE = {"gateway": 200.0, "orders": 130.0, "payments": 48.0, "inventory": 22.0, "dbproxy": 24.0}
 
 
@@ -76,6 +78,18 @@ def apply_fault(fault: str, target: str, t: float, m: dict[str, dict[str, float]
             m[s]["latency_p95_ms"] += 2000
             m[s]["error_rate"] = 0.4
         logs.append((ts, "payments", "ERROR", "timeout calling dbproxy", {"dep": "dbproxy", "error": "ReadTimeout"}))
+    elif fault == "custom":  # judge-defined fault, not one of ours: only the evidence describes it
+        c = CUSTOM
+        if c.get("latency_ms"):
+            m[target]["latency_p95_ms"] += float(c["latency_ms"])
+            propagate_latency(float(c["latency_ms"]))
+        if c.get("error_rate"):
+            m[target]["error_rate"] = max(m[target]["error_rate"], float(c["error_rate"]))
+            propagate_errors(float(c["error_rate"]) * 0.6, target)
+        if c.get("rss_growth_mb_s"):
+            m[target]["rss_mb"] += float(c["rss_growth_mb_s"]) * t
+        if c.get("log_line"):
+            logs.append((ts, target, "ERROR", str(c["log_line"]), {"code": 500}))
     elif fault == "dependency_timeout":
         dep = TOPOLOGY.deps(target)[0] if TOPOLOGY.deps(target) else target
         m[target]["latency_p95_ms"] = 2050

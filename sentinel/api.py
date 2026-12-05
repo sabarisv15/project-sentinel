@@ -51,17 +51,29 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 
 def require_token(request: Request) -> None:
-    """Mutating endpoints require X-Sentinel-Token (or ?token=) when SENTINEL_ADMIN_TOKEN is set."""
-    want = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
-    if not want:
+    """Admin-only writes: the admin token (X-Sentinel-Token, ?token= or Authorization: Bearer) is required when
+    SENTINEL_ADMIN_TOKEN is set. The scoped judge token is refused here with 403."""
+    if not os.environ.get("SENTINEL_ADMIN_TOKEN", ""):
         return
-    got = request.headers.get("x-sentinel-token") or request.query_params.get("token") or ""
-    import hmac
-    if not hmac.compare_digest(got.encode(), want.encode()):
+    from . import judge
+    r = judge.role_of(request)
+    if r == "judge":
+        raise HTTPException(403, "judge token not allowed for this endpoint (admin only)")
+    if r != "admin":
         raise HTTPException(401, "admin token required (X-Sentinel-Token header)")
 
 
+def require_judge(request: Request) -> None:
+    """Judge-scoped writes (chaos, ArcMate chat, onboarding, approvals): admin or SENTINEL_JUDGE_TOKEN."""
+    if not os.environ.get("SENTINEL_ADMIN_TOKEN", ""):
+        return
+    from . import judge
+    if judge.role_of(request) == "anonymous":
+        raise HTTPException(401, "admin or judge token required (X-Sentinel-Token or Authorization: Bearer)")
+
+
 AUTH = [Depends(require_token)]
+JUDGE_AUTH = [Depends(require_judge)]
 
 
 def db() -> BrainDB:
@@ -307,7 +319,7 @@ def propose(body: dict = Body(...)):
     return res
 
 
-@app.post("/api/actions/{aid}/approve", dependencies=AUTH)
+@app.post("/api/actions/{aid}/approve", dependencies=JUDGE_AUTH)
 def approve(aid: int, body: dict = Body(default={})):
     try:
         return engine().approve(aid, str(body.get("by") or "operator")[:80])
@@ -319,7 +331,7 @@ def approve(aid: int, body: dict = Body(default={})):
         raise HTTPException(409, str(e))
 
 
-@app.post("/api/actions/{aid}/reject", dependencies=AUTH)
+@app.post("/api/actions/{aid}/reject", dependencies=JUDGE_AUTH)
 def reject(aid: int, body: dict = Body(default={})):
     try:
         return engine().reject(aid, str(body.get("by") or "operator")[:80], str(body.get("reason") or "")[:500])
@@ -329,24 +341,160 @@ def reject(aid: int, body: dict = Body(default={})):
         raise HTTPException(409, str(e))
 
 
-@app.post("/api/chaos", dependencies=AUTH)
-async def chaos(body: dict = Body(...)):
-    svc, fault = body.get("svc"), body.get("fault")
-    if svc not in TOPOLOGY.nodes:
-        raise HTTPException(422, "unknown svc")
-    payload = {"fault": fault}
-    if body.get("duration_s"):
-        payload["duration_s"] = body["duration_s"]
+# ------------------------------------------------------------------------------------------ chaos (judge path)
+async def _chaos_call(method: str, path: str, json: dict | None = None) -> tuple[int, dict]:
+    """Call the chaos service (monkeypatched in tests). Raises httpx.HTTPError when it is down."""
+    async with httpx.AsyncClient(timeout=10) as c:
+        r = await c.request(method, f"{CHAOS_URL}{path}", json=json)
     try:
-        async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.post(f"{CHAOS_URL}/chaos/{svc}", json=payload)
-        engine().safe.record("chaos", "api", f"injected {fault} on {svc}", svc=svc)
+        return r.status_code, r.json()
+    except ValueError:
+        return r.status_code, {"ok": r.is_success, "detail": r.text[:500]}
+
+
+def _fleet_or_none():
+    try:
+        return fleet()
+    except Exception:
+        return None
+
+
+async def _inject_many(items: list[dict]) -> list[dict]:
+    from . import judge
+    fl = _fleet_or_none()
+    out = []
+    for req in items:
+        payload = {"fault": req["fault"], "duration_s": req["duration_s"]}
+        if req.get("custom"):
+            payload["custom"] = req["custom"]
         try:
-            return JSONResponse(r.json(), status_code=r.status_code)
-        except ValueError:
-            return JSONResponse({"ok": r.is_success, "detail": r.text[:500]}, status_code=r.status_code)
+            code, res = await _chaos_call("POST", f"/chaos/{req['svc']}", payload)
+        except httpx.HTTPError as e:
+            raise HTTPException(502, f"chaos service unavailable: {e}")
+        exp = judge.expected(fl, req["svc"], req["fault"])
+        res = {**res, "ok": bool(res.get("ok", 200 <= code < 300)) and 200 <= code < 300}
+        it = judge.INJECTIONS.add(req, res, exp)
+        what = "custom fault" if req["fault"] == "custom" else req["fault"]
+        try:
+            engine().safe.record("chaos", "api", f"injected {what} on {it['service']}", svc=it["service"])
+        except Exception:
+            pass
+        out.append({"id": it["id"], "ok": res["ok"], "svc": it["service"], "fault": req["fault"],
+                    "duration_s": req["duration_s"], "expires_ts": it["expires_at"], "detail": res.get("detail"),
+                    "custom": req.get("custom"), "expected_owner": exp["expected_owner"],
+                    "expected_consults": exp["expected_consults"], "expected_fix": exp["expected_fix"],
+                    "status_code": code})
+    return out
+
+
+def _parse_injections(body: dict, percent: bool = False) -> list[dict]:
+    from . import judge
+    items = body.get("compound") if isinstance(body, dict) and "compound" in body else [body]
+    if not isinstance(items, list) or not items:
+        raise HTTPException(422, "compound must be a non-empty list of injections")
+    if len(items) > judge.MAX_COMPOUND:
+        raise HTTPException(422, f"at most {judge.MAX_COMPOUND} faults per compound injection")
+    try:
+        return [judge.normalise(i, percent) for i in items]
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.get("/api/auth/whoami")
+def whoami(request: Request):
+    from . import judge
+    return judge.whoami(request)
+
+
+@app.get("/api/chaos/catalog")
+def chaos_catalog():
+    """Services, all 8 faults (plain description, expected owner ArcMate, expected fix) and the custom-fault ranges."""
+    from . import judge
+    return judge.catalog(_fleet_or_none())
+
+
+@app.get("/api/chaos/active")
+async def chaos_active():
+    """UI shape: injections made through this API that are still live (ids map to the chaos service's faults)."""
+    from . import judge
+    return {"active": [{k: i[k] for k in ("id", "service", "fault", "expires_at", "owner_arcmate", "owner_name",
+                                          "started_at", "custom")} for i in judge.INJECTIONS.active()]}
+
+
+@app.get("/api/chaos")
+async def chaos_list():
+    try:
+        code, res = await _chaos_call("GET", "/chaos")
     except httpx.HTTPError as e:
         raise HTTPException(502, f"chaos service unavailable: {e}")
+    return JSONResponse(res, status_code=code)
+
+
+@app.post("/api/chaos", dependencies=JUDGE_AUTH)
+async def chaos(body: dict = Body(...)):
+    """{svc, fault, duration_s} | {svc, custom:{log_line, error_rate 0..1, latency_ms, rss_growth_mb_s}} |
+    {compound:[...]} (max 5)."""
+    res = await _inject_many(_parse_injections(body))
+    ok = all(r["ok"] for r in res)
+    code = 200 if ok else max(r["status_code"] for r in res)
+    if "compound" not in body:  # single injection keeps the chaos service's response fields at the top level
+        return JSONResponse({**res[0], "injections": res, "status_code": code}, status_code=code)
+    return JSONResponse({"ok": ok, "injections": res, "status_code": code}, status_code=200 if ok else 207)
+
+
+@app.post("/api/chaos/inject", dependencies=JUDGE_AUTH)
+async def chaos_inject(body: dict = Body(...)):
+    """ArcNave "Break something" shape: {service, fault|"custom", duration_s, custom?:{log_line, error_rate (%),
+    latency_ms, memory_mb_per_min}} -> {id, service, owner_arcmate, expires_at}."""
+    res = await _inject_many(_parse_injections(body, percent=True))
+    out = []
+    for r in res:
+        o = r["expected_owner"] or {}
+        out.append({"id": r["id"], "ok": r["ok"], "service": r["svc"], "fault": r["fault"],
+                    "owner_arcmate": o.get("slug"), "owner_name": o.get("name"), "expires_at": r["expires_ts"],
+                    "expected_fix": r["expected_fix"], "detail": r["detail"]})
+    code = 200 if all(r["ok"] for r in res) else max(r["status_code"] for r in res)
+    return JSONResponse(out[0] if "compound" not in body else {"ok": code == 200, "injections": out},
+                        status_code=code if "compound" not in body else (200 if code == 200 else 207))
+
+
+@app.post("/api/chaos/clear", dependencies=JUDGE_AUTH)
+async def chaos_clear(body: dict | None = Body(None)):
+    """{service?} | {id?}; an empty body clears everything."""
+    from . import judge
+    body = body or {}
+    svc = body.get("service") or body.get("svc")
+    if body.get("id"):
+        it = judge.INJECTIONS.get(str(body["id"]))
+        if not it:
+            raise HTTPException(404, "injection not found")
+        svc = it["service"]
+    if svc and svc not in judge.SERVICES:
+        raise HTTPException(422, "unknown service")
+    try:
+        code, res = await _chaos_call("DELETE", f"/chaos/{svc or 'all'}")
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"chaos service unavailable: {e}")
+    n = judge.INJECTIONS.clear(svc)
+    return JSONResponse({"ok": 200 <= code < 300, "cleared": n, "service": svc or "all",
+                         "detail": res.get("detail")}, status_code=code)
+
+
+@app.delete("/api/chaos/{svc}", dependencies=JUDGE_AUTH)
+async def chaos_delete(svc: str):
+    from . import judge
+    if svc != "all" and svc not in judge.SERVICES:
+        raise HTTPException(422, "unknown svc")
+    try:
+        code, res = await _chaos_call("DELETE", f"/chaos/{svc}")
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"chaos service unavailable: {e}")
+    judge.INJECTIONS.clear(svc)
+    try:
+        engine().safe.record("chaos", "api", f"cleared chaos on {svc}", svc=None if svc == "all" else svc)
+    except Exception:
+        pass
+    return JSONResponse(res, status_code=code)
 
 
 @app.get("/api/mode")
@@ -549,7 +697,7 @@ def arcmate_status():
 
 
 # ------------------------------------------------------------------------------------------ teammate onboarding
-@app.post("/api/teammates/onboard", dependencies=AUTH)
+@app.post("/api/teammates/onboard", dependencies=JUDGE_AUTH)
 def onboard_start(body: dict = Body(...)):
     from . import onboarding
     try:
@@ -567,7 +715,7 @@ def onboard_get(sid: str):
     return onboarding.public(s)
 
 
-@app.post("/api/teammates/onboard/{sid}/answer", dependencies=AUTH)
+@app.post("/api/teammates/onboard/{sid}/answer", dependencies=JUDGE_AUTH)
 def onboard_answer(sid: str, body: dict = Body(...)):
     from . import onboarding
     try:
@@ -578,7 +726,7 @@ def onboard_answer(sid: str, body: dict = Body(...)):
         raise HTTPException(422, str(e))
 
 
-@app.post("/api/teammates/onboard/{sid}/confirm", dependencies=AUTH)
+@app.post("/api/teammates/onboard/{sid}/confirm", dependencies=JUDGE_AUTH)
 def onboard_confirm(sid: str):
     from . import onboarding
     try:
@@ -690,7 +838,7 @@ def teammates_activity(tid: int, limit: int = 50):
     return fleet().activity(tid, limit)
 
 
-@app.post("/api/teammates/{tid}/message", dependencies=AUTH)
+@app.post("/api/teammates/{tid}/message", dependencies=JUDGE_AUTH)
 async def teammates_message(tid: int, body: dict = Body(...)):
     text = str(body.get("text") or "").strip()
     if not text:

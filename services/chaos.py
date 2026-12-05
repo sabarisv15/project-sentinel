@@ -6,6 +6,7 @@ GET    /chaos         -> {"active": [...]}
 DELETE /chaos/{svc}   -> clear timed faults on svc (does not un-crash / un-deploy)
 GET    /chaos/history -> ground-truth list of injections (also var/chaos/history.jsonl)
 
+Judge "custom" fault: {"fault": "custom", "custom": {log_line, error_rate (0..1), latency_ms, rss_growth_mb_s}}.
 Faults: cpu_spike | memory_leak | latency | error_burst | crash | bad_deploy |
         db_pool_exhaustion | dependency_timeout, plus traffic_spike (loadgen x8).
 Timed faults expire after duration_s (default 300). crash persists until restart,
@@ -91,8 +92,9 @@ async def _restart_via_supervisor(svc: str) -> None:
         pass
 
 
-async def inject(svc: str, fault: str, duration_s: float | None) -> tuple[int, dict[str, Any]]:
-    if fault not in FAULTS + EXTRA_FAULTS:
+async def inject(svc: str, fault: str, duration_s: float | None,
+                 custom: dict | None = None) -> tuple[int, dict[str, Any]]:
+    if fault not in FAULTS + EXTRA_FAULTS + ("custom",):
         return 400, {"ok": False, "detail": f"unknown fault {fault!r}; expected one of {FAULTS + EXTRA_FAULTS}"}
     if svc not in SERVICES and not (fault == "traffic_spike" and svc in ("loadgen", "all")):
         return 404, {"ok": False, "detail": f"unknown service {svc!r}"}
@@ -115,7 +117,11 @@ async def inject(svc: str, fault: str, duration_s: float | None) -> tuple[int, d
     else:
         try:
             async with httpx.AsyncClient() as c:
-                r = await c.post(url_of(target) + "/_chaos", json={"fault": fault, "duration_s": dur}, timeout=3)
+                body = {"fault": fault, "duration_s": dur}
+                if fault == "custom":
+                    body["custom"] = custom or {}
+                    entry["custom"] = custom or {}
+                r = await c.post(url_of(target) + "/_chaos", json=body, timeout=3)
             if r.status_code >= 400:
                 return r.status_code, {"ok": False, "detail": r.text}
         except Exception as e:
@@ -126,13 +132,13 @@ async def inject(svc: str, fault: str, duration_s: float | None) -> tuple[int, d
 
 @app.post("/chaos/{svc}")
 async def chaos_svc(svc: str, body: dict):
-    code, res = await inject(svc, str(body.get("fault")), body.get("duration_s"))
+    code, res = await inject(svc, str(body.get("fault")), body.get("duration_s"), body.get("custom"))
     return JSONResponse(res, status_code=code)
 
 
 @app.post("/chaos")
 async def chaos_body(body: dict):
-    code, res = await inject(str(body.get("svc")), str(body.get("fault")), body.get("duration_s"))
+    code, res = await inject(str(body.get("svc")), str(body.get("fault")), body.get("duration_s"), body.get("custom"))
     return JSONResponse(res, status_code=code)
 
 

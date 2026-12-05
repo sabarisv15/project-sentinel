@@ -360,10 +360,23 @@ class ServiceRuntime:
             return False
         return True
 
-    def start_fault(self, fault: str, duration_s: float | None) -> dict[str, Any]:
+    def custom(self) -> dict[str, Any]:
+        """Params of an active judge-defined 'custom' fault (not one of FAULTS), else {}."""
+        return (self.faults.get("custom") or {}).get("params") or {} if self.active("custom") else {}
+
+    def start_fault(self, fault: str, duration_s: float | None, params: dict | None = None) -> dict[str, Any]:
         now = time.time()
         dur = float(duration_s) if duration_s else 300.0
         self.faults[fault] = {"fault": fault, "started_ts": now, "expires_ts": now + dur}
+        if fault == "custom":
+            p = params or {}
+            self.faults[fault]["params"] = {
+                "log_line": str(p.get("log_line") or "")[:300],
+                "error_rate": max(0.0, min(1.0, float(p.get("error_rate") or 0))),
+                "latency_ms": max(0.0, min(5000.0, float(p.get("latency_ms") or 0))),
+                "rss_growth_mb_s": max(0.0, min(20.0, float(p.get("rss_growth_mb_s") or 0)))}
+            if self.faults[fault]["params"]["log_line"]:
+                self.log.log("ERROR", self.faults[fault]["params"]["log_line"], version=self.version)
         if fault == "db_pool_exhaustion" and self.pool is not None:
             self.leak_cap = self.pool.capacity  # a fixed set of stuck transactions
         if fault == "cpu_spike" and self._spin_stop is None:
@@ -416,6 +429,9 @@ class ServiceRuntime:
                 if self.active("cpu_spike") and self._spin_stop is None:
                     self._spin_stop = threading.Event()
                     threading.Thread(target=self._spin, args=(self._spin_stop,), daemon=True).start()
+                cg = self.custom().get("rss_growth_mb_s") or 0
+                if cg and len(self.leak) < 400:
+                    self.leak.append(b"\x02" * int(cg * 0.5 * 1024 * 1024))
                 if self.active("memory_leak") and len(self.leak) < 400:
                     self.leak.append(b"\x01" * (3 * 1024 * 1024 // 2))  # ~1.5MB / 0.5s
                     if len(self.leak) % 20 == 0:
@@ -603,6 +619,12 @@ def make_app(name: str, register) -> FastAPI:
                            rss_mb=round(rss_bytes() / 1e6, 1), trace_id=trace_id)
             if rt.active("error_burst") and random.random() < 0.5:
                 _serialize_response({"route": route})
+            cu = rt.custom()
+            if cu:
+                if cu.get("latency_ms"):
+                    await asyncio.sleep(cu["latency_ms"] / 1000.0 * random.uniform(0.8, 1.2))
+                if cu.get("error_rate") and random.random() < cu["error_rate"]:
+                    raise ServiceError(500, cu.get("log_line") or "request failed", fault_kind="custom")
             if rt.bug_hits() and random.random() < 0.6 and request.method == "POST":
                 _apply_pricing_rules({"amount": 10}, rt.version)
             resp = await call_next(request)
@@ -642,9 +664,12 @@ def make_app(name: str, register) -> FastAPI:
     @app.post("/_chaos")
     async def chaos(body: dict):
         fault = body.get("fault")
-        if fault not in FAULTS:
+        if fault not in FAULTS + ("custom",):
             return JSONResponse({"ok": False, "detail": f"unknown fault {fault}"}, status_code=400)
-        f = rt.start_fault(fault, body.get("duration_s"))
+        try:
+            f = rt.start_fault(fault, body.get("duration_s"), body.get("custom"))
+        except (TypeError, ValueError) as e:
+            return JSONResponse({"ok": False, "detail": f"bad custom params: {e}"}, status_code=400)
         return {"ok": True, **f}
 
     @app.get("/_chaos")
