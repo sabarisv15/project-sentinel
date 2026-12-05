@@ -218,3 +218,42 @@ def action_text(kind: str | None, svc: str | None) -> str:
         if t.startswith(past):
             return now + t[len(past):]
     return t
+
+
+def _join(xs: list[str]) -> str:
+    xs = [x for x in xs if x]
+    return ", ".join(xs[:-1]) + f" and {xs[-1]}" if len(xs) > 1 else (xs[0] if xs else "")
+
+
+def details(db, iid: int, step: str | None = None) -> str:
+    """The "What happened" panel: 3-5 short plain sentences (what broke, who was affected, what the ArcMate did,
+    where things stand). No ids, config keys or jargon; deterministic (no model call)."""
+    inc = (db.get_incident(int(iid)) if db is not None else None) or {}
+    if not inc:
+        return ""
+    rca = inc.get("rca") or {}
+    services = [x for x in (inc.get("services") or []) if x]
+    root = rca.get("root_cause_service") or (services[0] if services else "")
+    out = [incident_line(inc) + "."]
+    others = [svc_name(x) for x in services if x != root]
+    if others:
+        out.append(f"It also affected {_join(others)}, so some customers may have seen errors or slow pages.")
+    else:
+        out.append(f"Customers using {svc_name(root)} may have seen errors or slow pages.")
+    acts = db.list_actions(int(iid)) if db is not None else []
+    done = [ACTION_PLAIN.get(a["kind"], "ran a fix on {svc}").format(svc=svc_name(a["svc"]))
+            for a in acts if a.get("status") == "succeeded"]
+    waiting = [action_text(a["kind"], a["svc"]) for a in acts if a.get("status") in ("pending", "pending_approval")]
+    resolved = str(inc.get("status") or "") == "resolved"
+    if done:
+        out.append(f"I {_join(list(dict.fromkeys(done))[-2:])}.")
+    elif not resolved:
+        out.append("I'm working out what caused it, with my helpers checking in parallel.")
+    if waiting and not resolved:
+        out.append(f"I'm waiting for your OK to {waiting[-1]}.")
+    if resolved:
+        took = (inc.get("closed_ts") or 0) - (inc.get("opened_ts") or 0)
+        out.append(f"It's fixed now. It took {max(1, round(took / 60))} min." if took > 0 else "It's fixed now.")
+    else:
+        out.append("It isn't fixed yet. I'll post here as soon as it is.")
+    return " ".join(out[:5])
