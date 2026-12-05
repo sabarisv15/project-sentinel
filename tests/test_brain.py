@@ -531,3 +531,15 @@ def test_failed_restart_triggers_rediagnosis_and_rollback(db, clock, monkeypatch
     assert "rediagnosed" in tl and "escalated" not in [e.get("kind") for e in db.timeline(incs[0]["id"])]
     rca = db.get_incident(incs[0]["id"])["rca"]
     assert rca["fault"] == "bad_deploy" and rca["revised"] and rca["failed_attempts"][0]["kind"] == "restart"
+
+
+def test_extended_kinds_tiers(db):
+    s = Safeguards(load_policy(), db=db)
+    s.mode = "autonomous"
+    kw = dict(incident_services=["dbproxy", "payments"], confidence=0.9)
+    d = s.evaluate("resize_pool", "dbproxy", **kw)
+    assert d.risk == "medium" and d.verdict == "execute"
+    assert s.evaluate("restart", "dbproxy", **kw).risk == "critical"
+    assert s.evaluate("shed_load", "payments", **kw).risk == "low"
+    assert s.evaluate("traffic_shift", "payments", {"services": ["payments", "orders"]}, **kw).risk == "critical"
+    assert s.evaluate("brand_new_kind", "payments", **kw).verdict == "needs_approval"  # unknown -> critical

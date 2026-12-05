@@ -21,7 +21,11 @@ or the CLI.
 | Cache flush (`clear_cache`) | low | Yes |
 | Scale within the cap (up to `max_auto_replicas`, default 4) | low | Yes |
 | Remove a circuit breaker (`unisolate`) | low | Yes |
+| Config change (bounded keys), feature flag, load shedding, circuit break, queue clear | low | Yes |
 | Roll back a deploy | medium | Yes |
+| Resize the DB pool, drain, traffic shift | medium | Yes (resize_pool and set_config are exempt from the stateful rule, capped at medium) |
+| Remediation plan | max of its steps | Each step is evaluated by the policy |
+| Unknown action kind | critical | No, a human approves |
 | Circuit-break / isolate a dependency | medium | Yes |
 | Restart, failover or rollback of a stateful service (dbproxy / DB) | critical | No, a human approves |
 | Scaling beyond the cap, or adding more than USD 0.25/h of capacity | critical | No, a human approves |
