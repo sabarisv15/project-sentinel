@@ -275,7 +275,8 @@ class HealingExecutor:
     def status(self, svc): return {"ok": True, "detail": "fake"}
 
 
-def _run_engine(db, fault, target, fixes, approve=False, mode="autonomous", max_s=120, clock=None):
+def _run_engine(db, fault, target, fixes, approve=False, mode="autonomous", max_s=120, clock=None,
+                heal_after=None):
     from sentinel.bus import Bus
     from sentinel.engine import Engine
     state = {"fault": None, "target": target, "fixes": fixes}
@@ -298,6 +299,8 @@ def _run_engine(db, fault, target, fixes, approve=False, mode="autonomous", max_
     for _ in range(int(max_s / 2)):
         t += 2
         clock["now"] = t
+        if heal_after is not None and t - fstart > heal_after:
+            state["fault"] = None  # the fault goes away on its own
         write_tick(db, t, state["fault"], target, t - fstart, rnd)
         # synchronous agents for determinism
         eng.tick(t)
@@ -611,3 +614,31 @@ def test_verification_failure_message_is_never_contradictory():
     msg2 = failure_reason({"healthy": 0, "best_streak": 0, "last_bad": None}, 3, 40,
                           {"ok": False, "detail": "unhealthy: orders.error_rate=0.4"})
     assert "orders.error_rate" in msg2
+
+
+def test_latency_within_slo_under_surge_is_not_an_incident():
+    d = Detector()
+    rnd = random.Random(3)
+    ts = 1000.0
+    for _ in range(40):
+        d.update("orders", "latency_p95_ms", 97 + rnd.uniform(-5, 5), ts)
+        ts += 2
+    fired = []
+    for _ in range(10):  # 2.5x surge: p95 245ms, still under the 400ms SLO
+        fired += d.update("orders", "latency_p95_ms", 245 + rnd.uniform(-5, 5), ts)
+        ts += 2
+    assert not [a for a in fired if a.kind != "recovered"], fired
+    for _ in range(5):  # a real SLO breach still fires
+        fired += d.update("orders", "latency_p95_ms", 520, ts)
+        ts += 2
+    assert any(a.kind == "statistical" for a in fired)
+
+
+def test_engine_awaiting_approval_closes_when_health_restored(db, clock, monkeypatch):
+    monkeypatch.setenv("SENTINEL_AWAIT_RECOVERED_S", "10")
+    eng, ex, incs = _run_engine(db, "db_pool_exhaustion", "dbproxy", {"restart"}, approve=False, max_s=160,
+                                clock=clock, heal_after=40)
+    assert incs[0]["status"] == "resolved", incs[0]
+    acts = db.list_actions(incs[0]["id"])
+    assert acts and all(a["status"] != "pending_approval" for a in acts)
+    assert ("restart", "dbproxy") not in ex.calls

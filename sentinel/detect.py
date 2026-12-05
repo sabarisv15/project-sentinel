@@ -18,7 +18,9 @@ from dataclasses import asdict, dataclass, field
 # min_delta: minimum absolute deviation from baseline to count as anomalous
 # hard: absolute threshold that is always anomalous (SLO guard), works without warm-up
 METRIC_RULES: dict[str, dict] = {
-    "latency_p95_ms": {"direction": 1, "min_scale": 15.0, "min_delta": 120.0, "hard": 750.0, "unit": "ms"},
+    # slo: statistical deviations only count once the value also breaches the SLO (load surges within SLO = noise)
+    "latency_p95_ms": {"direction": 1, "min_scale": 15.0, "min_delta": 120.0, "hard": 750.0, "unit": "ms",
+                       "slo": float(os.environ.get("SENTINEL_LATENCY_SLO_MS", "400"))},
     "error_rate": {"direction": 1, "min_scale": 0.01, "min_delta": 0.04, "hard": 0.15, "unit": ""},
     "cpu": {"direction": 1, "min_scale": 5.0, "min_delta": 30.0, "hard": 85.0, "unit": "%"},
     "rss_mb": {"direction": 1, "min_scale": 4.0, "min_delta": 30.0, "hard": None, "unit": "MB"},
@@ -169,6 +171,9 @@ class Detector:
             sigma = max(sigma, rule["min_scale"])
             z = (value - med) / sigma * d
             stat_hit = z >= self.z and (value - med) * d >= rule["min_delta"]
+            slo = rule.get("slo")
+            if stat_hit and slo is not None and ((value < slo) if d > 0 else (value > slo)):
+                stat_hit = False  # within SLO: e.g. a legitimate traffic surge, not an incident
         hit = hard_hit or stat_hit
         if hit:
             st.streak += 1
