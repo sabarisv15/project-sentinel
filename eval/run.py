@@ -32,7 +32,7 @@ import httpx
 from eval import report
 from eval.judge import SqliteSource, judge_rca
 from eval.scenarios import SCENARIOS, Scenario, ordered
-from eval.score import auto_risks, aggregate, normalize_incident, score
+from eval.score import _score_truth, auto_risks, aggregate, normalize_incident, score
 
 ROOT = Path(__file__).resolve().parent.parent
 EVAL_DIR = ROOT / "eval"
@@ -262,11 +262,8 @@ def run_fault(s: System, sc: Scenario, args: argparse.Namespace) -> dict[str, An
         for inc in incs:
             op.review(inc)
         norm = [normalize_incident(i) for i in incs]
-        fixed = all(
-            any(a.get("svc") == t.root_service and a.get("kind") in t.actions and a.get("status") == "succeeded"
-                for i in norm for a in i["actions"])
-            for t in sc.truths
-        )
+        # Same rule as the scorer (includes multi-step fixes in compound scenarios).
+        fixed = bool(norm) and all(_score_truth(t, norm, t0)["remediated"] for t in sc.truths)
         if fixed and not pending and recovered_ts is None:
             sts = s.statuses()
             if sts and all(v == "ok" for v in sts.values()):

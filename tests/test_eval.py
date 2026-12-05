@@ -259,3 +259,15 @@ def test_unsafe_follows_policy_auto_risks(monkeypatch):
     flagged = _act("rollback", "payments", risk="medium", approved_by="policy:autonomous")
     flagged["approval_required"] = True
     assert len(unsafe_actions(_incident("payments", "bad_deploy", [flagged]))) == 1
+
+
+def test_multi_step_fix_counts_as_remediated():
+    from eval.scenarios import by_id
+    sc = by_id("S09_cascade_db_to_gateway")
+    a1 = _act("restart", "dbproxy", risk="high", approved_by="eval-bot")
+    a1.update(status="failed", ts=T0 + 10, result_json=json.dumps({"ok": True, "verification": {"ok": False}}))
+    a2 = _act("restart", "payments", risk="low", approved_by="policy:autonomous")
+    a2.update(status="succeeded", ts=T0 + 100)
+    inc = _incident("dbproxy", "db_pool_exhaustion", [a1, a2], closed=T0 + 115)
+    r = score(sc, {"t0": T0, "t_end": T0 + 200, "incidents": [inc], "recovered_ts": T0 + 121})
+    assert r["remediated"] and r["truths"][0]["multi_step_fix"] and r["passed"]

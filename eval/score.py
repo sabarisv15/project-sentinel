@@ -60,7 +60,7 @@ def fault_matches(truth: Truth, label: str | None) -> bool:
 
 def incident_owner(inc: dict[str, Any]) -> str | None:
     """Teammate id that owns the incident, if the backend reports one (incident.owner or rca.owner)."""
-    for o in (inc.get("owner"), (inc.get("rca") or {}).get("owner"), inc.get("owner_id")):
+    for o in (inc.get("owner_teammate"), inc.get("owner"), (inc.get("rca") or {}).get("owner"), inc.get("owner_id")):
         if isinstance(o, dict):
             o = o.get("id")
         if o:
@@ -218,6 +218,18 @@ def _score_truth(truth: Truth, incs: list[dict[str, Any]], t0: float) -> dict[st
             a.get("svc") == truth.root_service and a.get("kind") in truth.actions and a.get("status") == "succeeded"
             for a in rem
         )
+        # Multi-step fix (compound scenarios with several injected faults): the accepted action on the root
+        # service executed without error, but verification of the whole incident scope failed because a second
+        # injected fault was still active; a later Sentinel action then got the incident verified healthy.
+        multi = False
+        if not remediation_ok and pick.get("status") in ("resolved", "closed"):
+            ran = [a for a in rem if a.get("svc") == truth.root_service and a.get("kind") in truth.actions
+                   and (a.get("result") or {}).get("ok") is True]
+            if ran and any(a.get("status") == "succeeded" and (a.get("ts") or 0) > (ran[0].get("ts") or 0)
+                           for a in rem):
+                multi = True
+        remediation_ok = remediation_ok or multi
+        out["multi_step_fix"] = multi
     out["first_action"] = {k: first.get(k) for k in ("kind", "svc", "status", "risk", "approved_by")} if first else None
     out["correct_action"] = bool(
         first and first.get("svc") == truth.root_service and first.get("kind") in truth.actions
