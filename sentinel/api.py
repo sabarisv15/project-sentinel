@@ -60,8 +60,9 @@ def require_token(request: Request) -> None:
     want = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
     if not want:
         return
-    from . import arcnave as _an  # same rule as the ArcNave proxy: X-Sentinel-Token, ?token=, Bearer, cookie
-    if not _an._is_admin(request):
+    got = request.headers.get("x-sentinel-token") or request.query_params.get("token") or ""
+    import hmac
+    if not hmac.compare_digest(got.encode(), want.encode()):
         raise HTTPException(401, "admin token required (X-Sentinel-Token header)")
 
 
@@ -718,10 +719,8 @@ UI = os.environ.get("SENTINEL_UI") or ("arcnave" if _arcnave.enabled() else "ops
 if UI == "arcnave":
     app.include_router(_arcnave.build_router())
 if os.path.isdir(DIST):
-    if UI == "arcnave":
-        app.mount("/ops", StaticFiles(directory=DIST, html=True), name="dashboard")
-    else:
-        app.mount("/ops", StaticFiles(directory=DIST, html=True), name="dashboard-ops")
+    app.mount("/ops", StaticFiles(directory=DIST, html=True), name="dashboard-ops")
+    if UI != "arcnave":
         app.mount("/", StaticFiles(directory=DIST, html=True), name="dashboard")
 else:
     @app.get("/", response_class=HTMLResponse)

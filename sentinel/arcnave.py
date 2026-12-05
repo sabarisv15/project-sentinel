@@ -565,12 +565,14 @@ def _is_admin(request) -> bool:
     if not want:
         return True  # local dev without a token: same rule as the Sentinel API
     import hmac
+    # judges (SENTINEL_JUDGE_TOKEN) may chat, upload and approve in the ArcMates app too
+    wants = [w for w in (want, os.environ.get("SENTINEL_JUDGE_TOKEN", "")) if w]
     got = [request.headers.get("x-sentinel-token", ""), request.query_params.get("token", ""),
            request.cookies.get("sentinel_token", "")]
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         got.append(auth[7:].strip())
-    return any(g and hmac.compare_digest(g, want) for g in got)
+    return any(g and hmac.compare_digest(g, w) for g in got for w in wants)
 
 
 from fastapi import APIRouter, Request  # noqa: E402  (module level: FastAPI resolves these annotations by name)
