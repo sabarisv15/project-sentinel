@@ -6,6 +6,7 @@ Every command is a thin HTTP call to the Sentinel API. Nothing here executes inf
 autonomous mode), wait for a human approval in the dashboard, or refuse.
 
     sentinelctl overview
+    sentinelctl incidents --since 13:00 --until 14:00 --tz Asia/Kolkata   (what broke in a time window)
     sentinelctl context INC-1
     sentinelctl metrics payments --name pool_in_use --since 300
     sentinelctl logs payments --level error --since 300 --grep timeout
@@ -135,8 +136,12 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("incident")
     c = sub.add_parser("incident", help="incident with rca, actions and timeline")
     c.add_argument("incident")
-    c = sub.add_parser("incidents", help="list incidents")
+    c = sub.add_parser("incidents", help="list incidents; with --since/--until: what broke in a time window "
+                                         "(plain-language summary + chaos tests)")
     c.add_argument("--status")
+    c.add_argument("--since", help="13:00, 1pm, 2026-12-06 13:00, -2h ... (local to --tz)")
+    c.add_argument("--until", help="same formats (default now)")
+    c.add_argument("--tz", help="IANA time zone of the times, e.g. Asia/Kolkata (default: server SENTINEL_TZ or UTC)")
     c = sub.add_parser("metrics", help="metric series for a service")
     c.add_argument("svc")
     c.add_argument("--name", required=True, help="e.g. latency_p95_ms, error_rate, cpu, rss_mb, pool_in_use")
@@ -193,7 +198,10 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "incident":
         _out(_req("GET", f"/incidents/{a.incident}"))
     elif a.cmd == "incidents":
-        _out(_req("GET", "/incidents", {"status": a.status}), 30)
+        if a.since or a.until:
+            _out(_req("GET", "/history", {"since": a.since or "-1h", "until": a.until or "now", "tz": a.tz}), 50)
+        else:
+            _out(_req("GET", "/incidents", {"status": a.status}), 30)
     elif a.cmd == "metrics":
         pts = _req("GET", "/metrics", {"svc": a.svc, "name": a.name, "since": _since(a.since)})
         if a.raw:

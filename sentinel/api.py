@@ -555,6 +555,38 @@ def report(iid: int, request: Request):
     return PlainTextResponse(md, media_type="text/markdown")
 
 
+@app.get("/api/incidents/{iid}/report.md")
+def incident_report_md(iid: int):
+    """The full technical incident report (written on resolve; generated on demand before that)."""
+    from .history import report_path, write_report
+    p = report_path(iid)
+    inc = db().get_incident(iid)
+    if inc is None:
+        raise HTTPException(404, "incident not found")
+    try:
+        if not p.exists() or inc.get("status") not in ("resolved", "closed"):
+            md = engine().reporter.report(iid)
+            if inc.get("status") in ("resolved", "closed"):
+                write_report(engine().reporter, iid)
+        else:
+            md = p.read_text(encoding="utf-8")
+    except KeyError:
+        raise HTTPException(404, "incident not found")
+    return PlainTextResponse(md, media_type="text/markdown; charset=utf-8",
+                             headers={"Content-Disposition": f'attachment; filename="incident-INC-{iid}-report.md"'})
+
+
+@app.get("/api/history")
+def history(since: str = "-1h", until: str = "now", tz: str | None = None, limit: int = 50):
+    """Plain-language answer to "what broke between X and Y": incidents and chaos tests in a time window.
+    since/until: 13:00, 1pm, 2026-12-06 13:00, ISO, epoch, -2h. tz: IANA name (default SENTINEL_TZ or UTC)."""
+    from . import history as h
+    try:
+        return h.window(db(), since, until, tz, limit)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
 @app.get("/api/predictions")
 def predictions():
     return engine().detector.predictions()

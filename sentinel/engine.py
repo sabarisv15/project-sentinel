@@ -1,7 +1,7 @@
 """Sentinel engine: the self-healing control loop.
 
     telemetry -> Monitor (detect) -> Correlator (incident) -> Investigator (RCA) -> Remediator (policy-gated
-    action) -> Verifier (recovery check; on failure try the next runbook) -> Reporter (postmortem + KB)
+    action) -> Verifier (recovery check; on failure try the next runbook) -> Reporter (incident report + KB)
 
 Each incident has a blackboard record shared by the agents. Slow work (LLM, executor calls) runs in a worker
 pool so the loop keeps detecting while an incident is being handled.
@@ -593,8 +593,13 @@ class Engine:
             self.detector.reset(s)
         try:
             kb_id = self.reporter.learn(b.incident_id, outcome)
+            try:  # ONE full technical incident report per incident, served at /api/incidents/{id}/report.md
+                from .history import write_report
+                write_report(self.reporter, b.incident_id)
+            except Exception as e:  # pragma: no cover
+                log.warning("incident report file for INC-%s failed: %s", b.incident_id, e)
             self.board.post(b.incident_id, "reporter", "report",
-                            f"Postmortem written; knowledge base entry #{kb_id} recorded ({outcome})")
+                            f"Incident report written; knowledge base entry #{kb_id} recorded ({outcome})")
         except Exception as e:
             self.board.post(b.incident_id, "reporter", "error", f"report failed: {e}")
         b.set_phase("done")
