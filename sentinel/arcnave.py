@@ -350,7 +350,9 @@ def reflect_now(fleet) -> list[str]:
     ids, st = dict(_load_ids()), _load_sync()
     changed = reconcile_imported(_fleet_api(fleet), have, fleet.list(), ids, st)
     if changed:
-        _save_sync(st)
+        latest = _load_sync()  # the backend's sync loop writes this file too: merge only what changed here
+        latest.update({fid: st[fid] for fid in changed if fid in st})
+        _save_sync(latest)
         _STATES.update(ts=0.0)
     return changed
 
