@@ -69,7 +69,26 @@ class Remediator:
 
     # ---- planning ----------------------------------------------------------
     def plan(self, rca: dict) -> list[dict]:
-        svc, fault = rca["root_cause_service"], rca.get("fault", "unknown")
+        """Runbook options. Compound incidents (several causes) get one action per cause: the first option of
+        every secondary cause is marked batch=True, so it runs right after the primary fix, before verification."""
+        causes = [c for c in (rca.get("causes") or []) if c.get("svc") and c.get("fault")]
+        if len(causes) > 1:
+            per = [self._plan_one(c["svc"], c["fault"]) for c in causes]
+            for i, opts in enumerate(per):
+                for o in opts:
+                    o["cause"] = f"{causes[i]['fault']} on {causes[i]['svc']}"
+            out = []
+            depth = max(len(p) for p in per)
+            for k in range(depth):
+                for i, opts in enumerate(per):
+                    if k < len(opts):
+                        o = opts[k]
+                        o["batch"] = k == 0 and i > 0
+                        out.append(o)
+            return out
+        return self._plan_one(rca["root_cause_service"], rca.get("fault", "unknown"))
+
+    def _plan_one(self, svc: str, fault: str) -> list[dict]:
         rbs = options_for(fault)
         kinds = [r.kind for r in rbs]
         ranked = self.kb.rank_runbooks(fault, kinds)
