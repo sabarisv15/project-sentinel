@@ -380,8 +380,12 @@ class ServiceRuntime:
                                upstream_path=path)
         if r.status_code >= 500:
             self.metrics.upstream_errors[dep] += 1
-            raise ServiceError(502, f"upstream error from {dep}: HTTP {r.status_code}", dep=dep,
-                               upstream_code=r.status_code, upstream_path=path)
+            try:
+                why = str(r.json().get("error", ""))[:200]
+            except Exception:
+                why = ""
+            raise ServiceError(502, f"upstream error from {dep}: HTTP {r.status_code}" + (f" ({why})" if why else ""),
+                               dep=dep, upstream_code=r.status_code, upstream_path=path, upstream_error=why or None)
         try:
             return r.json()
         except Exception:
@@ -430,10 +434,10 @@ class ServiceRuntime:
         return "\n".join(out) + "\n"
 
     def health(self) -> dict[str, Any]:
-        n, err, p95 = self.metrics.window(30)
+        n, err, p95 = self.metrics.window(10)
         status = "ok"
         reasons = []
-        if n >= 5 and err > 0.2:
+        if n >= 3 and err > 0.2:
             status, _ = "degraded", reasons.append(f"error_rate={err:.2f}")
         if self.pool is not None and self.pool.in_use >= self.pool.capacity:
             status, _ = "degraded", reasons.append("pool exhausted")
@@ -513,7 +517,7 @@ def make_app(name: str, register) -> FastAPI:
                            rss_mb=round(rss_bytes() / 1e6, 1), trace_id=trace_id)
             if rt.active("error_burst") and random.random() < 0.5:
                 _serialize_response({"route": route})
-            if rt.bug and random.random() < 0.4 and request.method == "POST":
+            if rt.bug and random.random() < 0.6 and request.method == "POST":
                 _apply_pricing_rules({"amount": 10}, rt.version)
             resp = await call_next(request)
             code = resp.status_code
