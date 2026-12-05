@@ -22,6 +22,11 @@ def load_policy(path: str | None = None) -> dict:
         pol = yaml.safe_load(f) or {}
     if os.environ.get("SENTINEL_MODE") in MODES:
         pol["mode"] = os.environ["SENTINEL_MODE"]
+    rl = pol.setdefault("rate_limits", {})
+    for env, key in (("SENTINEL_RATE_PER_SVC", "per_service_actions"), ("SENTINEL_RATE_GLOBAL", "global_actions"),
+                     ("SENTINEL_RATE_WINDOW_S", "window_s")):
+        if os.environ.get(env, "").strip():
+            rl[key] = int(float(os.environ[env]))
     return pol
 
 
