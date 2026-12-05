@@ -62,3 +62,18 @@ scheduler: {enabled: false, tick_s: 5, utc_offset_min: 330}
 server: {host: 127.0.0.1, port: 47970, token_env: ARCMATE_TOKEN}
 # headless: no human sits at ArcMate; anything that would need ArcMate-side confirmation is denied
 safety: {headless_answer: deny}
+
+# New ArcMate interview (arc-harness `extensions.onboarding`): the Sentinel services every ArcMate can already watch
+# and act on through sentinelctl, so the interviewer never asks which system or connector to use for them, and a
+# model step that takes longer than timeout_s falls back to the built-in questions.
+# tests/test_arcmate_onboarding_config.py keeps this list in step with sentinel/topology.py and onboarding.SIGNAL_WORDS.
+extensions:
+  onboarding:
+    timeout_s: 15
+    notes: "every ArcMate reaches these Sentinel services through the built-in sentinelctl tool (metrics, logs, traces, incidents, policy-gated actions); no connector is needed"
+    systems:
+      - {name: gateway, aliases: [edge, ingress, frontend], signals: [latency, errors, availability, cpu, memory, capacity, deploy], description: "Sentinel's entrypoint service; routes every request to orders"}
+      - {name: orders, aliases: [order, checkout, cart], signals: [latency, errors, availability, cpu, memory, deploy], description: "order service; calls payments and inventory"}
+      - {name: payments, aliases: [payment, billing, card, refunds], signals: [latency, errors, availability, cpu, memory, deploy], description: "payment service; calls dbproxy"}
+      - {name: inventory, aliases: [stock, catalog, warehouse, sku], signals: [latency, errors, availability, cpu, memory, deploy], description: "stock and catalog service, called by orders"}
+      - {name: dbproxy, aliases: [database, db, db proxy, connection pool], signals: [latency, errors, availability, pool, cpu, memory], description: "stateful database proxy behind payments"}
