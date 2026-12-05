@@ -75,7 +75,7 @@ def test_onboarded_arcmate_owns_inventory_latency(tmp_path, monkeypatch, clock):
 
     tm = _onboard(eng.fleet, "Watch inventory latency")
     assert tm["scope"]["services"] == ["inventory"] and "latency" in tm["scope"]["signals"]
-    sid = f"tm-{tm['id']}"
+    sid = f"work-tm-{tm['id']}"
 
     rnd = random.Random(5)
     t = clock["now"]

@@ -629,10 +629,10 @@ class Fleet:
         ans = None
         try:
             if self.consult_fn is not None:
-                ans = self.consult_fn(q, self.session_id(c["id"]))
+                ans = self.consult_fn(q, self.work_session_id(c["id"]))
             else:
                 from .agents import arcmate_backend  # type: ignore
-                ans = arcmate_backend.ask(q, session_hint=self.session_id(c["id"]), timeout_s=90)
+                ans = arcmate_backend.ask(q, session_hint=self.work_session_id(c["id"]), timeout_s=90)
         except Exception:
             ans = None
         if not ans or not ans.get("answer"):
@@ -725,6 +725,13 @@ class Fleet:
         return ran
 
     # ------------------------------------------------------------------ chat + summary
+    @staticmethod
+    def work_session_id(tid: int) -> str:
+        """Hidden ArcMate session for incident work (briefs, helpers, consults, scratch files): never shown in the
+        ArcMate's chat (tm-<id>), which only gets Sentinel's plain-language cards. Viewable for debugging via the
+        ArcMate sessions API (GET /v1/sessions/work-tm-<id>/messages)."""
+        return "work-" + Fleet.session_id(tid)
+
     @staticmethod
     def session_id(tid: int) -> str:
         """Each teammate chats/investigates in its own ArcMate session inside arc-harness."""

@@ -62,6 +62,10 @@ _session_locks: dict[str, threading.Lock] = {}
 SESSION_OWNER: dict[str, str] = {}
 PENDING_REPORT: dict[str, list[str]] = {}  # sid -> incident ids whose final report was cut off (retried once)
 BUSY_WAIT_S = float(os.environ.get("SENTINEL_ARCMATE_BUSY_WAIT_S", "30"))
+# after Sentinel resolves an incident, ArcMate gets this long for its short report (then it is cut off)
+REPORT_CAP_S = float(os.environ.get("SENTINEL_ARCMATE_REPORT_CAP_S", "60"))
+# a model call with no sign of life for this long is cancelled and retried once (the gateway's own cap is 120 s)
+MODEL_CALL_CAP_S = float(os.environ.get("SENTINEL_ARCMATE_MODEL_CALL_CAP_S", "150"))
 INTERRUPTED = {"[interrupted]", "interrupted", "[cancelled]", "[canceled]"}
 
 
@@ -473,7 +477,9 @@ def _brief(incident_id, context: dict | None) -> str:
         "Chat style: everything you write here is shown to people in a chat. Each message is 1-3 short plain-English "
         "sentences (what is wrong, what you are doing, the result): no epoch timestamps, metric dumps, JSON or slopes "
         "(put evidence in the RCA). Helpers report in at most 5 plain lines. Your final reply is 2-4 sentences: "
-        "cause, fix, time to resolve; Sentinel writes the full incident report file.",
+        "cause, fix, time to resolve; Sentinel writes the full incident report file. Write scratch files (rca json, "
+        "notes) under /tmp only, never attach files to your replies and do not call deliver_work: the incident "
+        "report .md is the only file people get.",
         "Evidence rules: signals.<svc>.dependency_verdicts tells you whether each 'timeout calling Y' is caller-side "
         "(Y healthy by its own signals; its rps/in-flight drop because requests never reach it, so blame the caller) "
         "or callee-side. A pool or latency spike that has already drained (pool_util_now low, latency_recovered) "
@@ -511,6 +517,49 @@ def _last_message_id(sid: str) -> int:
     return max([int(m.get("id") or 0) for m in msgs] or [0])
 
 
+def work_session(sid: str | None) -> str | None:
+    """Incident work runs in a hidden session next to the ArcMate's chat (tm-<id> -> work-tm-<id>), so the brief,
+    its context JSON, helper briefs, scratch files and raw replies never show in chat."""
+    if sid and sid.startswith("tm-"):
+        return "work-" + sid
+    return sid
+
+
+def wrapup_prompt(incident_id: str, summary: str) -> str:
+    return (f"Sentinel has resolved INC-{incident_id}: {summary[:400]} Stop investigating INC-{incident_id} now: "
+            "no more tools, helpers or actions. Reply right away with 2-3 plain sentences: what broke, what fixed "
+            "it and how long it took. Sentinel writes the full incident report file.")
+
+
+def _incident_state(incident_id: str) -> tuple[str, str]:
+    try:
+        code, inc = _api("GET", f"/incidents/{incident_id}", timeout=5)
+    except Exception:
+        return "", ""
+    if code != 200 or not isinstance(inc, dict):
+        return "", ""
+    tl = [e for e in (inc.get("timeline") or []) if e.get("kind") == "reporting"]
+    return str(inc.get("status") or ""), str((tl[-1].get("text") if tl else "") or inc.get("title") or "")
+
+
+def _watch_model_calls(sid: str, agents: list[dict], retried: set, emit) -> None:
+    """Cancel a model call stuck past MODEL_CALL_CAP_S and retry it once (per agent and turn)."""
+    for a in agents:
+        act = a.get("activity") or {}
+        if act.get("phase") != "model" or float(act.get("since_heartbeat_s") or 0) < MODEL_CALL_CAP_S:
+            continue
+        p = a.get("path") or "/root"
+        key = (p, int(a.get("turns") or 0))
+        if key in retried:
+            continue
+        retried.add(key)
+        _am("POST", f"/v1/sessions/{sid}/interrupt", {"agent": p, "close": False})
+        if p == "/root":
+            _am("POST", f"/v1/sessions/{sid}/messages", {"text": (
+                "Your last model call hung and was cancelled. Continue exactly where you left off, briefly.")})
+        log(f"{sid}: model call of {p} stuck {act.get('since_heartbeat_s')}s; cancelled and retried once")
+
+
 def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Callable[[dict], None] | None,
             start_after: int = 0) -> dict:
     """Follow an ArcMate session until it is quiet (final reply and no busy agents) or timeout. Returns a summary."""
@@ -523,6 +572,9 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
         seen_agents[(a.get("path"), str(a.get("task") or "")[:200])] = str(a.get("status") or "")
     code, tr0 = _am("GET", f"/v1/sessions/{sid}/trace")
     seen_mail = len((tr0.get("mail") or []) if code == 200 and isinstance(tr0, dict) else [])
+
+    wrap = {"sent": 0.0, "checked": 0.0, "done": False}
+    retried: set = set()
 
     def owned() -> bool:
         return incident_id is None or SESSION_OWNER.get(sid, str(incident_id)) == str(incident_id)
@@ -553,6 +605,10 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
         for m in (msgs if code == 200 and isinstance(msgs, list) else []):
             after = max(after, int(m.get("id") or 0))
             if m.get("role") == "user" and m.get("kind") not in ("event", "system"):
+                if wrap["sent"] and str(m.get("text") or "").startswith("Sentinel has resolved INC-"):
+                    continue  # our own wrap-up request
+                if str(m.get("text") or "").startswith("Your last model call hung"):
+                    continue
                 user_msgs += 1
                 if user_msgs > 1 and final is not None:
                     # a person is now chatting with this ArcMate: its replies are not this incident's report
@@ -561,13 +617,38 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
             if m.get("role") != "assistant":
                 continue
             if m.get("kind") == "final":
+                if wrap["sent"] and is_interrupted(m.get("text")):
+                    continue  # the turn we cut off for the wrap-up
                 final = m.get("text") or ""
+                if wrap["sent"]:
+                    wrap["done"] = True
                 if is_interrupted(final) and incident_id:
                     _pending(sid, incident_id)
                 emit(final, "arcmate:/root", "report")
             else:
                 emit(m.get("text") or "", "arcmate:/root", "update")
         agents = _agents(sid)
+        _watch_model_calls(sid, agents, retried, emit)
+        busy_now = any(str(a.get("status") or "") in BUSY for a in agents)
+        if incident_id and not wrap["sent"] and busy_now and time.time() - wrap["checked"] > 5:
+            # post-resolution cap: once Sentinel resolved the incident, ArcMate stops and writes a short report
+            wrap["checked"] = time.time()
+            status, summary = _incident_state(incident_id)
+            if status in ("resolved", "closed") and final is not None and not is_interrupted(final):
+                for a in agents:  # the report is in; helpers still running are just noise now
+                    if a.get("path") != "/root" and str(a.get("status") or "") in BUSY:
+                        _am("POST", f"/v1/sessions/{sid}/interrupt", {"agent": a.get("path"), "close": True})
+            elif status in ("resolved", "closed"):
+                for a in agents:
+                    if str(a.get("status") or "") in BUSY:
+                        _am("POST", f"/v1/sessions/{sid}/interrupt",
+                            {"agent": a.get("path"), "close": a.get("path") != "/root"})
+                _am("POST", f"/v1/sessions/{sid}/messages", {"text": wrapup_prompt(incident_id, summary)})
+                wrap["sent"] = time.time()
+                end = min(end, time.time() + REPORT_CAP_S)
+                _RETRIED.add((sid, str(incident_id)))  # never re-asked later: the cap is the cap
+                log(f"{sid}: INC-{incident_id} resolved while ArcMate was busy; asked for a short report "
+                    f"(cap {REPORT_CAP_S:.0f}s)")
         for a in agents:
             p, st = a.get("path"), str(a.get("status") or "")
             if p == "/root":
@@ -597,7 +678,16 @@ def _stream(sid: str, incident_id: str | None, timeout_s: float, on_event: Calla
                 break
         else:
             quiet_since = None
+        if wrap["done"] and not busy:
+            break
         time.sleep(2)
+    if wrap["sent"] and not wrap["done"]:
+        for a in _agents(sid):
+            if str(a.get("status") or "") in BUSY:
+                _am("POST", f"/v1/sessions/{sid}/interrupt", {"agent": a.get("path"), "close": a.get("path") != "/root"})
+        emit(f"ArcMate's short report on INC-{incident_id} did not arrive within {REPORT_CAP_S:.0f}s; "
+             "Sentinel's incident report stands.", "arcmate", "update")
+        PENDING_REPORT[sid] = [x for x in PENDING_REPORT.get(sid, []) if x != str(incident_id)]
     usage = tr.get("usage") if isinstance(tr, dict) else None
     return {"final": final, "timed_out": final is None, "agents": [k[0] for k in seen_agents], "usage": usage}
 
@@ -645,6 +735,7 @@ def investigate_incident(incident_id, context: dict | None = None, timeout_s: fl
     scope across incidents; ``brief_prefix`` carries the teammate's role/scope/instructions."""
     incident_id = str(incident_id)
     timeout_s = timeout_s or TIMEOUT_S
+    session_id = work_session(session_id)  # never the visible chat session
     t0 = time.time()
     try:
         if not ensure_running():

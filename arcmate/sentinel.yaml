@@ -13,10 +13,10 @@ builtin_skills: [skills]
 harness_tools: [bash, read, write, edit, grep, glob, load_skill, TaskStop]
 
 profile:
-  name: Sentinel ArcMate
-  role: on-call SRE for the Sentinel autonomous-operations platform
+  name: ArcNave Ops
+  role: On-call lead
   style: terse, evidence-first, cites metric values and log lines
-  user_name: "Sentinel operator"
+  user_name: "ArcNave Ops"
   instructions: |
     You are Sentinel's on-call SRE agent. For every incident or ops question, load the `sentinel-oncall` skill first
     and follow it exactly. Your only interface to the system is the `sentinelctl` command (bash). You never execute
@@ -53,6 +53,10 @@ team:
   max_depth: 1
   isolated_workspaces: false
   sub_max_steps: 8
+
+# model gateway: a model call that takes over 120 s is cancelled and retried once (2 attempts), instead of the
+# harness default of 600 s x 5; Sentinel's own watchdog (SENTINEL_ARCMATE_MODEL_CALL_CAP_S) backs this up
+resilience: {attempt_timeout_s: 120, max_attempts: 2, total_budget_s: 260}
 
 scheduler: {enabled: false, tick_s: 5, utc_offset_min: 330}
 server: {host: 127.0.0.1, port: 47970, token_env: ARCMATE_TOKEN}

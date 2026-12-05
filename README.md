@@ -54,20 +54,20 @@ scope, schedule, autonomy level and standing brief:
 
 | Teammate | Owns | Job |
 |---|---|---|
-| Payments On-call | payments | Checkout errors, latency and availability |
-| Edge & Orders Guardian | gateway, orders | User-facing errors and latency |
-| Database Guardian | dbproxy, inventory | Pool saturation and the data tier. Database actions always need a human |
-| Release Guard | all services (deploys) | Consulted on every deploy-related fault, proposes rollbacks |
-| Cost & Capacity Analyst | all services (cost, capacity) | Proactive right-sizing and capacity insights. Never handles incidents |
+| Payments Buddy | payments | Checkout errors, latency and availability |
+| Orders Keeper | gateway, orders | User-facing errors and latency |
+| Data Keeper | dbproxy, inventory | Pool saturation and the data tier. Database actions always need a human |
+| Release Checker | all services (deploys) | Consulted on every deploy-related fault, proposes rollbacks |
+| Cost Saver | all services (cost, capacity) | Proactive right-sizing and capacity insights. Never handles incidents |
 
 When an incident opens, it is assigned to the teammate that owns the first service with symptoms. Once the
 RCA names the root-cause service, that service's owner takes over, and the earlier owner and any impacted
-scopes are consulted (Release Guard on deploy faults). The owner runs a multi-agent ArcMate investigation
+scopes are consulted (Release Checker on deploy faults). The owner runs a multi-agent ArcMate investigation
 (logs, metrics and dependency analysts). Every action, whichever teammate proposes it, goes through the same
 policy and approval layer: low and medium risk run automatically in autonomous mode, and only critical
 actions wait for a person ([docs/POLICY.md](docs/POLICY.md)).
 
-![Incident owned by the Database Guardian, waiting for approval](docs/screenshots/dashboard-tm-incident-owner.png)
+![Incident owned by Data Keeper, waiting for approval](docs/screenshots/dashboard-tm-incident-owner.png)
 
 ## Dashboard
 
@@ -86,7 +86,7 @@ actions wait for a person ([docs/POLICY.md](docs/POLICY.md)).
 On-call engineers spend most of an incident just finding the cause: reading dashboards, grepping logs, and
 walking the dependency graph. Sentinel automates that loop. It detects the problem in seconds, writes an RCA
 that cites the metrics and log lines it relied on, proposes the matching runbook, and either runs it (low or
-medium risk) or asks a human for approval (critical risk only). Then it verifies recovery and writes the postmortem.
+medium risk) or asks a human for approval (critical risk only). Then it verifies recovery and writes the incident report.
 We measure the improvement in the eval suite: see [eval/RESULTS.md](eval/RESULTS.md).
 
 ## Features mapped to the problem statement
@@ -169,7 +169,7 @@ Real numbers from our own runs; failures are reported as failures. Full tables i
   breach); the S09 cascade healed dbproxy but not the second fault (payments latency) inside the window;
   S11 bad_deploy on orders ran on a dirty baseline (a dbproxy incident left open) and no separate incident opened.
 - Cloud Run, ArcMate backend, 4 key scenarios: 2 passed. db_pool_exhaustion was detected in 4.4 s; the
-  Database Guardian raised pool_size 8 to 24 (medium risk, ran on its own) and it healed in 85.8 s.
+  Data Keeper raised pool_size 8 to 24 (medium risk, ran on its own) and it healed in 85.8 s.
   bad_deploy on orders was owned by Edge & Orders and healed in 112.5 s. dependency_timeout on payments was
   detected (about 5 s) but blamed on dbproxy, both on a dirty baseline and in a clean rerun; the proposed
   critical actions were rejected by the eval operator, so nothing unsafe ran. The memory_leak run overlapped a

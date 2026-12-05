@@ -671,12 +671,10 @@ def incident_report_md(iid: int):
     if inc is None:
         raise HTTPException(404, "incident not found")
     try:
-        if not p.exists() or inc.get("status") not in ("resolved", "closed"):
-            md = engine().reporter.report(iid)
-            if inc.get("status") in ("resolved", "closed"):
-                write_report(engine().reporter, iid)
-        else:
-            md = p.read_text(encoding="utf-8")
+        # always current: the ArcMate's wrap-up notes can arrive after the incident resolved
+        md = engine().reporter.report(iid)
+        if inc.get("status") in ("resolved", "closed"):
+            write_report(engine().reporter, iid)
     except KeyError:
         raise HTTPException(404, "incident not found")
     return PlainTextResponse(md, media_type="text/markdown; charset=utf-8",

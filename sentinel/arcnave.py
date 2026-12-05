@@ -33,8 +33,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import plain
+
 WORKSPACE = os.environ.get("SENTINEL_ARCNAVE_WORKSPACE", "default")
-WORKSPACE_NAME = os.environ.get("SENTINEL_ARCNAVE_WORKSPACE_NAME", "Sentinel")
+WORKSPACE_NAME = os.environ.get("SENTINEL_ARCNAVE_WORKSPACE_NAME", "ArcNave")
 # the ArcNave harness UI (with the ArcMates sidebar); /app/teammates/ on builds before it landed
 def _ui_path() -> str:
     """The ArcNave harness UI (ArcMates sidebar, #/m/<id> chats); SENTINEL_ARCNAVE_UI_PATH overrides."""
@@ -156,8 +158,10 @@ def _profile(t: dict) -> dict:
         "infrastructure directly: every remediation goes through `sentinelctl action propose`, which Sentinel's policy "
         "approves, queues for a human (critical) or blocks. Evidence (metric values, log lines) goes in the RCA.\n\n"
         + chat_style())
-    return {"name": t.get("name") or f"Teammate {t.get('id')}", "role": (t.get("role") or "Sentinel on-call")[:200],
-            "instructions": instr[:10000], "scope": scope.strip(", ") or "the whole Sentinel fleet",
+    friendly = plain.FRIENDLY.get(str(t.get("name") or ""))  # ArcNave's friendly names (seed ArcMates)
+    name, role, watch = friendly or (t.get("name") or f"ArcMate {t.get('id')}", t.get("role") or "ArcNave on-call",
+                                     scope.strip(", ") or "everything")
+    return {"name": name, "role": role[:200], "instructions": instr[:10000], "scope": watch,
             "autonomy": "auto" if t.get("autonomy") in ("auto", "autonomous", None, "") else "review",
             "workspace": WORKSPACE, "avatar": {"shape": SHAPES[i % len(SHAPES)], "palette": PALETTES[i % len(PALETTES)]},
             "template": "sentinel", "connectors": ["sentinel"]}
@@ -414,6 +418,8 @@ class Mirror:
     def __init__(self, db=None, post_fn=None):
         self.db = db
         self.post_fn = post_fn or post_event
+        self.final: dict[int, dict] = {}  # incident -> the one final card (owner, plain body, original time)
+        self.notes: dict[int, list[str]] = {}  # incident -> the ArcMate's own wrap-up texts (merged into Show more)
         self.q: queue.Queue = queue.Queue(maxsize=2000)
         self.seen: set = set()
         self.carded: set = set()
@@ -550,18 +556,20 @@ class Mirror:
             if tid is not None:
                 own = self._name(owner)
                 out.append((tid, base | {"kind": "consult_request", "title": f"Consult request: INC-{iid}",
-                                         "body": f"{own or 'The owner'} asked for my view on INC-{iid} "
-                                                 f"\"{inc.get('title', '')}\"."}))
+                                         "body": f"{own or 'The owner'} asked for my view on INC-{iid}: "
+                                                 f"{plain.incident_line(inc)}."}))
             return out
         if kind == "consult_reply":
             m = re.match(r"teammate:(.+)$", actor)
             tid = self._teammate_by_name(m.group(1)) if m else None
-            body = text.split(": ", 1)[1] if ": " in text else text
+            full = text.split(": ", 1)[1] if ": " in text else text
+            body = plain.rewrite(full, self.db, int(iid))
+            base = base | {"full": full}
             if tid is not None:
                 out.append((tid, base | {"kind": "consult_reply", "title": f"My reply on INC-{iid}", "body": body}))
             if owner is not None and owner != tid:
                 out.append((owner, base | {"kind": "consult_reply",
-                                           "title": f"{m.group(1) if m else 'An ArcMate'} replied on INC-{iid}",
+                                           "title": f"{plain.display_name(m.group(1)) if m else 'An ArcMate'} replied on INC-{iid}",
                                            "body": body}))
             return out
         if owner is None:
@@ -573,29 +581,54 @@ class Mirror:
                 return []
             self.rca_posted[int(iid)] = sig
             ev = _fmt_evidence(e.get("evidence"))
-            body = text + (f"\n\nEvidence:\n{ev}" if ev else "")
-            out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: root cause", "body": body}))
+            full = text + (f"\n\nEvidence:\n{ev}" if ev else "")
+            out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: root cause",
+                                       "body": plain.rewrite(text, self.db, int(iid)), "full": full}))
         elif kind == "report" and actor == "reporter":
             return []  # "report written; KB entry #n": the resolved card carries the download instead
         elif kind in ("reporting", "report"):
+            # exactly ONE final message per incident: Sentinel's resolved card, in plain words; the ArcMate's own
+            # wrap-up (technical) is merged into its "Show more" text and the incident report, never a second card
             pm = {"report_url": f"/api/incidents/{iid}/report.md", "report_label": "Download incident report (.md)"}
-            if kind == "reporting":
-                from .history import resolution_summary
-                try:
-                    body = resolution_summary(self.db, int(iid)) or text
-                except Exception:
-                    body = text
-                out.append((owner, base | pm | {"kind": "incident_step", "title": f"INC-{iid}: resolved",
-                                                "body": body}))
-            else:  # the ArcMate's own wrap-up
-                out.append((owner, base | pm | {"kind": "incident_step", "title": f"INC-{iid}: wrap-up",
-                                                "body": text}))
+            if kind == "report":
+                if is_noise(text):
+                    return out
+                self.notes.setdefault(int(iid), [])
+                if text.strip() and text.strip() not in self.notes[int(iid)]:
+                    self.notes[int(iid)].append(text.strip())
+                if int(iid) not in self.final:
+                    return out  # merged when the incident resolves
+            elif int(iid) in self.final:
+                return out  # already posted (one final per incident)
+            from .history import resolution_summary
+            try:
+                summary = resolution_summary(self.db, int(iid)) or text
+            except Exception:
+                summary = text
+            notes = self.notes.get(int(iid)) or []
+            full = summary + ("\n\nArcMate's notes:\n\n" + "\n\n".join(notes) if notes else "")
+            if int(iid) not in self.final:
+                body = plain.rewrite(summary + (" " + notes[-1] if notes else ""), self.db, int(iid), final=True)
+                self.final[int(iid)] = {"owner": owner, "body": body, "ts": base["ts"]}
+                replace = False
+            else:
+                f = self.final[int(iid)]
+                owner, body, replace = f["owner"], f["body"], True
+                base = base | {"ts": f["ts"]}
+            out.append((owner, base | pm | {"kind": "incident_step", "step": "resolved", "title": f"INC-{iid}: resolved",
+                                            "body": body, "full": full, "dedupe_key": f"INC-{iid}-final",
+                                            "replace": replace}))
         else:
-            body = text
+            body, full = text, None
             if kind == "detected":
-                body = f"{text}\n\nSeverity {inc.get('severity', '?')}, services {', '.join(inc.get('services') or [])}."
+                body = f"INC-{iid} · {plain.incident_line(inc)}. I'm on it."
+                full = f"{text}\n\nSeverity {inc.get('severity', '?')}, services {', '.join(inc.get('services') or [])}."
+            elif kind == "assigned":
+                body, full = "I'm the owner of this incident.", text
+            elif actor.startswith("arcmate") or kind == "finding":
+                body, full = plain.rewrite(text, self.db, int(iid)), text
             out.append((owner, base | {"kind": "incident_step", "title": f"INC-{iid}: {title.lower()}",
-                                       "body": body}))
+                                       "body": body, "full": full}))
         out.extend(self._approval_cards(int(iid), owner, base))
         return out
 
@@ -641,7 +674,7 @@ class Mirror:
         if tid is None or self.db is None:
             return None
         rows = self.db.q("SELECT name FROM teammates WHERE id=?", (tid,))
-        return rows[0]["name"] if rows else None
+        return plain.display_name(rows[0]["name"]) if rows else None
 
     def _approval_cards(self, iid: int, owner: int, base: dict) -> list[tuple[int, dict]]:
         out = []
@@ -657,7 +690,9 @@ class Mirror:
             out.append((owner, base | {
                 "kind": "approval", "step": "approval", "action_id": aid,
                 "title": f"Approval needed: {a.get('kind')} {a.get('svc')} (risk {a.get('risk')})",
-                "body": f"Sentinel's policy needs a human for **{a.get('kind')} {a.get('svc')}** on INC-{iid} "
+                "body": f"I'd like to {plain.action_text(a.get('kind'), a.get('svc'))} to fix INC-{iid}. "
+                        f"ArcNave's safety rules need your OK first.",
+                "full": f"ArcNave's policy needs a human for {a.get('kind')} {a.get('svc')} on INC-{iid} "
                         f"(risk {a.get('risk')}). {str(a.get('reason') or a.get('detail') or '')[:600]}",
                 "actions": [
                     {"label": "Approve", "style": "primary", "method": "POST", "url": f"/api/actions/{aid}/approve"},
@@ -713,6 +748,27 @@ def _cut(s: str, n: int) -> str:
     return w.rstrip(" ,;:=-") + "…"
 
 
+FEED_SUMMARY_MAX = 80
+
+
+def feed_summary(text: str, max_len: int = FEED_SUMMARY_MAX) -> str:
+    """One short line (<= 80 chars, data.summary) for the Overview feed: what was found, not "INC-2: finding".
+    Keeps the speaker ("Metrics analyst: ...") and the first sentence, cut at a word boundary with "…"."""
+    t = _EPOCH.sub(lambda m: _clock(float(m.group(0))), (text or "").strip())
+    t = re.sub(r"\*\*|__|[`#>]", "", t)
+    t = re.sub(r"(^|\n)\s*(?:\d+[.)]|[-•])\s+", r"\1", t)  # list markers
+    t = re.sub(r"\s+", " ", t).strip()
+    who, rest = (t.split(": ", 1) if re.match(r"^[A-Z][\w &-]{0,30}: ", t) else ("", t))
+    rest = re.sub(r"^(?:\d+[.)]|[-•])\s+", "", rest)
+    rest = re.split(r"(?<=[.!?;])\s", rest, maxsplit=1)[0].rstrip(" .;")
+    out = f"{who}: {rest}" if who else rest
+    if len(out) <= max_len:
+        return out
+    cut = out[:max_len - 1]
+    cut = cut[:cut.rfind(" ")] if " " in cut[max_len // 2:] else cut
+    return cut.rstrip(" ,;:-—(") + "…"
+
+
 def summarise(text: str, max_sentences: int = 3, max_len: int = SUMMARY_MAX) -> tuple[str, bool]:
     """Card text: 1-3 complete sentences (raw key=value helper dumps skipped) plus a 'Key metrics' line.
     Returns (summary, shortened); when shortened the full text belongs in data.full."""
@@ -761,6 +817,14 @@ def summarise(text: str, max_sentences: int = 3, max_len: int = SUMMARY_MAX) -> 
     return summary, shortened
 
 
+_NOISE = re.compile(r"^\s*(Delivered to [^:]+:|\[interrupted\]|interrupted\s*$|Incident report pending)", re.I)
+
+
+def is_noise(text: str | None) -> bool:
+    """Harness bookkeeping that never belongs in chat ("Delivered to Sentinel operator: ...", cut-off turns)."""
+    return bool(_NOISE.match(text or ""))
+
+
 def to_event(ev: dict) -> dict:
     """Mirror event -> arc-harness teammates events API (POST /v1/teammates/{id}/events)."""
     step = ev.get("step") or "info"
@@ -772,18 +836,23 @@ def to_event(ev: dict) -> dict:
     iid = ev.get("incident_id")
     title = str(ev.get("title") or kind)[:200]
     full = str(ev.get("full") or ev.get("body") or "")[:19000]
-    body, shortened = (full, False) if kind == "approval" else summarise(
-        full, 4 if kind == "resolved" else 3, 480 if kind == "resolved" else SUMMARY_MAX)
+    shown = str(ev.get("body") or "") if ev.get("full") else full  # plain text shown; the original is "Show more"
+    body, shortened = (shown, False) if kind == "approval" else summarise(
+        shown, 4 if kind == "resolved" else 3, 480 if kind == "resolved" else SUMMARY_MAX)
+    shortened = shortened or (bool(ev.get("full")) and full.strip() != body.strip())
     out = {"kind": kind, "title": title, "body": body, "severity": sev, "source": "sentinel",
            "status": {"open": "open", "investigating": "investigating", "mitigating": "mitigated",
                       "resolved": "resolved"}.get(str(ev.get("status") or ""), str(ev.get("status") or "")) or None,
            "data": {k: ev[k] for k in ("step", "incident_title", "severity", "report_url", "report_label", "helpers")
                     if ev.get(k) is not None}}
     ts = float(ev.get("ts") or time.time())  # the ORIGINAL Sentinel event time, not the mirror post time
-    out["data"]["ts"] = round(ts, 3)
-    out["data"]["created_at"] = datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds")
-    out["created_at"] = out["data"]["created_at"]
-    out["ts"] = out["data"]["ts"]
+    if kind != "approval":
+        out["data"]["summary"] = feed_summary(str(ev.get("summary") or body or title))
+    if ev.get("replace"):
+        out["replace"] = True  # update the card in place (same dedupe_key), keeping its original time
+    # the original Sentinel event time goes top-level only (the UI shows it in the card header, not as a field)
+    out["created_at"] = datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds")
+    out["ts"] = round(ts, 3)
     if shortened:
         out["data"]["full"] = full  # "Open details" / "Show more" in the ArcNave card
     if iid is not None:
@@ -931,7 +1000,7 @@ _PUBLIC_GET = [re.compile(p) for p in (
     r"^v1/teammates(/templates)?$", r"^v1/teammates/[A-Za-z0-9_-]+(/activity|/messages|/events)?$",
     r"^v1/teammates/[A-Za-z0-9_-]+/files(/.*)?$",
     r"^v1/workspace/(dashboard|approvals)$",
-    r"^v1/sessions/tm-[A-Za-z0-9_-]+(/messages|/agents|/status|/events)?$",
+    r"^v1/sessions/(work-)?tm-[A-Za-z0-9_-]+(/messages|/agents|/status|/events)?$",  # work-tm-: "Open details"
     r"^v1/health$", r"^livez$",
 )]
 _HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade",

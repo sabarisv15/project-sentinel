@@ -96,7 +96,8 @@ def test_resolved_card_has_summary_and_download(tmp_path, monkeypatch):
             m._send(tid, ev)
     res = [e for e in evs if e["kind"] == "resolved"]
     assert len(res) == 1 and res[0]["data"]["report_url"] == f"/api/incidents/{a}/report.md"
-    assert "memory leak on payments" in res[0]["body"] and "4 min" in res[0]["body"]
+    assert "memory kept growing" in res[0]["body"] and "Fixed in 04:00" in res[0]["body"]
+    assert "memory leak on payments" in res[0]["data"]["full"]
     assert res[0]["data"]["report_label"] == "Download incident report (.md)"
     assert all("KB entry" not in e["body"] and "ostmortem" not in str(e) for e in evs)
 

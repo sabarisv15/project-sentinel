@@ -160,9 +160,9 @@ def test_consults_land_in_timeline(fleet):
     fleet.consult_fn = lambda q, sid: seen.append(sid) or {"answer": f"seen from {sid}", "source": "arcmate"}
     for r in fleet.consult(iid, "payments: down", arcmate=True):
         r["thread"].join(5)
-    assert sorted(seen) == ["tm-2", "tm-3"]
+    assert sorted(seen) == ["work-tm-2", "work-tm-3"]
     replies = [t for t in db.timeline(iid) if t["kind"] == "consult_reply"]
-    assert len(replies) == 2 and all("seen from tm-" in t["text"] for t in replies)
+    assert len(replies) == 2 and all("seen from work-tm-" in t["text"] for t in replies)
     iid2 = db.create_incident("orders: errors", "sev2", ["orders", "payments"], 50)
     fleet.route(iid2, ["orders", "payments"], "orders errors")
     fleet.consult(iid2, "orders errors", arcmate=False)
@@ -191,7 +191,7 @@ def test_engine_investigation_uses_owner_session(tmp_path, monkeypatch):
         eng._job_investigate(b)
     except Exception:
         pass
-    assert calls["session_id"] == "tm-1" and "Payments On-call" in calls["brief"] and "payments" in calls["brief"]
+    assert calls["session_id"] == "work-tm-1" and "Payments On-call" in calls["brief"] and "payments" in calls["brief"]
 
 
 def test_onboarding_adapter_persists(tmp_path):
@@ -255,11 +255,11 @@ def test_add_consults_after_scope_or_rca_grows(fleet):
     fleet.consult_fn = lambda q, sid: seen.append(sid) or {"answer": "deploy 2.3.2 is new", "source": "arcmate"}
     for r in fleet.add_consults(iid, ["gateway"], "gateway: bad deploy", [{"metric": "bad_deploy"}]):
         r["thread"].join(5)
-    assert seen == ["tm-4"]
+    assert seen == ["work-tm-4"]
     assert fleet.add_consults(iid, ["gateway"], "gateway: bad deploy") == []  # idempotent
     for r in fleet.add_consults(iid, ["gateway", "dbproxy"], "gateway: bad deploy"):
         r["thread"].join(5)
-    assert seen == ["tm-4", "tm-3"]
+    assert seen == ["work-tm-4", "work-tm-3"]
     names = [c["name"] for c in fleet.assignment(iid)["consults"]]
     assert names == ["Release Guard", "Database Guardian"]
     assert len([t for t in db.timeline(iid) if t["kind"] == "consult_reply"]) == 2
@@ -322,7 +322,7 @@ def test_rediagnosis_goes_to_owner_session_and_events_carry_owner(tmp_path, monk
         eng._job_rediagnose(b)
     except Exception:
         pass
-    assert calls and calls[0]["session_id"] == "tm-2" and calls[0]["require_new"]
+    assert calls and calls[0]["session_id"] == "work-tm-2" and calls[0]["require_new"]
     assert "RE-DIAGNOSIS" in calls[0]["brief"]
     assert (eng.db.get_incident(iid)["rca"] or {}).get("source") == "arcmate"
     inc_events = [d for k, d in bus.events if k == "incident" and "owner_teammate" in d]
