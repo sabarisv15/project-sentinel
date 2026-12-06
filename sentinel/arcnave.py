@@ -585,6 +585,8 @@ class Mirror:
         self.said: dict[int, set] = {}  # incident -> plain finding bodies already posted
         self.once: set = set()  # (incident, kind) already posted: detected / assigned
         self.final: dict[int, dict] = {}  # incident -> the one final card (owner, plain body, original time)
+        self.last_ts: dict[int, float] = {}  # incident -> newest event time posted (the final goes after it)
+        self.seq: dict[int, int] = {}  # incident -> events posted so far (data.seq, for the UI's ordering)
         self.notes: dict[int, list[str]] = {}  # incident -> the ArcMate's own wrap-up texts (merged into Show more)
         self.q: queue.Queue = queue.Queue(maxsize=2000)
         self.seen: set = set()
@@ -695,6 +697,50 @@ class Mirror:
 
     # -- translation
     def translate(self, e: dict) -> list[tuple[int, dict]]:
+        """Sentinel timeline step -> chat events, in incident order: every event gets data.seq, and the owner's
+        final reply ("Fixed") is always the incident's LAST event - anything that arrives after it (a late helper
+        reply) is dated just before it and the final is re-posted (replace) so it moves back to the end."""
+        out = self._translate(e)
+        if not out:
+            return out
+        res: list[tuple[int, dict]] = []
+        late = False
+        for tid, ev in out:
+            iid = ev.get("incident_id")
+            if iid is None:
+                res.append((tid, ev))
+                continue
+            iid = int(iid)
+            fin = self.final.get(iid)
+            is_final = ev.get("dedupe_key") == f"INC-{iid}-final"
+            last = self.last_ts.get(iid, 0.0)
+            if is_final:
+                if not ev.get("replace"):
+                    ev["ts"] = max(float(ev.get("ts") or 0), last + 0.001)
+                    if fin is not None:
+                        fin["ts"] = ev["ts"]
+                elif fin is not None:
+                    ev["ts"] = fin["ts"]
+                if fin is not None:
+                    fin["ev"] = (tid, dict(ev))
+            elif fin is not None and "ev" in fin:
+                ev["ts"] = round(fin["ts"] - 0.001, 3)  # before the final reply, never after it
+                late = True
+            self.last_ts[iid] = max(last, float(ev.get("ts") or 0))
+            self.seq[iid] = self.seq.get(iid, 0) + 1
+            ev["seq"] = self.seq[iid]
+            res.append((tid, ev))
+        if late:
+            iids = {int(ev["incident_id"]) for _, ev in res if ev.get("incident_id") is not None}
+            for iid in iids:
+                fin = self.final.get(iid) or {}
+                if "ev" in fin and not any(ev.get("dedupe_key") == f"INC-{iid}-final" for _, ev in res):
+                    tid, ev = fin["ev"]
+                    self.seq[iid] = self.seq.get(iid, 0) + 1
+                    res.append((tid, ev | {"replace": True, "seq": self.seq[iid]}))
+        return res
+
+    def _translate(self, e: dict) -> list[tuple[int, dict]]:
         kind, actor, text = e.get("kind") or "", e.get("actor") or "", e.get("text") or ""
         iid = e.get("incident_id")
         if iid is None or kind not in STEP:
@@ -783,16 +829,16 @@ class Mirror:
             notes = self.notes.get(int(iid)) or []
             full = summary + ("\n\nArcMate's notes:\n\n" + "\n\n".join(notes) if notes else "")
             if int(iid) not in self.final:
-                body = plain.rewrite(summary + (" " + notes[-1] if notes else ""), self.db, int(iid), final=True)
+                body = plain.final_reply(self.db, int(iid), summary + (" " + notes[-1] if notes else ""))
                 self.final[int(iid)] = {"owner": owner, "body": body, "ts": base["ts"]}
                 replace = False
             else:
                 f = self.final[int(iid)]
                 owner, body, replace = f["owner"], f["body"], True
                 base = base | {"ts": f["ts"]}
-            out.append((owner, base | pm | {"kind": "incident_step", "step": "resolved", "title": "Fixed",
-                                            "body": body, "full": full, "dedupe_key": f"INC-{iid}-final",
-                                            "replace": replace}))
+            out.append((owner, base | pm | self._final_data(int(iid), owner, body) | {
+                "kind": "incident_step", "step": "resolved", "title": "Fixed", "body": body, "full": full,
+                "dedupe_key": f"INC-{iid}-final", "replace": replace}))
         else:
             body, full = text, None
             if kind in ("detected", "assigned"):  # one card each per incident (re-routes / replays post twice)
@@ -804,6 +850,17 @@ class Mirror:
                 full = f"{text}\n\nSeverity {inc.get('severity', '?')}, services {', '.join(inc.get('services') or [])}."
             elif kind == "assigned":
                 body, full = "I'm the owner of this incident.", text
+            elif kind in ("action_proposed", "action_executed", "action_failed"):
+                # built from the structured action record only: the model never words a fix or an approval
+                card = plain.action_card(self.db, kind, text, e.get("evidence"), inc)
+                if card:
+                    title, body = card
+                    full = text
+                else:
+                    body, full = plain.step_line(kind, text, actor, inc) or text, text
+                out.append((owner, base | {"kind": "incident_step", "title": title, "body": body, "full": full}))
+                out.extend(self._approval_cards(int(iid), owner, base))
+                return out
             elif actor.startswith("arcmate") or kind == "finding":
                 if int(iid) in self.final or str(inc.get("status") or "") == "resolved":
                     # late helper findings after the fix: incident report notes only, never a chat card
@@ -825,6 +882,21 @@ class Mirror:
                                        "body": body, "full": full}))
         out.extend(self._approval_cards(int(iid), owner, base))
         return out
+
+    def _final_data(self, iid: int, owner: Any, body: str) -> dict:
+        """Structured facts on the final reply + its incident-<N>-trajectory.md attachment (a single .md chip)."""
+        f = plain.facts(self.db, iid) if self.db is not None else {}
+        d = {"as_reply": True, "final": True, "what_broke": f.get("what_broke"), "what_i_did": f.get("what_i_did"),
+             "duration_s": f.get("duration_s"), "approved_by": f.get("approved_by")}
+        try:
+            from . import trajectory
+            aid = arc_id(owner) if owner is not None and owner != UNOWNED else None
+            att = trajectory.write(self.db, iid, aid, body) if self.db is not None else None
+        except Exception:
+            att = None
+        if att:
+            d["attachments"] = [att]
+        return d
 
     # -- helper noise: "delegated" + "investigation started" + N x "helper started" -> ONE card per round
     def _collect(self, iid: int, kind: str, text: str, ts: float) -> None:
@@ -1045,6 +1117,17 @@ def to_event(ev: dict) -> dict:
            "data": {k: ev[k] for k in ("step", "incident_title", "report_url", "report_label", "helpers",
                                      "details_plain")
                     if ev.get(k) is not None}}
+    if ev.get("seq") is not None:
+        out["data"]["seq"] = ev["seq"]  # per-incident order (the final reply always has the highest)
+    if ev.get("final"):
+        # the owner's closing reply: structured facts (approved_by is null when it ran automatically) and the
+        # incident-<N>-trajectory.md file, shown as one .md chip on the message
+        out["data"] |= {"incident_id": iid, "as_reply": True, "what_broke": ev.get("what_broke"),
+                        "what_i_did": ev.get("what_i_did"), "duration_s": ev.get("duration_s"),
+                        "approved_by": ev.get("approved_by"), "report_url": ev.get("report_url")}
+        if ev.get("attachments"):
+            out["data"]["attachments"] = ev["attachments"]
+            out["attachments"] = ev["attachments"]
     ts = float(ev.get("ts") or time.time())  # the ORIGINAL Sentinel event time, not the mirror post time
     if kind != "approval":
         out["data"]["summary"] = feed_summary(str(ev.get("summary") or body or title))

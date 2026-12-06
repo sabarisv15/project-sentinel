@@ -72,23 +72,152 @@ def plain_ok(text: str, max_sentences: int = 3) -> bool:
     return len([x for x in re.split(r"(?<=[.!?])\s+", t) if x.strip()]) <= max_sentences
 
 
-def template(db, iid: int) -> str:
-    """Deterministic fallback for the one final message of an incident."""
-    inc = (db.get_incident(int(iid)) if db is not None else None) or {}
+def _approver(a: dict | None) -> str | None:
+    """Who OK'd an action: a person's name, or None when ArcNave's policy let it run on its own (auto)."""
+    by = str((a or {}).get("approved_by") or "")
+    if not by or by.startswith(("policy:", "auto", "engine", "arcmate", "system")):
+        return None
+    return by.split(":", 1)[-1] if by.startswith(("human:", "ui:")) else by
+
+
+def approval_note(a: dict | None) -> str:
+    who = _approver(a)
+    return f"after {who}'s OK" if who else "safe, no approval needed"
+
+
+def facts(db, iid: int | None) -> dict:
+    """The structured truth every plain sentence about an incident is checked against."""
+    if db is None or iid is None:
+        return {}
+    inc = db.get_incident(int(iid)) or {}
+    if not inc:
+        return {}
     rca = inc.get("rca") or {}
-    services = inc.get("services") or []
-    svc = rca.get("root_cause_service") or (services[0] if services else "")
-    fault = FAULT_PLAIN.get(str(rca.get("fault") or ""), "something went wrong")
-    acts = [a for a in (db.list_actions(int(iid)) if db is not None else []) if a.get("status") == "succeeded"]
-    did = " and ".join(ACTION_PLAIN.get(a["kind"], "fixed {svc}").format(svc=svc_name(a["svc"])) for a in acts[-2:])
-    did = did.replace("s's ", "s' ")
-    out = [f"{_cap(svc_name(svc))} had a problem ({fault})."]
-    out.append(f"I {did}." if did else "It recovered without a fix from me.")
-    if inc.get("status") in ("resolved", "closed"):
-        out.append(f"Fixed in {mmss((inc.get('closed_ts') or time.time()) - (inc.get('opened_ts') or time.time()))}.")
+    services = [x for x in (inc.get("services") or []) if x]
+    title = str(inc.get("title") or "")
+    head, _, rest = title.partition(":")
+    svc = rca.get("root_cause_service") or (head.strip() if rest else (services[0] if services else ""))
+    fault = str(rca.get("fault") or "") or fault_key(rest or title)
+    acts = db.list_actions(int(iid)) or []
+    done = [a for a in acts if a.get("status") == "succeeded"]
+    last = done[-1] if done else None
+    resolved = str(inc.get("status") or "") in ("resolved", "closed")
+    dur = (inc.get("closed_ts") or 0) - (inc.get("opened_ts") or 0) if resolved and inc.get("closed_ts") else None
+    did = [ACTION_PLAIN.get(a["kind"], "ran a fix on {svc}").format(svc=svc_name(a["svc"])).replace("s's ", "s' ")
+           for a in done[-2:]]
+    what_i_did = (f"I {_join(list(dict.fromkeys(did)))} ({approval_note(last)})." if did
+                  else "It recovered without a fix from me.")
+    return {"incident_id": int(iid), "title": title, "service": svc, "services": services,
+            "dependency": rca.get("dependency"), "fault": fault, "fault_plain": FAULT_PLAIN.get(fault, ""),
+            "actions": [{"id": a.get("id"), "kind": a.get("kind"), "svc": a.get("svc"), "status": a.get("status"),
+                         "approved_by": _approver(a), "auto": _approver(a) is None and bool(a.get("approved_by"))}
+                        for a in acts],
+            "action": (last or {}).get("kind"), "target": (last or {}).get("svc"),
+            "approved_by": _approver(last), "resolved": resolved,
+            "duration_s": round(dur) if dur is not None else None,
+            "what_broke": incident_line(inc) + ".", "what_i_did": what_i_did,
+            "report_url": f"/api/incidents/{int(iid)}/report.md"}
+
+
+def template(db, iid: int) -> str:
+    """Deterministic final message, built only from the incident's facts."""
+    f = facts(db, iid)
+    if not f:
+        return "The problem is fixed."
+    out = [f"{_cap(svc_name(f['service']))} had a problem ({f['fault_plain'] or 'something went wrong'})."]
+    out.append(f["what_i_did"])
+    if f["resolved"]:
+        out.append(f"Fixed in {mmss(f['duration_s'])} and healthy again.")
     else:
         out.append("I'm still working on it.")
     return " ".join(out)
+
+
+# ------------------------------------------------------------------ fact check for model rewrites
+_SVC_WORDS = {"gateway": r"gateway", "orders": r"orders?(?: service)?", "payments": r"payments?",
+              "inventory": r"inventory|stock service", "dbproxy": r"database proxy|db ?proxy|dbproxy",
+              "auth": r"sign-in|auth", "search": r"search"}
+_ACTION_WORDS = [  # past-tense claims of something done -> the action kinds they can describe
+    (r"\brestart(?:ed)?\b|\brebooted\b", {"restart"}),
+    (r"\brolled back\b|\brollback\b|\breverted\b|\bundid the (?:bad )?release\b", {"rollback", "traffic_shift"}),
+    (r"\bscaled\b|\badded (?:more )?capacity\b|\bmore (?:replicas|instances|copies)\b", {"scale"}),
+    (r"\bcleared\b[^.]{0,30}\bcache\b|\bflushed\b", {"clear_cache"}),
+    (r"\btook\b[^.]{0,30}\bout of service\b|\bisolated\b", {"isolate"}),
+    (r"\bmore (?:database )?connections\b|\bresized\b|\bbigger pool\b", {"resize_pool"}),
+    (r"\bdrained\b", {"drain"}),
+    (r"\beased the load\b|\bshed\b", {"shed_load"}),
+    (r"\bpaused\b[^.]{0,40}\bcalls\b|\bcircuit\b", {"circuit_break"}),
+    (r"\bswitched off\b[^.]{0,30}\bfeature\b|\bfeature flag\b", {"toggle_feature_flag"}),
+    (r"\bcleared\b[^.]{0,30}\bbacklog\b", {"clear_queue"}),
+]
+_FAULT_WORDS = [  # symptom words -> faults they may describe
+    (r"\bslow(?:ly|ness|er|ed|ing)?\b|\blatency\b|\bsluggish\b",
+     {"latency", "dependency_timeout", "db_pool_exhaustion", "cpu_spike", "traffic_spike", "queue_backlog",
+      "memory_leak"}),
+    (r"\bcrash(?:ed|ing|es)?\b|\bwent down\b|\bwas down\b|\bkept restarting\b", {"crash", "memory_leak", "bad_deploy"}),
+    (r"\bmemory\b", {"memory_leak"}),
+    (r"\bcpu\b|\bprocessor\b", {"cpu_spike"}),
+    (r"\b(?:bad|faulty|broken) (?:release|deploy|deployment|version)\b", {"bad_deploy"}),
+    (r"\b(?:rush|spike|surge) (?:of|in) traffic\b|\btraffic (?:spike|surge)\b", {"traffic_spike"}),
+    (r"\bran out of (?:database )?connections\b|\bconnection pool\b", {"db_pool_exhaustion"}),
+]
+_SELF_APPROVED = re.compile(r"\bI(?:'ve| have)? (?:approved|signed off|okayed|gave (?:it )?(?:the |my )?(?:ok|approval))\b|"
+                            r"\bapproved by me\b|\bmy approval\b|\bI approve\b", re.I)
+_HUMAN_OK = re.compile(r"\byou approved\b|\byour (?:ok|approval)\b|\bapproved by\b|\bafter [\w .'-]+'s? ok\b", re.I)
+_AUTO = re.compile(r"\bno approval needed\b|\bautomatically\b|\bon its own\b|\bwithout (?:an? )?(?:ok|approval)\b", re.I)
+
+
+def _svcs_in(text: str) -> set[str]:
+    return {k for k, rx in _SVC_WORDS.items() if re.search(rf"\b(?:{rx})\b", text, re.I)}
+
+
+def check(text: str, f: dict, final: bool = False) -> list[str]:
+    """Problems with a plain sentence against the incident's facts ([] = consistent). Rules: an ArcMate never
+    approves; every claimed action must be a real action (succeeded, for the final message) on the service named
+    in that sentence; symptom words must fit the fault; the approval wording must match who approved; a stated
+    time to fix must match the incident's duration."""
+    t = text or ""
+    bad = []
+    if _SELF_APPROVED.search(t):
+        bad.append("the ArcMate never approves anything")
+    if not f:
+        return bad
+    acts = [a for a in f.get("actions") or [] if not final or a.get("status") == "succeeded"]
+    known = set(f.get("services") or []) | {f.get("service"), f.get("dependency")} | {a.get("svc") for a in acts}
+    for sent in re.split(r"(?<=[.!?])\s+", t):
+        claimed: set[str] = set()
+        for rx, kinds in _ACTION_WORDS:
+            if re.search(rx, sent, re.I):
+                claimed |= kinds
+        named = _svcs_in(sent)
+        if named - {x for x in known if x}:
+            bad.append(f"names a service not in this incident: {', '.join(sorted(named - known))}")
+        if claimed:
+            match = [a for a in acts if a.get("kind") in claimed]
+            if not match:
+                bad.append(f"claims an action that did not happen ({'/'.join(sorted(claimed))})")
+            elif named and not named & {a.get("svc") for a in match}:
+                bad.append("names the wrong service for the action")
+    fault = f.get("fault") or ""
+    if fault and fault != "unknown":
+        for rx, ok in _FAULT_WORDS:
+            if re.search(rx, t, re.I) and fault not in ok:
+                bad.append(f"describes the fault wrongly (it was {fault})")
+                break
+    if final and f.get("action"):
+        if f.get("approved_by") is None and _HUMAN_OK.search(t):
+            bad.append("says a person approved, but it ran automatically")
+        if f.get("approved_by") and _AUTO.search(t):
+            bad.append(f"says it ran automatically, but {f['approved_by']} approved it")
+    dur = f.get("duration_s")
+    if dur is not None:
+        for m, s_ in re.findall(r"\b(\d{1,3}):(\d{2})\b", t):
+            if abs(int(m) * 60 + int(s_) - dur) > 5:
+                bad.append("wrong time to fix")
+        for n in re.findall(r"\b(\d{1,3})\s*(?:min|mins|minutes)\b", t):
+            if abs(int(n) * 60 - dur) > 90:
+                bad.append("wrong time to fix")
+    return bad
 
 
 def progress_template(text: str) -> str:
@@ -116,27 +245,38 @@ def _llm(prompt: str, text: str, context: str) -> str | None:
     return re.sub(r"\s+", " ", out or "").strip().strip('"') or None
 
 
-def context_line(db, iid: int | None) -> str:
-    if db is None or iid is None:
+def context_line(db, iid: int | None, f: dict | None = None) -> str:
+    """The facts the model must stay within (it rewrites wording only)."""
+    f = f if f is not None else facts(db, iid)
+    if not f:
         return ""
-    inc = db.get_incident(int(iid)) or {}
-    rca = inc.get("rca") or {}
-    parts = [f"Service: {svc_name(rca.get('root_cause_service') or (inc.get('services') or [''])[0])}"]
-    if rca.get("fault"):
-        parts.append(f"plain fault: {FAULT_PLAIN.get(rca['fault'], rca['fault'])}")
-    if inc.get("status") in ("resolved", "closed") and inc.get("closed_ts"):
-        parts.append(f"fixed now, time to fix {mmss(inc['closed_ts'] - inc['opened_ts'])} (mm:ss)")
+    parts = [f"Service: {svc_name(f['service'])}"]
+    if f.get("fault_plain"):
+        parts.append(f"what broke: {f['fault_plain']}")
+    done = [a for a in f.get("actions") or [] if a.get("status") == "succeeded"]
+    if done:
+        a = done[-1]
+        parts.append(f"what was done: {ACTION_PLAIN.get(a['kind'], 'ran a fix on {svc}').format(svc=svc_name(a['svc']))}"
+                     f" ({'approved by ' + a['approved_by'] if a.get('approved_by') else 'automatic, no approval needed'})")
+    else:
+        parts.append("no fix has been applied yet")
+    if f.get("resolved") and f.get("duration_s") is not None:
+        parts.append(f"fixed now, time to fix {mmss(f['duration_s'])} (mm:ss)")
+    parts.append("never say you (the ArcMate) approved anything; do not name other services or actions")
     return "; ".join(parts)
 
 
 def rewrite(text: str, db=None, iid: int | None = None, final: bool = False) -> str:
-    """Plain 1-3 sentence version of an ArcMate message (LLM, then the deterministic template)."""
-    key = ("F" if final else "P", text or "")
+    """Plain 1-3 sentence version of an ArcMate message (LLM, fact-checked, then the deterministic template)."""
+    f = facts(db, iid) if db is not None and iid is not None else {}
+    key = ("F" if final else "P", text or "", repr(sorted((k, str(v)) for k, v in f.items())))
     if key in _CACHE:
         return _CACHE[key]
-    out = _llm(FINAL_PROMPT if final else PROGRESS_PROMPT, text or "", context_line(db, iid))
-    if not out or not plain_ok(out, 3 if final else 2):
+    out = _llm(FINAL_PROMPT if final else PROGRESS_PROMPT, text or "", context_line(db, iid, f))
+    if not out or not plain_ok(out, 3 if final else 2) or check(out, f, final):
         out = template(db, iid) if final else progress_template(text)
+        if not final and check(out, f):
+            out = "I'm looking into it."
     if final and "incident report" not in out.lower():
         out += " Full details in the incident report."
     if len(_CACHE) > 2000:
@@ -340,6 +480,55 @@ def step_line(kind: str, text: str, actor: str = "", inc: dict | None = None) ->
     if actor.startswith("human"):
         return "A person stepped in: " + " ".join(text.split())[:200]
     return None
+
+
+def action_card(db, kind: str, text: str, evidence=None, inc: dict | None = None) -> tuple[str, str] | None:
+    """(title, body) for an action step, from the structured action record - never from model text. The ArcMate
+    never approves: auto fixes say "(safe, no approval needed)", a person's OK is named as theirs."""
+    a = None
+    aid = evidence.get("action_id") if isinstance(evidence, dict) else None
+    if db is not None and aid is not None:
+        try:
+            a = db.get_action(int(aid))
+        except Exception:
+            a = None
+    k, svc = (a["kind"], a["svc"]) if a else _ks(text)
+    if not k:
+        return None
+    if kind == "action_proposed":
+        st = str((a or {}).get("status") or "")
+        if not a:
+            st = ("approved" if "-> approved" in text else "pending_approval" if "pending" in text
+                  else "blocked" if "blocked" in text else "proposed")
+        if st in ("approved", "executing", "succeeded") and _approver(a) is None:
+            return "Auto-fix", f"I {_past(k, svc)} (safe, no approval needed)."
+        if st == "blocked":
+            return "Fix not allowed", f"I wanted to {action_text(k, svc)}, but ArcNave's safety rules did not allow it."
+        if st in ("pending_approval", "approved", "executing", "succeeded", "failed"):
+            return "Needs approval", f"I'd like to {action_text(k, svc)}. It needs a person's OK first."
+        return "Suggested fix", f"I suggest we {action_text(k, svc)}."
+    if kind == "approved":
+        who = _approver(a) if a else None
+        return "Approved", (f"{who} approved: {action_text(k, svc)}." if who else f"Approved: {action_text(k, svc)}.")
+    if kind == "action_executed":
+        return "Done", f"Done: {_past(k, svc)}."
+    if kind == "action_failed":
+        return "Fix failed", f"The fix did not work ({action_text(k, svc)})."
+    return None
+
+
+def final_reply(db, iid: int, draft: str = "") -> str:
+    """The owner ArcMate's ONE closing chat reply: what broke, what was done, who approved (or auto), how long,
+    healthy now - 2-4 plain sentences, fact-checked (template when the model's wording does not match the facts)."""
+    out = rewrite(draft or template(db, iid), db, iid, final=True)
+    f = facts(db, iid)
+    if f.get("action") and f.get("approved_by") is None and "no approval needed" not in out and not _AUTO.search(out):
+        out = template(db, iid)  # the reply must say who approved, or that it ran on its own
+    if f.get("approved_by") and f["approved_by"].lower() not in out.lower():
+        out = template(db, iid)
+    if f.get("resolved") and f.get("duration_s") is not None and mmss(f["duration_s"]) not in out:
+        out = template(db, iid)
+    return out
 
 
 METRIC_PLAIN = {"rss_mb": "memory use (MB)", "cpu": "CPU use", "rps": "requests per second",
