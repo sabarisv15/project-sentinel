@@ -204,3 +204,20 @@ def test_anonymous_can_open_and_submit_arcmate_forms_only(monkeypatch, var):  # 
     assert c.post("/v1/connectors/forms/abc", data={"x": "1"}).status_code == 403
     assert c.post("/v1/connectors/gmail/connect", json={}).status_code == 403
     assert c.post(f"/v1/connectors/forms/{fid}/../../teammates", json={}).status_code in (403, 404)
+
+
+def test_instructions_recheck_status_before_saying_pending():
+    """Universal rule: re-check an approval/action/watch status in the same turn before calling it pending."""
+    import yaml
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    prof = yaml.safe_load((root / "arcmate" / "sentinel.yaml").read_text())
+    texts = [json.dumps(prof)]  # any profile carrying instructions
+    texts.append((root / "arcmate" / "skills" / "sentinel-oncall" / "SKILL.md").read_text())
+    for t in texts:
+        t = t.replace("\\n", " ").replace("\n", " ")
+        t = " ".join(t.split())
+        assert "Status freshness" in t and "re-check it in the same turn" in t
+        for cmd in ("connector status conn-N", "action status N", "gmail watch status"):
+            assert cmd in t
+        assert "Never repeat an older status from memory" in t
