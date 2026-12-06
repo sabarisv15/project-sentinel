@@ -196,6 +196,8 @@ GATEWAY_RULES: list[tuple[str, re.Pattern, Callable[[dict], dict] | None]] = [
     ("POST", re.compile(r"^/api/connectors/(github|gmail|drive)/read$"), None),
     ("POST", re.compile(r"^/api/connectors/(github|gmail|drive)/propose$"), _force("requested_by", "arcmate")),
     ("POST", re.compile(r"^/api/connectors/report$"), None),
+    # a sign-in card in the asking ArcMate's own chat (a person still signs in; the OAuth routes stay human-only)
+    ("POST", re.compile(r"^/api/connectors/card$"), None),
     # Gmail watch: a read-only background check that posts "New mail" cards into the asking ArcMate's chat
     ("GET", re.compile(r"^/api/connectors/gmail/watch$"), None),
     ("POST", re.compile(r"^/api/connectors/gmail/watch(/stop)?$"), None),
@@ -390,8 +392,9 @@ def connector_defs(url: str = "") -> list[dict]:
                          "usage": usage + " Never ask the user for passwords, tokens or app passwords."},
                 "auth": {"method": "cli_login",
                          "hint": f"first run `sentinelctl connector ok {sentinel_name}` (it may already be connected; "
-                                 f"then just use it). If not: open ArcNave > Connectors ({page}) and press {button}. "
-                                 "Do not ask for passwords "
+                                 f"then just use it). If not, run `sentinelctl connector card {sentinel_name} "
+                                 f"--teammate \"<your name>\"`: it puts a {button} card in the chat and the person "
+                                 f"signs in there (or on ArcNave > Connectors, {page}). Do not ask for passwords "
                                  "or tokens in chat or in a form; once signed in, the connector works right away."},
                 "keywords": kw}
     gm = ("First run `sentinelctl connector ok gmail`: it is the only source for whether Gmail is connected and as "

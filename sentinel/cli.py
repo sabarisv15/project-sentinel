@@ -26,6 +26,7 @@ Connectors (GitHub, Gmail, Google Drive). Reads run at once; every write only PR
 card in ArcNave and runs only after a person approves (check with `sentinelctl connector status conn-7`).
     sentinelctl connectors                                  (which are Connected / Not connected - setup needed)
     sentinelctl connector ok gmail      (THE connection check: exit 0 connected / 1 not / 3 unknown; say it as `say`)
+    sentinelctl connector card gmail [--account a@b.com]   (a Sign in card in your chat; a person signs in)
     sentinelctl gmail unread ; gmail watch start|status|stop [--every 1]   (start = Confirm & create card; then
                                                                              each new mail -> a card in your chat)
     sentinelctl github issues [--repo o/r] [--state open] ; github pulls ; github ci [--ref main]
@@ -321,8 +322,11 @@ def _connector_parsers(sub) -> None:
 
     sub.add_parser("connectors", help="connector status: Connected only when configured and healthy")
     c = sub.add_parser("connector", help="status of a proposed connector write")
-    c.add_argument("op", choices=["status", "list", "ok"])
-    c.add_argument("target", nargs="?", help="conn-7 or 7; for ok: github | gmail | drive (exit 0 = connected)")
+    c.add_argument("op", choices=["status", "list", "ok", "card"])
+    c.add_argument("target", nargs="?", help="conn-7 or 7; for ok / card: github | gmail | drive (ok: exit 0 = connected)")
+    c.add_argument("--account", help="card: the account the user named (email for Google, login for GitHub)")
+    c.add_argument("--teammate", help="card: your ArcMate name or id (default: this chat's ArcMate)")
+    c.add_argument("--task", default="", help="card: what to carry on with once signed in (one line)")
 
     gh = sub.add_parser("github", help="GitHub: issues, pulls, file, ci; create-issue/comment need approval")
     gs = gh.add_subparsers(dest="op", required=True)
@@ -433,10 +437,14 @@ def _connector_ok(target) -> int:
     if ok:
         say = f"{title} is connected" + (f" as {acct}." if acct else ".")
     else:
-        say = (f"{title} is not connected yet. Open Connectors in ArcNave and press {BUTTON.get(name, 'Sign in')}; "
-               "no password or code is needed in chat.")
-    print(json.dumps({"connector": name, "connected": ok, "account": acct if ok else None,
-                      "state": "connected" if ok else "not_connected", "say": say}))
+        say = f"{title} is not connected yet."
+    out = {"connector": name, "connected": ok, "account": acct if ok else None,
+           "state": "connected" if ok else "not_connected", "say": say}
+    if not ok:  # never "go to the Connectors page": put the sign-in card in the chat
+        out["next"] = (f"sentinelctl connector card {name} --teammate \"<your name>\" [--account <the account the "
+                       f"user named>] --task \"<what to do once connected>\"  (posts a {BUTTON.get(name, 'Sign in')} "
+                       "card in this chat)")
+    print(json.dumps(out))
     return 0 if ok else 1
 
 
@@ -494,6 +502,15 @@ def _connector_cmd(a) -> int:
     if a.cmd == "connector":
         if a.op == "ok":
             return _connector_ok(a.target)
+        if a.op == "card":
+            me = _me(a.teammate)
+            if not a.target or not me:
+                print(json.dumps({"error": "usage: connector card gmail|github|drive --teammate \"<your name>\""}),
+                      file=sys.stderr)
+                return 2
+            _out(_req("POST", "/connectors/card", body={"teammate": me, "connector": a.target, "account": a.account,
+                                                        "task": a.task}))
+            return 0
         if a.op == "list" or not a.target:
             _out(_req("GET", "/connectors/actions"), 20)
         else:

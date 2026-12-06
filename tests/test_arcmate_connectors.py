@@ -38,7 +38,7 @@ def test_runtime_config_sets_public_url_and_connectors_link(tmp_path):
     assert out.parent == src.parent and out.name == ".sentinel.runtime.yaml"
     text = out.read_text()
     assert f'server: {{host: 127.0.0.1, port: 47970, token_env: ARCMATE_TOKEN, public_url: "{PUB}"}}' in text
-    assert f"{PUB}/app/harness/#/connectors" in text and "__CONNECTORS_URL__" not in text
+    assert "__CONNECTORS_URL__" not in text  # sign-in now goes through the in-chat connect card
     import yaml
     cfg = yaml.safe_load(text)
     assert cfg["server"]["public_url"] == PUB and cfg["server"]["port"] == 47970
@@ -47,7 +47,7 @@ def test_runtime_config_sets_public_url_and_connectors_link(tmp_path):
     assert yaml.safe_load(again.read_text())["server"]["public_url"] == "https://b.example.com"
     # local dev (no public URL): relative Connectors link, no public_url
     local = yaml.safe_load(ab.runtime_config(src, "").read_text())
-    assert "public_url" not in local["server"] and "/app/harness/#/connectors" in local["profile"]["instructions"]
+    assert "public_url" not in local["server"] and "__CONNECTORS_URL__" not in local["profile"]["instructions"]
 
 
 def test_runtime_config_falls_back_on_write_error(tmp_path, monkeypatch):

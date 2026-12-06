@@ -539,7 +539,8 @@ def _oauth_start(request: Request, provider: str, connector: str, ret: str | Non
     from .connectors import ConnectorError, connect as cflow
     try:
         cflow.rate_limit(f"{provider}_start", _ip(request), per_ip=20, total=60)
-        url, state = (cflow.github_start(ret) if provider == "github" else cflow.google_start(connector, ret))
+        lh = request.query_params.get("login_hint")
+        url, state = (cflow.github_start(ret, lh) if provider == "github" else cflow.google_start(connector, ret, lh))
     except ConnectorError as e:
         out = _jerr(e)
         if getattr(e, "status", 0) == 503:
@@ -552,6 +553,34 @@ def _oauth_start(request: Request, provider: str, connector: str, ret: str | Non
                     (request.headers.get("x-forwarded-proto") or "").startswith("https"), path="/api/connectors")
     resp.headers["cache-control"] = "no-store"
     return resp
+
+
+def _connected_followup(provider: str) -> None:
+    """Sign-in cards posted in ArcMate chats: '<X> connected as <account>' in place of each, and the ArcMate resumes."""
+    acct = os.environ.get("GITHUB_ACCOUNT" if provider == "github" else "GOOGLE_ACCOUNT_EMAIL", "")
+
+    def run():
+        try:
+            from .connectors import connectcard
+            connectcard.on_connected(db(), provider, acct)
+        except Exception as e:
+            print(f"[api] connect-card follow-up failed: {type(e).__name__}", flush=True)
+    threading.Thread(target=run, name="connect-card-followup", daemon=True).start()
+
+
+@app.post("/api/connectors/card", dependencies=CONNECTOR_AUTH)
+def connector_card(body: dict = Body(...)):
+    """An ArcMate asks for a sign-in card in its own chat (`sentinelctl connector card gmail [--account a@b.c]`).
+    The card only opens the normal OAuth start; a person signs in."""
+    from .connectors import ConnectorError, connectcard
+    from .connectors.connect import PUBLIC_URL_DEFAULT
+    tid, _ = _resolve_teammate(body.get("teammate"))
+    base = (os.environ.get("SENTINEL_PUBLIC_URL") or (PUBLIC_URL_DEFAULT if os.environ.get("K_SERVICE") else "")).rstrip("/")
+    try:
+        return connectcard.post_card(db(), tid, str(body.get("connector") or ""), body.get("account"),
+                                     str(body.get("task") or ""), base=base)
+    except ConnectorError as e:
+        raise _conn_err(e)
 
 
 def _oauth_callback(request: Request, provider: str):
@@ -567,6 +596,7 @@ def _oauth_callback(request: Request, provider: str):
         fn = cflow.github_callback if provider == "github" else cflow.google_callback
         ret = fn(qp.get("code") or "", qp.get("state") or "", request.cookies.get(cflow.COOKIE), _ip(request))
         url = cflow.with_result(ret, connected=provider)
+        _connected_followup(provider)
     except ConnectorError as e:
         from .connectors.secretstore import audit
         audit(f"{provider}_connect_failed", error=str(e)[:160], ip=_ip(request))
