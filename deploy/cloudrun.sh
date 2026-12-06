@@ -66,13 +66,13 @@ echo "==> building ${IMAGE}"
 gcloud builds submit --config deploy/cloudbuild.yaml --substitutions "_IMAGE=${IMAGE}" .
 
 echo "==> deploying ${SERVICE}"
-# Single always-on instance: state lives in the container's SQLite and the background loops
+# Single always-on instance (state snapshots to gs://$PROJECT-sentinel-state, see deploy/state_bucket.sh); SQLite and the background loops
 # (collector, loadgen, agents) need CPU outside requests -> --no-cpu-throttling, min=max=1.
 gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" --platform managed \
   --allow-unauthenticated --port 8080 --cpu 2 --memory 2Gi --no-cpu-throttling \
   --min-instances 1 --max-instances 1 --concurrency 80 --service-account "$RUNTIME_SA" --timeout 3600 \
   --execution-environment gen2 --cpu-boost \
-  --set-env-vars "SENTINEL_AGENT_BACKEND=${AGENT_BACKEND},SENTINEL_EXECUTOR=${SENTINEL_EXECUTOR:-hybrid},GOOGLE_CLOUD_PROJECT=${PROJECT},SENTINEL_CLOUDRUN_REGION=${REGION},SENTINEL_CLOUDRUN_DEMO_SERVICE=${DEMO_SERVICE:-sentinel-demo-app},SENTINEL_CLOUDRUN_MIRROR=${SENTINEL_CLOUDRUN_MIRROR:-1},SENTINEL_LLM_MODEL=${SENTINEL_LLM_MODEL:-qwen3.8-flash},SENTINEL_LLM_BASE_URL=${SENTINEL_LLM_BASE_URL:-https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic}" \
+  --set-env-vars "SENTINEL_AGENT_BACKEND=${AGENT_BACKEND},SENTINEL_EXECUTOR=${SENTINEL_EXECUTOR:-hybrid},GOOGLE_CLOUD_PROJECT=${PROJECT},SENTINEL_CLOUDRUN_REGION=${REGION},SENTINEL_CLOUDRUN_DEMO_SERVICE=${DEMO_SERVICE:-sentinel-demo-app},SENTINEL_CLOUDRUN_MIRROR=${SENTINEL_CLOUDRUN_MIRROR:-1},SENTINEL_LLM_MODEL=${SENTINEL_LLM_MODEL:-qwen3.8-flash},SENTINEL_LLM_BASE_URL=${SENTINEL_LLM_BASE_URL:-https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic},SENTINEL_STATE_BUCKET=${SENTINEL_STATE_BUCKET:-${PROJECT}-sentinel-state}" \
   --set-secrets "${SECRETS}" --quiet
 
 URL="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
