@@ -36,6 +36,13 @@ Cloud Run's disk is wiped on every deploy, so the supervisor (PID 1) snapshots t
 - Running: snapshot every 60 s (`SENTINEL_STATE_INTERVAL_S`), uploaded only when the content hash changed.
   SQLite databases are always included whatever their size (the harness's `arcmate.sqlite` holds every ArcMate and
   chat); other files over `SENTINEL_STATE_MAX_FILE_MB` (50) are skipped and listed in `GET /api/admin/state`.
+- Each snapshot also exports every ArcMate, its session and its messages through the live harness API
+  (`var/arcmate_export.json`). On restore, before the harness starts, anything in that export that the restored
+  `arcmate.sqlite` lacks is added back (deleted ArcMates stay deleted). This covers a disk file that is staler
+  than the harness serving it (rev 00042: New Helper). A mismatch is logged as `[statesync] WARNING: the live
+  harness serves teammates missing from ...`, with the `arcmate serve` pids and any deleted or replaced
+  `arcmate.sqlite*` fds; `GET /api/admin/state` shows `arcmate_export`, `arcmate_reconcile` and `arcmate_procs`.
+  Turn it off with `SENTINEL_STATE_ARCMATE_EXPORT=0`.
 - SIGTERM (10 s grace): final snapshot first (<=6 s), then all processes are stopped in parallel.
 - If the restore fails (bucket unreadable), uploads stay disabled so an empty disk never overwrites the bucket.
 - Reset for a clean demo: `--update-env-vars SENTINEL_STATE_RESET=<new value>` (applied once per value), or

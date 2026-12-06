@@ -40,6 +40,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from . import arcmate_export
+
 SQLITE_MAGIC = b"SQLite format 3\x00"
 # runtime-only / regenerated / demo-app data that must not be carried across deploys
 EXCLUDE_TOP = {"run", "logs", "db", "deploy", "chaos", "loadgen.json", "tmp", "state-staging"}
@@ -330,6 +332,11 @@ class StateSync:
         self.reset_token = reset_token or None
         self.max_file_mb, self.max_total_mb = max_file_mb, max_total_mb
         self.started_ts = time.time()
+        self.var = Path(self.roots.get("var") or default_roots()["var"])
+        self.arcmate_home = Path(os.environ.get("ARCMATE_HOME") or (self.var / "arcmate")).resolve()
+        self.export_enabled = os.environ.get("SENTINEL_STATE_ARCMATE_EXPORT", "1") != "0"
+        self.last_export: dict[str, Any] | None = None
+        self.last_reconcile: dict[str, Any] | None = None
         self.fenced = False  # another instance owns the state now -> never upload again
         self.can_upload = True  # False if restore failed (never overwrite good remote state with empty)
         self.last_hash: str | None = None
@@ -424,6 +431,10 @@ class StateSync:
                 log(f"restored {m.get('restored')} files ({len(data) >> 10} KiB, taken {m.get('ts_iso', '?')} by "
                     f"{m.get('instance', '?')}) in {time.time() - t0:.1f}s; sqlite: {', '.join(m.get('sqlite') or []) or 'none'}")
                 self.last_restore = m
+                if self.export_enabled:
+                    # the restored file may be staler than what the harness served: merge the API export
+                    self.last_reconcile = arcmate_export.reconcile(self.var, self.arcmate_home)
+                    m["reconciled"] = self.last_reconcile
             self._take_lease()
         except Exception as e:
             # never let an unreachable bucket overwrite good remote state with an empty one
@@ -455,6 +466,11 @@ class StateSync:
             try:
                 meta = {"instance": self.instance, "ts": t0, "reason": reason,
                         "ts_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0))}
+                if self.export_enabled and reason != "reset":  # a reset must not re-import the old harness
+                    try:
+                        self.last_export = arcmate_export.write_export(self.var, self.arcmate_home)
+                    except Exception as e:  # never block the file snapshot on the export
+                        self.last_export = {"error": str(e)}
                 data, digest, manifest = build_snapshot(self.roots, meta, self.max_file_mb, self.max_total_mb)
                 if digest == self.last_hash and not force:
                     self._take_lease()  # heartbeat
@@ -525,6 +541,7 @@ class StateSync:
     def reset(self) -> dict[str, Any]:
         """Wipe local state and upload the empty snapshot (caller stops/starts the processes)."""
         n = wipe(self.roots)
+        (self.var / arcmate_export.EXPORT_NAME).unlink(missing_ok=True)
         self.fenced = False
         self.can_upload = True
         self._take_lease()
@@ -540,4 +557,6 @@ class StateSync:
                 "last_error": self.last_error, "last_restore": {k: v for k, v in (self.last_restore or {}).items()
                                                                 if k != "sqlite"},
                 "last_snapshot": getattr(self, "last_manifest", None),
+                "arcmate_export": self.last_export, "arcmate_reconcile": self.last_reconcile,
+                "arcmate_procs": arcmate_export.diagnose(self.arcmate_home),
                 "roots": {k: str(v) for k, v in self.roots.items()}}

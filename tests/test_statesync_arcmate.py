@@ -1,8 +1,10 @@
 """Regression: a user-created ArcMate and its chat must survive snapshot -> fresh boot (restore + seed + sync).
 
-Live incident (rev 00042 -> 00043): "New Helper" vanished after a redeploy. The harness keeps teammates and chats in
-ARCMATE_HOME/arcmate.sqlite, which had grown past SENTINEL_STATE_MAX_FILE_MB (50) and was silently skipped, so
-the new instance booted with an empty harness and Sentinel re-created only the 5 seeded ArcMates.
+Live incident (rev 00042 -> 00043): "New Helper" vanished after a redeploy. arcmate.sqlite WAS in every snapshot, but
+the copy was stale: frozen at the harness's second start (05:04:46), while the process answering on ARCMATE_URL still
+served New Helper (created about 05:10) and its trajectory files were on disk. The file on disk was not the DB the live
+harness wrote. Fix: every snapshot also exports teammates, sessions and messages through the live harness API
+(var/arcmate_export.json), and restore merges that export into arcmate.sqlite before the harness starts.
 """
 from __future__ import annotations
 
@@ -179,3 +181,128 @@ def test_real_harness_mate_and_chat_survive_snapshot_restore_and_seed(tmp_path, 
     data = (store / "sentinel-state" / "latest.tar.gz").read_bytes()
     assert "var/arcmate/arcmate.sqlite" in tarfile.open(fileobj=io.BytesIO(data), mode="r:gz").getnames()
     shutil.rmtree(tmp_path / "a", ignore_errors=True)
+
+
+def _mk_harness_schema(db: Path) -> None:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(db)
+    c.executescript("""
+CREATE TABLE teammates (id TEXT PRIMARY KEY, workspace TEXT, profile TEXT, created REAL, updated REAL);
+CREATE TABLE teammate_tombstones (id TEXT PRIMARY KEY, name TEXT, ts REAL);
+CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, project TEXT DEFAULT '', model TEXT DEFAULT '',
+  created REAL, updated REAL, status TEXT DEFAULT 'idle');
+CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, role TEXT, kind TEXT, text TEXT,
+  files TEXT DEFAULT '[]', ts REAL, status TEXT DEFAULT '');
+INSERT INTO teammates VALUES ('sre-1', 'default', '{"id":"sre-1","name":"SRE"}', 1, 1);
+INSERT INTO teammate_tombstones VALUES ('gone-1', 'Gone', 2);
+INSERT INTO messages(session,role,kind,text,ts) VALUES ('tm-sre-1','assistant','final','hi',1.5);
+""")
+    c.commit()
+    c.close()
+
+
+def test_reconcile_adds_missing_mates_and_messages_only(tmp_path):
+    from sentinel import arcmate_export as ax
+
+    var = tmp_path / "var"
+    home = var / "arcmate"
+    _mk_harness_schema(home / "arcmate.sqlite")
+    exp = {"deleted": [], "teammates": [
+        {"teammate": {"id": "sre-1", "name": "SRE"}, "session": None,
+         "messages": [{"role": "assistant", "kind": "final", "text": "hi", "ts": 1.5},
+                      {"role": "user", "kind": "text", "text": "and later", "ts": 3.0}]},
+        {"teammate": {"id": "new-helper-9518", "workspace": "default", "name": "New Helper", "role": "mail",
+                      "created": 10.0, "updated": 11.0},
+         "session": {"id": "tm-new-helper-9518", "title": "New Helper", "created": 10.0, "updated": 12.0},
+         "messages": [{"role": "assistant", "kind": "final", "text": "Hi, I'm New Helper", "ts": 10.5,
+                       "files": [], "status": ""},
+                      {"role": "user", "kind": "text", "text": "summarise my inbox", "ts": 11.0}]},
+        {"teammate": {"id": "gone-1", "name": "Gone"}, "session": None, "messages": []}]}
+    (var / ax.EXPORT_NAME).write_text(json.dumps(exp))
+    r = ax.reconcile(var, home)
+    assert r["teammates"] == ["new-helper-9518"] and r["messages"] == 3
+    c = sqlite3.connect(home / "arcmate.sqlite")
+    ids = {x[0] for x in c.execute("SELECT id FROM teammates")}
+    assert ids == {"sre-1", "new-helper-9518"}  # tombstoned mate not resurrected
+    prof = json.loads(c.execute("SELECT profile FROM teammates WHERE id='new-helper-9518'").fetchone()[0])
+    assert prof["name"] == "New Helper" and prof["role"] == "mail"
+    assert [x[0] for x in c.execute("SELECT text FROM messages WHERE session='tm-new-helper-9518' ORDER BY id")] == \
+        ["Hi, I'm New Helper", "summarise my inbox"]
+    assert c.execute("SELECT count(*) FROM messages WHERE session='tm-sre-1'").fetchone()[0] == 2  # no duplicate
+    assert c.execute("SELECT title FROM sessions WHERE id='tm-new-helper-9518'").fetchone()[0] == "New Helper"
+    c.close()
+    assert ax.reconcile(var, home) == {"teammates": [], "messages": 0}  # idempotent
+
+
+def test_export_is_kept_when_harness_is_down_and_reset_drops_it(tmp_path, monkeypatch):
+    from sentinel import arcmate_export as ax
+
+    monkeypatch.setenv("ARCMATE_URL", f"http://127.0.0.1:{_free_port()}")  # nothing listens
+    var = tmp_path / "var"
+    (var / "arcmate").mkdir(parents=True)
+    (var / ax.EXPORT_NAME).write_text('{"teammates": [{"teammate": {"id": "x"}}]}')
+    s = StateSync(DirBackend(tmp_path / "b"), roots={"var": var}, instance_id="A")
+    s.boot()
+    assert s.snapshot()["detail"] == "uploaded"
+    assert s.last_export == {"live": False}
+    assert json.loads((var / ax.EXPORT_NAME).read_text())["teammates"][0]["teammate"]["id"] == "x"
+    s.reset()
+    assert not (var / ax.EXPORT_NAME).exists()
+
+
+@pytest.mark.skipif(_arc_bin() is None, reason="arc-harness binary not available (scripts/fetch_arc.sh)")
+def test_real_harness_stale_disk_db_is_rebuilt_from_live_export(tmp_path, monkeypatch):
+    """The 00042 symptom with the real binary: the live harness serves New Helper, but arcmate.sqlite on disk is an
+    older file (here: replaced under the running process, as a wipe/restore would do; the harness keeps writing to
+    the unlinked inode). The file copy is stale; the API export is not. Fresh boot: restore -> reconcile ->
+    harness -> New Helper and its chat are back."""
+    from sentinel import arcmate_export as ax
+
+    binary = _arc_bin()
+    store = tmp_path / "bucket"
+    var = tmp_path / "a" / "var"
+    home = var / "arcmate"
+    monkeypatch.setenv("SENTINEL_VAR", str(var))
+    monkeypatch.setenv("ARCMATE_HOME", str(home))
+    a = StateSync(DirBackend(store), roots={"var": var}, instance_id="a", handoff_wait_s=0.2, poll_s=0.05)
+    a.boot()
+    ha = Harness(binary, home, tmp_path / "a")
+    monkeypatch.setenv("ARCMATE_URL", ha.url)
+    try:
+        requests.post(ha.url + "/v1/teammates", json={"name": "Old Mate", "role": "sre"}, timeout=10).raise_for_status()
+        old = tmp_path / "old.sqlite"
+        ss.sqlite_backup(home / "arcmate.sqlite", old)
+        r = requests.post(ha.url + "/v1/teammates", json={"name": "New Helper", "role": "mail"}, timeout=10).json()
+        tid = r["teammate"]["id"]
+        chat = requests.get(f"{ha.url}/v1/sessions/tm-{tid}/messages", timeout=5).json()
+        assert chat, "the harness greets a new mate with a first message"
+        # the disk DB goes stale under the running harness
+        for sfx in ("-wal", "-shm"):
+            (home / f"arcmate.sqlite{sfx}").unlink(missing_ok=True)
+        os.replace(old, home / "arcmate.sqlite")
+        assert "New Helper" in ha.teammates()  # still served live
+        assert tid not in (ax.disk_ids(home / "arcmate.sqlite") or set())
+        d = ax.diagnose(home)
+        assert ha.p.pid in d["serve_pids"] and any(f.startswith(f"{ha.p.pid}:") for f in d["stale_fds"])
+        assert a.snapshot()["detail"] == "uploaded"
+        assert a.last_export["missing_on_disk"] == [tid]
+        assert "arcmate_procs" in a.status()
+    finally:
+        ha.stop()
+
+    var2 = tmp_path / "b" / "var"
+    home2 = var2 / "arcmate"
+    monkeypatch.setenv("SENTINEL_VAR", str(var2))
+    monkeypatch.setenv("ARCMATE_HOME", str(home2))
+    b = StateSync(DirBackend(store), roots={"var": var2}, instance_id="b", handoff_wait_s=0.2, poll_s=0.05)
+    m = b.boot()  # restore + reconcile, BEFORE the harness starts
+    assert m["reconciled"]["teammates"] == [tid]
+    hb = Harness(binary, home2, tmp_path / "b")
+    try:
+        mates = hb.teammates()
+        assert {"Old Mate", "New Helper"} <= set(mates) and mates["New Helper"]["id"] == tid
+        assert mates["New Helper"]["role"] == "mail" if "role" in mates["New Helper"] else True
+        got = requests.get(f"{hb.url}/v1/sessions/tm-{tid}/messages", timeout=5).json()
+        assert [(x["role"], x["text"]) for x in got] == [(x["role"], x["text"]) for x in chat]
+    finally:
+        hb.stop()
