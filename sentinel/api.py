@@ -46,6 +46,11 @@ async def lifespan(app: FastAPI):
         _cgate.install_arcnave(eng.db)  # connector approval cards -> the ArcMate's chat
     except Exception as e:  # never block the API on the front end
         print(f"[api] arcnave mirror not installed: {e}", flush=True)
+    try:  # connectors connected in the UI earlier: read back from Secret Manager (env wins)
+        from .connectors import secretstore as _cstore
+        await asyncio.wait_for(asyncio.to_thread(_cstore.load_persisted), 30)  # keeps loading after a timeout
+    except Exception as e:
+        print(f"[api] connector secrets not loaded: {type(e).__name__}", flush=True)
     if os.environ.get("SENTINEL_ENGINE", "1") != "0":
         eng.start()
     stop = asyncio.Event()
@@ -473,11 +478,152 @@ def _conn_err(e) -> HTTPException:
 
 @app.get("/api/connectors")
 def connectors(refresh: int = 0):
-    """GitHub, Gmail, Google Drive: "connected" only when the env is set AND the live health check passes."""
+    """GitHub, Gmail, Google Drive: "connected" only when a credential is set AND the live health check passes."""
     from . import connectors as conn
+    from .connectors import connect as cflow
     items = [s | {"enabled": s["connected"]} for s in conn.statuses(force=bool(refresh))]
-    return {"managed": True, "servers": items, "connectors": items, "items": items,
-            "note": "Connectors are configured by the operator (Secret Manager env). Writes always need your OK."}
+    return {"managed": True, "servers": items, "connectors": items, "items": items, "warning": cflow.WARNING,
+            "note": "Sign in to connect. Anything ArcMates send, post or upload still waits for your OK."}
+
+
+# ---- in-app Connect (Sign in with GitHub / Google; admin token fallback). Humans only, never ArcMates.
+def require_human_connect(request: Request) -> None:
+    from . import judge
+    from .connectors.agent_auth import is_agent
+    if is_agent(request.headers) or request.headers.get("X-Sentinel-Agent") or \
+            request.headers.get("x-arcmate-session") or request.headers.get("x-arcmate-agent"):
+        raise HTTPException(403, "ArcMates cannot connect or disconnect accounts; a person must.")
+    require_judge(request)
+    if os.environ.get("K_SERVICE") and not judge.from_front_end(request) and judge.token_role(request) == "anonymous":
+        raise HTTPException(403, "Connect only from the ArcNave page.")
+
+
+CONNECT_AUTH = [Depends(require_human_connect)]
+
+
+def _ip(request: Request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    return xff or (getattr(getattr(request, "client", None), "host", None) or "unknown")
+
+
+def _jerr(e, status: int | None = None) -> JSONResponse:
+    from .connectors.base import redact
+    return JSONResponse({"error": redact(str(e))}, status_code=status or getattr(e, "status", 502) or 502)
+
+
+def _cstatus(name: str) -> dict:
+    from . import connectors as conn
+    return conn.status(name, force=True)
+
+
+def _oauth_start(request: Request, provider: str, connector: str, ret: str | None, fmt: str | None):
+    from fastapi.responses import RedirectResponse
+    from .connectors import ConnectorError, connect as cflow
+    try:
+        cflow.rate_limit(f"{provider}_start", _ip(request), per_ip=20, total=60)
+        url, state = (cflow.github_start(ret) if provider == "github" else cflow.google_start(connector, ret))
+    except ConnectorError as e:
+        out = _jerr(e)
+        if getattr(e, "status", 0) == 503:
+            out = JSONResponse({"error": str(e), "redirect_uri": cflow.redirect_uri(provider), "setup_needed": True},
+                               status_code=503)
+        return out
+    resp = JSONResponse({"url": url}) if fmt == "json" else RedirectResponse(url, status_code=302)
+    resp.set_cookie(cflow.COOKIE, state, max_age=cflow.STATE_TTL_S, httponly=True, samesite="lax",
+                    secure=request.url.scheme == "https" or
+                    (request.headers.get("x-forwarded-proto") or "").startswith("https"), path="/api/connectors")
+    resp.headers["cache-control"] = "no-store"
+    return resp
+
+
+def _oauth_callback(request: Request, provider: str):
+    from fastapi.responses import RedirectResponse
+    from .connectors import ConnectorError, connect as cflow
+    qp = request.query_params
+    ret = cflow.DEFAULT_RETURN
+    try:
+        cflow.rate_limit(f"{provider}_callback", _ip(request))
+        if qp.get("error"):
+            cflow.take_state(provider, qp.get("state") or "", request.cookies.get(cflow.COOKIE))
+            raise cflow.FlowError(f"Sign-in was cancelled ({qp.get('error')[:60]}).", 400)
+        fn = cflow.github_callback if provider == "github" else cflow.google_callback
+        ret = fn(qp.get("code") or "", qp.get("state") or "", request.cookies.get(cflow.COOKIE), _ip(request))
+        url = cflow.with_result(ret, connected=provider)
+    except ConnectorError as e:
+        from .connectors.secretstore import audit
+        audit(f"{provider}_connect_failed", error=str(e)[:160], ip=_ip(request))
+        url = cflow.with_result(ret, error=str(e)[:200])
+    resp = RedirectResponse(url, status_code=302)
+    if qp.get("state") and qp.get("state") == request.cookies.get(cflow.COOKIE):  # a forged state can't clear it
+        resp.delete_cookie(cflow.COOKIE, path="/api/connectors")
+    resp.headers["cache-control"] = "no-store"
+    return resp
+
+
+@app.get("/api/connectors/github/start", dependencies=CONNECT_AUTH)
+def connector_github_start(request: Request, format: str | None = None):
+    return _oauth_start(request, "github", "github", request.query_params.get("return"), format)
+
+
+@app.get("/api/connectors/github/callback")
+def connector_github_callback(request: Request):
+    return _oauth_callback(request, "github")
+
+
+@app.get("/api/connectors/google/start", dependencies=CONNECT_AUTH)
+def connector_google_start(request: Request, connector: str = "gmail", format: str | None = None):
+    return _oauth_start(request, "google", connector, request.query_params.get("return"), format)
+
+
+@app.get("/api/connectors/google/callback")
+def connector_google_callback(request: Request):
+    return _oauth_callback(request, "google")
+
+
+@app.get("/api/connectors/github/repos", dependencies=CONNECT_AUTH)
+def connector_github_repos():
+    from .connectors import ConnectorError, connect as cflow
+    try:
+        return cflow.github_repos()
+    except ConnectorError as e:
+        return _jerr(e)
+
+
+@app.post("/api/connectors/github/repos", dependencies=CONNECT_AUTH)
+def connector_github_set_repos(request: Request, body: dict = Body(...)):
+    from .connectors import ConnectorError, connect as cflow
+    try:
+        cflow.rate_limit("github_repos", _ip(request))
+        cflow.github_set_repos(body.get("repos"), _ip(request))
+    except ConnectorError as e:
+        return _jerr(e)
+    return {"ok": True, "connector": _cstatus("github")}
+
+
+@app.post("/api/connectors/github/connect", dependencies=CONNECT_AUTH)
+def connector_github_connect(request: Request, body: dict = Body(...)):
+    """Admin fallback: paste a fine-grained token. The token is never echoed, logged or returned."""
+    from .connectors import ConnectorError, connect as cflow
+    try:
+        cflow.rate_limit("github_connect", _ip(request), per_ip=5, total=15)
+        cflow.github_token_connect(body.get("token"), body.get("repos"), _ip(request))
+    except ConnectorError as e:
+        from .connectors.secretstore import audit
+        audit("github_connect_failed", method="token", error=str(e)[:160], ip=_ip(request))
+        return _jerr(e)
+    return {"ok": True, "connector": _cstatus("github")}
+
+
+@app.post("/api/connectors/{name}/disconnect", dependencies=CONNECT_AUTH)
+def connector_disconnect(request: Request, name: str):
+    from .connectors import ConnectorError, connect as cflow
+    name = name.lower()
+    try:
+        cflow.rate_limit("disconnect", _ip(request))
+        cflow.disconnect(name, _ip(request))
+    except ConnectorError as e:
+        return _jerr(e)
+    return {"ok": True, "connector": _cstatus("gmail" if name == "google" else name)}
 
 
 @app.get("/api/connectors/actions")
@@ -560,7 +706,7 @@ def connector_report(body: dict = Body(...)):
 def connector_status(name: str, refresh: int = 0):
     from . import connectors as conn
     try:
-        return conn.get(name).status(force=bool(refresh))
+        return conn.status(name, force=bool(refresh))
     except conn.ConnectorError as e:
         raise _conn_err(e)
 

@@ -35,19 +35,25 @@ RUNTIME_SA="${RUNTIME_SA:-${PROJECT_NUMBER}-compute@developer.gserviceaccount.co
 gcloud secrets add-iam-policy-binding "$SECRET" --member "serviceAccount:${RUNTIME_SA}" \
   --role roles/secretmanager.secretAccessor --quiet >/dev/null
 
-# Connectors (GitHub, Gmail, Google Drive): every connector value lives in Secret Manager under the same name as its
-# env var. Only secrets that exist are wired, so a redeploy never drops them (--set-secrets replaces the whole set).
+# Connectors (GitHub, Gmail, Google Drive) are connected from the ArcNave Connectors page ("Sign in with ...").
+# The app writes each credential to Secret Manager itself (same name as its env var) and reads them back at startup,
+# so they are NOT mounted with --set-secrets here (a mounted ":latest" would pin the deploy-time value, break
+# Disconnect, and fail the revision once Disconnect disables that version). The runtime SA needs to create,
+# version, disable and read those secrets. Least privilege: the secrets are pre-created here (no versions) and the
+# runtime SA gets version manager + accessor on each one only (no project-wide Secret Manager role).
 SECRETS="SENTINEL_LLM_API_KEY=${SECRET}:latest,QWEN_API_KEY=${SECRET}:latest"
-for S in GITHUB_TOKEN GITHUB_REPOS GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN \
-         GMAIL_CLIENT_ID GMAIL_CLIENT_SECRET GMAIL_REFRESH_TOKEN GMAIL_SEND_ALLOWLIST GMAIL_QUERY_SCOPE \
-         DRIVE_CLIENT_ID DRIVE_CLIENT_SECRET DRIVE_REFRESH_TOKEN DRIVE_FOLDER_ID DRIVE_UPLOAD_FOLDER_ID; do
-  if gcloud secrets describe "$S" >/dev/null 2>&1; then
-    gcloud secrets add-iam-policy-binding "$S" --member "serviceAccount:${RUNTIME_SA}" \
-      --role roles/secretmanager.secretAccessor --quiet >/dev/null
-    SECRETS="${SECRETS},${S}=${S}:latest"
-    echo "    connector secret ${S}: wired"
-  fi
+for S in GITHUB_TOKEN GITHUB_REPOS GITHUB_ACCOUNT GITHUB_OAUTH_CLIENT_ID GITHUB_OAUTH_CLIENT_SECRET \
+         GOOGLE_REFRESH_TOKEN GOOGLE_REFRESH_CLIENT GOOGLE_ACCOUNT_EMAIL GOOGLE_OAUTH_WEB_CLIENT_ID \
+         GOOGLE_OAUTH_WEB_CLIENT_SECRET GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GMAIL_SEND_ALLOWLIST GMAIL_QUERY_SCOPE \
+         DRIVE_FOLDER_ID DRIVE_UPLOAD_FOLDER_ID; do
+  gcloud secrets describe "$S" >/dev/null 2>&1 || \
+    gcloud secrets create "$S" --replication-policy automatic --labels sentinel=connector --quiet >/dev/null
+  for ROLE in roles/secretmanager.secretVersionManager roles/secretmanager.secretAccessor; do
+    gcloud secrets add-iam-policy-binding "$S" --member "serviceAccount:${RUNTIME_SA}" --role "$ROLE" \
+      --quiet >/dev/null
+  done
 done
+echo "    connector secrets ready (runtime SA: version manager + accessor on each)"
 
 AGENT_BACKEND="${SENTINEL_AGENT_BACKEND:-arcmate}"
 mkdir -p vendor

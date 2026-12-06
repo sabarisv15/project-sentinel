@@ -69,7 +69,7 @@ ArcMates can use three real connectors through `sentinelctl` (see `arcmate/skill
 
 Safety model (the live app is public, open mode):
 
-* Credentials are read from env only, injected by Cloud Run `--set-secrets` from Secret Manager. They are never
+* Credentials come from Secret Manager (written by the in-app Sign in, or by you) or the service env. They are never
   written to disk, logs, API responses or the UI (`sentinel/connectors/base.py:redact`).
 * `GET /api/connectors` is public and shows only `Connected` (env set AND a live health check passed within the last
   2 minutes) or `Not connected – setup needed`, plus non-secret config (allowed repos, send allowlist).
@@ -85,6 +85,54 @@ Safety model (the live app is public, open mode):
 * Note: in open mode anyone with the link can press Approve, as for every other approval. What ArcMates read is shown
   in their (public) chats, so scope reads: `GMAIL_QUERY_SCOPE` (e.g. `label:sentinel`) and `DRIVE_FOLDER_ID`.
 
+### Connect from the ArcNave page (recommended)
+
+ArcNave > Connectors has **Sign in with GitHub** and **Sign in with Google** (Google connects Gmail and Drive
+together). After GitHub sign-in you tick the repositories ArcMates may use. The app checks the credential, stores it in
+Secret Manager (one secret per name, a new version each time, older versions disabled), hot-loads it (no redeploy) and
+reads it back at startup, so a redeploy keeps the connection. **Disconnect** disables the secret versions, clears
+memory and revokes the grant. The connect dialog shows the open-mode warning. Connecting never skips approvals:
+every send, comment, issue and upload is still an Approve/Decline card.
+
+One-time setup (an admin, once per deployment):
+
+1. **GitHub OAuth app**: GitHub > Settings > Developer settings > OAuth Apps > New. Homepage
+   `https://sentinel-529734450503.asia-south1.run.app`, callback
+   `https://sentinel-529734450503.asia-south1.run.app/api/connectors/github/callback`. Scope asked at sign-in: `repo`
+   (or `public_repo` when every repo already in `GITHUB_REPOS` is public).
+2. **Google OAuth web client**: Google Cloud > APIs & Services > Credentials > Create OAuth client ID > **Web
+   application**, authorized redirect URI
+   `https://sentinel-529734450503.asia-south1.run.app/api/connectors/google/callback`. Enable the Gmail and Drive APIs
+   and configure the consent screen as in step 2 below (same 4 scopes; publish it for long-lived refresh tokens).
+3. Store the client ids/secrets (the app reads them from env or Secret Manager; no redeploy needed after a restart):
+   ```
+   printf '%s' '<github client id>'     | gcloud secrets versions add GITHUB_OAUTH_CLIENT_ID --data-file=-
+   printf '%s' '<github client secret>' | gcloud secrets versions add GITHUB_OAUTH_CLIENT_SECRET --data-file=-
+   printf '%s' '<google client id>'     | gcloud secrets versions add GOOGLE_OAUTH_WEB_CLIENT_ID --data-file=-
+   printf '%s' '<google client secret>' | gcloud secrets versions add GOOGLE_OAUTH_WEB_CLIENT_SECRET --data-file=-
+   gcloud run services update sentinel --region asia-south1   # new revision: reloads them at startup
+   ```
+   (`deploy/cloudrun.sh` pre-creates every connector secret; otherwise `gcloud secrets create NAME
+   --replication-policy automatic` first.)
+4. **IAM** for the runtime service account (`529734450503-compute@developer.gserviceaccount.com`): on each connector
+   secret `roles/secretmanager.secretVersionManager` (add / disable versions) + `roles/secretmanager.secretAccessor`
+   (read back). `deploy/cloudrun.sh` grants exactly that. If the secrets are not pre-created the SA would also need
+   `secretmanager.secrets.create` (`roles/secretmanager.admin` on the project), which we avoid.
+
+`deploy/cloudrun.sh` no longer mounts connector secrets with `--set-secrets`: a mounted `:latest` would pin the
+deploy-time value (Disconnect could not remove it) and a disabled latest version would fail the revision. Values set
+in the service env still win and show as "set by the deploy" (the UI cannot disconnect those).
+
+Admin fallback without OAuth: `POST /api/connectors/github/connect {"token": "github_pat_...", "repos": [...]}`
+(classic tokens with broad scopes are refused). Connect endpoints refuse ArcMate identities, are rate limited (per IP
+and global) and write one `[connectors.audit]` log line per event (names and accounts only, never values).
+
+API used by the page: `GET /api/connectors` (per item: `state` connected | not_connected | error | needs_repos,
+`connect.start_url`, `oauth_ready`, `oauth_missing`, `redirect_uri`, `account`, `source`, `can_disconnect`,
+`warning`); `GET /api/connectors/{github|google}/start[?connector=gmail|drive][&return=/path][&format=json]` (302 to the
+provider, or 503 JSON `{error, redirect_uri}` until the OAuth client exists); the callback redirects to `return` with
+`?connected=github|google` or `?error=...`; `GET|POST /api/connectors/github/repos`; `POST /api/connectors/{name}/disconnect`.
+
 ### Secret Manager names (one secret per env var, same name)
 
 | Secret | Required | Value |
@@ -94,11 +142,16 @@ Safety model (the live app is public, open mode):
 | `GOOGLE_CLIENT_ID` | Gmail + Drive | OAuth client ID (Desktop app) |
 | `GOOGLE_CLIENT_SECRET` | Gmail + Drive | OAuth client secret |
 | `GOOGLE_REFRESH_TOKEN` | Gmail + Drive | from `scripts/google_oauth_token.py` |
-| `GMAIL_SEND_ALLOWLIST` | to send email | allowed recipients, comma separated; `@example.com` allows a whole domain. Empty = sending disabled |
+| `GMAIL_SEND_ALLOWLIST` | optional | allowed recipients, comma separated; `@example.com` allows a whole domain. Default after Sign in with Google: only the signed-in address (`GOOGLE_ACCOUNT_EMAIL`); otherwise empty = sending disabled |
+| `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET` | Sign in with GitHub | GitHub OAuth app (above) |
+| `GOOGLE_OAUTH_WEB_CLIENT_ID` / `GOOGLE_OAUTH_WEB_CLIENT_SECRET` | Sign in with Google | Google OAuth web client (above) |
+| `GITHUB_ACCOUNT`, `GOOGLE_ACCOUNT_EMAIL`, `GOOGLE_REFRESH_CLIENT` | written by the app | signed-in account and which client issued the refresh token |
 | `DRIVE_UPLOAD_FOLDER_ID` | optional | Drive folder id for uploaded reports (default `DRIVE_FOLDER_ID`, else My Drive) |
 | `DRIVE_FOLDER_ID` | optional | limit Drive search/read to this folder |
 | `GMAIL_QUERY_SCOPE` | optional | Gmail query ANDed into every search; only messages found that way can be read |
 | `GMAIL_CLIENT_ID` / `GMAIL_CLIENT_SECRET` / `GMAIL_REFRESH_TOKEN`, `DRIVE_CLIENT_ID` / `DRIVE_CLIENT_SECRET` / `DRIVE_REFRESH_TOKEN` | optional | per-service overrides of the shared `GOOGLE_*` values |
+
+Manual alternative (no OAuth apps): steps 1-3 below.
 
 ### 1. GitHub fine-grained PAT
 
@@ -151,8 +204,9 @@ GOOGLE_REFRESH_TOKEN=GOOGLE_REFRESH_TOKEN:latest,GMAIL_SEND_ALLOWLIST=GMAIL_SEND
 DRIVE_UPLOAD_FOLDER_ID=DRIVE_UPLOAD_FOLDER_ID:latest
 ```
 
-`--update-secrets` adds to the existing ones (the LLM key stays). `deploy/cloudrun.sh` wires every connector secret
-that exists in Secret Manager automatically, so a later full redeploy keeps them. Check:
+`--update-secrets` adds to the existing ones (the LLM key stays). Simpler: skip the `run services update` and restart
+the service; the app reads the secrets from Secret Manager at startup (env empty), and Disconnect in the UI then works.
+A full `deploy/cloudrun.sh` redeploy drops the env mounts and keeps the connection the same way. Check:
 `curl -s $URL/api/connectors?refresh=1 | jq '.servers[] | {name,label,detail}'`; ArcNave > Connectors shows the same.
 Rotate: add a new secret version and run `gcloud run services update $SERVICE --region $REGION` (new revision).
 Revoke: delete the PAT on GitHub / remove the app at https://myaccount.google.com/permissions.

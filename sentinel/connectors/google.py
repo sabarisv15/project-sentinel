@@ -45,12 +45,21 @@ class _Token:
 
     def creds(self) -> dict[str, str]:
         p = self.prefix
+        if env("GOOGLE_REFRESH_CLIENT") == "web" and not env(f"{p}_REFRESH_TOKEN"):
+            # connected with "Sign in with Google": the refresh token belongs to the OAuth web client
+            return {"client_id": env("GOOGLE_OAUTH_WEB_CLIENT_ID"),
+                    "client_secret": env("GOOGLE_OAUTH_WEB_CLIENT_SECRET"),
+                    "refresh_token": env("GOOGLE_REFRESH_TOKEN")}
         return {"client_id": env(f"{p}_CLIENT_ID", "GOOGLE_CLIENT_ID"),
                 "client_secret": env(f"{p}_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET"),
                 "refresh_token": env(f"{p}_REFRESH_TOKEN", "GOOGLE_REFRESH_TOKEN")}
 
     def missing(self) -> list[str]:
         p = self.prefix
+        if env("GOOGLE_REFRESH_CLIENT") == "web" and not env(f"{p}_REFRESH_TOKEN"):
+            return [k for k, n in (("GOOGLE_OAUTH_WEB_CLIENT_ID", "client_id"),
+                                   ("GOOGLE_OAUTH_WEB_CLIENT_SECRET", "client_secret"),
+                                   ("GOOGLE_REFRESH_TOKEN", "refresh_token")) if not self.creds()[n]]
         return [f"{p}_{k.upper()} (or GOOGLE_{k.upper()})" for k, v in self.creds().items() if not v]
 
     def get(self) -> str:
@@ -117,7 +126,8 @@ class Gmail(_Google):
         self._seen: OrderedDict[str, float] = OrderedDict()  # ids returned by scoped searches
 
     def allowlist(self) -> list[str]:
-        return [a.lower() for a in csv_env("GMAIL_SEND_ALLOWLIST")]
+        # default after "Sign in with Google": only the signed-in account itself
+        return [a.lower() for a in (csv_env("GMAIL_SEND_ALLOWLIST") or csv_env("GOOGLE_ACCOUNT_EMAIL"))]
 
     def allowed(self, addr: str) -> bool:
         addr = addr.strip().lower()

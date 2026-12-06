@@ -27,6 +27,13 @@ class GitHub(Connector):
     def missing_env(self) -> list[str]:
         return [n for n in ("GITHUB_TOKEN", "GITHUB_REPOS") if not env(n)]
 
+    def status(self, force: bool = False) -> dict[str, Any]:
+        s = super().status(force)
+        if s["state"] == "not_connected" and env("GITHUB_TOKEN") and not env("GITHUB_REPOS"):
+            s |= {"state": "needs_repos", "status": "needs_repos", "label": "Signed in – pick repositories",
+                  "detail": "Choose which repositories ArcMates may use."}
+        return s
+
     def repos(self) -> list[str]:
         return [r for r in csv_env("GITHUB_REPOS") if _REPO.match(r)]
 
