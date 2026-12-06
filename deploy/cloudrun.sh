@@ -35,6 +35,20 @@ RUNTIME_SA="${RUNTIME_SA:-${PROJECT_NUMBER}-compute@developer.gserviceaccount.co
 gcloud secrets add-iam-policy-binding "$SECRET" --member "serviceAccount:${RUNTIME_SA}" \
   --role roles/secretmanager.secretAccessor --quiet >/dev/null
 
+# Connectors (GitHub, Gmail, Google Drive): every connector value lives in Secret Manager under the same name as its
+# env var. Only secrets that exist are wired, so a redeploy never drops them (--set-secrets replaces the whole set).
+SECRETS="SENTINEL_LLM_API_KEY=${SECRET}:latest,QWEN_API_KEY=${SECRET}:latest"
+for S in GITHUB_TOKEN GITHUB_REPOS GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN \
+         GMAIL_CLIENT_ID GMAIL_CLIENT_SECRET GMAIL_REFRESH_TOKEN GMAIL_SEND_ALLOWLIST GMAIL_QUERY_SCOPE \
+         DRIVE_CLIENT_ID DRIVE_CLIENT_SECRET DRIVE_REFRESH_TOKEN DRIVE_FOLDER_ID DRIVE_UPLOAD_FOLDER_ID; do
+  if gcloud secrets describe "$S" >/dev/null 2>&1; then
+    gcloud secrets add-iam-policy-binding "$S" --member "serviceAccount:${RUNTIME_SA}" \
+      --role roles/secretmanager.secretAccessor --quiet >/dev/null
+    SECRETS="${SECRETS},${S}=${S}:latest"
+    echo "    connector secret ${S}: wired"
+  fi
+done
+
 AGENT_BACKEND="${SENTINEL_AGENT_BACKEND:-arcmate}"
 mkdir -p vendor
 if [ "$AGENT_BACKEND" = "arcmate" ] && [ ! -x vendor/arc/arc-rc1 ]; then
@@ -53,7 +67,7 @@ gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" --platform mana
   --min-instances 1 --max-instances 1 --concurrency 80 --service-account "$RUNTIME_SA" --timeout 3600 \
   --execution-environment gen2 --cpu-boost \
   --set-env-vars "SENTINEL_AGENT_BACKEND=${AGENT_BACKEND},SENTINEL_EXECUTOR=${SENTINEL_EXECUTOR:-hybrid},GOOGLE_CLOUD_PROJECT=${PROJECT},SENTINEL_CLOUDRUN_REGION=${REGION},SENTINEL_CLOUDRUN_DEMO_SERVICE=${DEMO_SERVICE:-sentinel-demo-app},SENTINEL_CLOUDRUN_MIRROR=${SENTINEL_CLOUDRUN_MIRROR:-1},SENTINEL_LLM_MODEL=${SENTINEL_LLM_MODEL:-qwen3.8-flash},SENTINEL_LLM_BASE_URL=${SENTINEL_LLM_BASE_URL:-https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic}" \
-  --set-secrets "SENTINEL_LLM_API_KEY=${SECRET}:latest,QWEN_API_KEY=${SECRET}:latest" --quiet
+  --set-secrets "${SECRETS}" --quiet
 
 URL="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
 echo "==> deployed: ${URL}"
