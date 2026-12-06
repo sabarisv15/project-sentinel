@@ -18,7 +18,7 @@ process starts.
 
 Env: SENTINEL_STATE_BUCKET (gs bucket name) or SENTINEL_STATE_DIR (directory backend),
      SENTINEL_STATE_PREFIX (default "sentinel-state"), SENTINEL_STATE_INTERVAL_S (60),
-     SENTINEL_STATE_HANDOFF_WAIT_S (25), SENTINEL_STATE_MAX_FILE_MB (50), SENTINEL_STATE_MAX_MB (400),
+     SENTINEL_STATE_HANDOFF_WAIT_S (25), SENTINEL_STATE_MAX_FILE_MB (50), SENTINEL_STATE_MAX_MB (1024),
      SENTINEL_STATE_RESET.
 """
 from __future__ import annotations
@@ -39,6 +39,8 @@ import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Callable
+
+from . import arcmate_export
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
 # runtime-only / regenerated / demo-app data that must not be carried across deploys
@@ -147,8 +149,10 @@ def _excluded(rel: Path, top_level_excludes: bool) -> bool:
     return rel.name.endswith(EXCLUDE_SUFFIXES) or ".tmp" in rel.suffixes
 
 
-def collect(roots: dict[str, Path], max_file: int) -> list[tuple[str, Path, Path]]:
-    """-> [(archive name, absolute path, rel path)] sorted; skips symlinks, excluded and oversized files."""
+def collect(roots: dict[str, Path], max_file: int, skipped: list[str] | None = None) -> list[tuple[str, Path, Path]]:
+    """-> [(archive name, absolute path, rel path)] sorted; skips symlinks, excluded and oversized files.
+    SQLite databases are never skipped for size: they hold the ArcMates, chats and incidents (the harness's
+    arcmate.sqlite easily passes 50 MB with traces and FTS indexes; skipping it silently lost every user ArcMate)."""
     out = []
     for key, root in roots.items():
         if not root.exists():
@@ -164,8 +168,10 @@ def collect(roots: dict[str, Path], max_file: int) -> list[tuple[str, Path, Path
                 if p.is_symlink() or not p.is_file() or _excluded(rel, key == "var"):
                     continue
                 try:
-                    if p.stat().st_size > max_file:
+                    if p.stat().st_size > max_file and not is_sqlite(p):
                         log(f"skip {key}/{rel}: larger than {max_file >> 20} MB")
+                        if skipped is not None:
+                            skipped.append(f"{key}/{rel.as_posix()}")
                         continue
                 except FileNotFoundError:
                     continue
@@ -173,12 +179,22 @@ def collect(roots: dict[str, Path], max_file: int) -> list[tuple[str, Path, Path
     return out
 
 
-def build_snapshot(roots: dict[str, Path], meta: dict[str, Any] | None = None, max_file_mb: int = 50,
-                   max_total_mb: int = 400) -> tuple[bytes, str, dict[str, Any]]:
-    """Build a tar.gz of the state roots. Returns (bytes, content hash, manifest)."""
-    files = collect(roots, max_file_mb << 20)
+def _file_digest(p: Path) -> bytes:
     h = hashlib.sha256()
-    manifest: dict[str, Any] = {"files": 0, "sqlite": [], "bytes": 0, **(meta or {})}
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.digest()
+
+
+def build_snapshot(roots: dict[str, Path], meta: dict[str, Any] | None = None, max_file_mb: int = 50,
+                   max_total_mb: int = 1024) -> tuple[bytes, str, dict[str, Any]]:
+    """Build a tar.gz of the state roots. Returns (bytes, content hash, manifest). Files are streamed into the
+    archive (only the compressed result is held in memory)."""
+    skipped: list[str] = []
+    files = collect(roots, max_file_mb << 20, skipped)
+    h = hashlib.sha256()
+    manifest: dict[str, Any] = {"files": 0, "sqlite": [], "bytes": 0, "skipped": skipped, **(meta or {})}
     buf = io.BytesIO()
     with tempfile.TemporaryDirectory(prefix="statesync-") as td, \
             gzip.GzipFile(fileobj=buf, mode="wb", mtime=0, compresslevel=6) as gz, \
@@ -186,24 +202,31 @@ def build_snapshot(roots: dict[str, Path], meta: dict[str, Any] | None = None, m
         for i, (arc, p, _rel) in enumerate(files):
             try:
                 st = p.stat()
+                src = p
                 if is_sqlite(p):
-                    tmp = Path(td) / f"db{i}"
-                    sqlite_backup(p, tmp)
-                    data = tmp.read_bytes()
+                    src = Path(td) / f"db{i}"
+                    sqlite_backup(p, src)
                     manifest["sqlite"].append(arc)
+                elif st.st_size <= 8 << 20:  # small file: copy first so size and content can't diverge
+                    src = Path(td) / f"f{i}"
+                    src.write_bytes(p.read_bytes())
                 else:
-                    data = p.read_bytes()
+                    src = Path(td) / f"f{i}"
+                    shutil.copyfile(p, src)
             except FileNotFoundError:
                 continue  # deleted while we walked
-            manifest["bytes"] += len(data)
+            size = src.stat().st_size
+            manifest["bytes"] += size
             if manifest["bytes"] > max_total_mb << 20:
                 raise RuntimeError(f"state larger than {max_total_mb} MB; refusing a partial snapshot")
-            h.update(arc.encode() + b"\0" + hashlib.sha256(data).digest())
+            h.update(arc.encode() + b"\0" + _file_digest(src))
             ti = tarfile.TarInfo(arc)
-            ti.size = len(data)
+            ti.size = size
             ti.mtime = int(st.st_mtime)
             ti.mode = 0o644
-            tar.addfile(ti, io.BytesIO(data))
+            with open(src, "rb") as f:
+                tar.addfile(ti, f)
+            src.unlink()
             manifest["files"] += 1
         mbytes = json.dumps(manifest, sort_keys=True).encode()
         ti = tarfile.TarInfo("MANIFEST.json")
@@ -298,7 +321,7 @@ class StateSync:
     def __init__(self, backend: Any, roots: dict[str, Path] | None = None, prefix: str = "sentinel-state",
                  interval_s: float = 60.0, handoff_wait_s: float = 25.0, poll_s: float = 5.0,
                  instance_id: str | None = None, reset_token: str | None = None,
-                 max_file_mb: int = 50, max_total_mb: int = 400):
+                 max_file_mb: int = 50, max_total_mb: int = 1024):
         self.backend = backend
         self.roots = roots or default_roots()
         self.prefix = prefix.strip("/")
@@ -309,6 +332,11 @@ class StateSync:
         self.reset_token = reset_token or None
         self.max_file_mb, self.max_total_mb = max_file_mb, max_total_mb
         self.started_ts = time.time()
+        self.var = Path(self.roots.get("var") or default_roots()["var"])
+        self.arcmate_home = Path(os.environ.get("ARCMATE_HOME") or (self.var / "arcmate")).resolve()
+        self.export_enabled = os.environ.get("SENTINEL_STATE_ARCMATE_EXPORT", "1") != "0"
+        self.last_export: dict[str, Any] | None = None
+        self.last_reconcile: dict[str, Any] | None = None
         self.fenced = False  # another instance owns the state now -> never upload again
         self.can_upload = True  # False if restore failed (never overwrite good remote state with empty)
         self.last_hash: str | None = None
@@ -352,7 +380,7 @@ class StateSync:
                    handoff_wait_s=float(e("SENTINEL_STATE_HANDOFF_WAIT_S", "25")),
                    reset_token=e("SENTINEL_STATE_RESET") or None,
                    max_file_mb=int(e("SENTINEL_STATE_MAX_FILE_MB", "50")),
-                   max_total_mb=int(e("SENTINEL_STATE_MAX_MB", "400")))
+                   max_total_mb=int(e("SENTINEL_STATE_MAX_MB", "1024")))
 
     # -------- boot
     def _retry(self, fn: Callable[[], Any], tries: int = 4) -> Any:
@@ -401,8 +429,12 @@ class StateSync:
                 m = restore_snapshot(data, self.roots)
                 self.last_hash = m.get("hash")
                 log(f"restored {m.get('restored')} files ({len(data) >> 10} KiB, taken {m.get('ts_iso', '?')} by "
-                    f"{m.get('instance', '?')}) in {time.time() - t0:.1f}s")
+                    f"{m.get('instance', '?')}) in {time.time() - t0:.1f}s; sqlite: {', '.join(m.get('sqlite') or []) or 'none'}")
                 self.last_restore = m
+                if self.export_enabled:
+                    # the restored file may be staler than what the harness served: merge the API export
+                    self.last_reconcile = arcmate_export.reconcile(self.var, self.arcmate_home)
+                    m["reconciled"] = self.last_reconcile
             self._take_lease()
         except Exception as e:
             # never let an unreachable bucket overwrite good remote state with an empty one
@@ -434,6 +466,11 @@ class StateSync:
             try:
                 meta = {"instance": self.instance, "ts": t0, "reason": reason,
                         "ts_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0))}
+                if self.export_enabled and reason != "reset":  # a reset must not re-import the old harness
+                    try:
+                        self.last_export = arcmate_export.write_export(self.var, self.arcmate_home)
+                    except Exception as e:  # never block the file snapshot on the export
+                        self.last_export = {"error": str(e)}
                 data, digest, manifest = build_snapshot(self.roots, meta, self.max_file_mb, self.max_total_mb)
                 if digest == self.last_hash and not force:
                     self._take_lease()  # heartbeat
@@ -442,8 +479,12 @@ class StateSync:
                 self._take_lease()
                 self.last_hash, self.last_upload_ts, self.last_error = digest, time.time(), None
                 self.uploads += 1
-                log(f"{reason} snapshot: {manifest['files']} files ({len(manifest['sqlite'])} sqlite), "
-                    f"{len(data) >> 10} KiB in {time.time() - t0:.1f}s")
+                self.last_manifest = {"files": manifest["files"], "sqlite": manifest["sqlite"],
+                                      "bytes": manifest["bytes"], "skipped": manifest["skipped"],
+                                      "gz_bytes": len(data)}
+                log(f"{reason} snapshot: {manifest['files']} files ({len(manifest['sqlite'])} sqlite: "
+                    f"{', '.join(manifest['sqlite'])}), {len(data) >> 10} KiB in {time.time() - t0:.1f}s"
+                    + (f"; skipped {manifest['skipped']}" if manifest["skipped"] else ""))
                 return {"ok": True, "detail": "uploaded", "hash": digest, "bytes": len(data),
                         "files": manifest["files"]}
             except Exception as e:
@@ -500,6 +541,7 @@ class StateSync:
     def reset(self) -> dict[str, Any]:
         """Wipe local state and upload the empty snapshot (caller stops/starts the processes)."""
         n = wipe(self.roots)
+        (self.var / arcmate_export.EXPORT_NAME).unlink(missing_ok=True)
         self.fenced = False
         self.can_upload = True
         self._take_lease()
@@ -514,4 +556,7 @@ class StateSync:
                 "last_upload_ts": self.last_upload_ts, "last_hash": self.last_hash,
                 "last_error": self.last_error, "last_restore": {k: v for k, v in (self.last_restore or {}).items()
                                                                 if k != "sqlite"},
+                "last_snapshot": getattr(self, "last_manifest", None),
+                "arcmate_export": self.last_export, "arcmate_reconcile": self.last_reconcile,
+                "arcmate_procs": arcmate_export.diagnose(self.arcmate_home),
                 "roots": {k: str(v) for k, v in self.roots.items()}}
