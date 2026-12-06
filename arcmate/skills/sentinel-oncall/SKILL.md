@@ -86,6 +86,11 @@ RCA schema (`sentinelctl rca submit INC --json '...'` or `--file rca.json`):
 
 First `sentinelctl connectors`: use a connector only when its `label` is `Connected`. If it says
 `Not connected – setup needed`, tell the user plainly that it is not set up yet; never pretend.
+Sign-in is done by the person on the ArcNave Connectors page (`/app/harness/#/connectors`, button "Sign in with
+Google" / "Sign in with GitHub"). Never use `connect_connector` or a credential form for GitHub, Gmail or Drive and
+never ask for passwords, tokens or app passwords. When the user says "connect my gmail" and Gmail is already
+`Connected`, simply use it. Follow-up on unread mail: `gmail search "is:unread"`, `gmail read ID`, then
+`gmail reply ID --body ...` per message that needs an answer (each one is an approval card).
 
 | Command | What |
 |---|---|
@@ -94,6 +99,7 @@ First `sentinelctl connectors`: use a connector only when its `label` is `Connec
 | `sentinelctl gmail search "QUERY"` / `gmail read ID` | Gmail search (Gmail query syntax) / one message |
 | `sentinelctl drive search "TEXT"` / `drive read ID` | Drive files / one file's text |
 | `sentinelctl github create-issue --title T --body B [--incident INC]` / `github comment N --body B` | APPROVAL card |
+| `sentinelctl gmail reply ID --body B` | APPROVAL card: in-thread reply to that message's sender (draft first) |
 | `sentinelctl gmail send --to a@x.com --subject S --body B [--incident INC]` | APPROVAL card (draft first, allowlisted recipients only) |
 | `sentinelctl drive upload --name report.md --file report.md` | APPROVAL card |
 | `sentinelctl report email INC --to a@x.com` / `report upload INC` | the incident report, by email or to Drive: APPROVAL card |

@@ -297,6 +297,10 @@ def _arcmate_env() -> dict:
     # ArcMate never needs Sentinel's admin token or the executor's credentials; keep them out of its process tree
     for k in ("SENTINEL_ADMIN_TOKEN", "SENTINEL_API_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_ACCESS_TOKEN"):
         env.pop(k, None)
+    # `sentinelctl` on PATH: the daemon's connector sign-in checks (`sentinelctl connector ok gmail`) and the agent
+    path = env.get("PATH") or os.defpath
+    if str(SKILL_BIN) not in path.split(os.pathsep):
+        env["PATH"] = str(SKILL_BIN) + os.pathsep + path
     mode = sandbox_mode()
     if mode == "unsafe":
         env["ARCNAVE_SANDBOX_BACKEND"] = "unsafe"
@@ -331,6 +335,100 @@ def sandbox_mode() -> str:
     return _SANDBOX
 
 
+# ------------------------------------------------------------------ public links + Sentinel-backed connector catalog
+# ArcMate builds user-facing links (credential forms, hooks, /s/<session>) from server.public_url, else from its own
+# 127.0.0.1 address -- unreachable from the user's browser. The ArcNave proxy serves /v1/* on Sentinel's public URL,
+# so the daemon gets that URL through a generated sibling of sentinel.yaml (same dir: relative paths keep working).
+SKILL_BIN = REPO / "arcmate" / "skills" / "sentinel-oncall"
+CONNECT_ROUTE = "/app/harness/#/connectors"
+
+
+def public_url() -> str:
+    u = (os.environ.get("SENTINEL_PUBLIC_URL") or "").strip().rstrip("/")
+    if not u and os.environ.get("K_SERVICE"):
+        try:
+            from sentinel.connectors.connect import PUBLIC_URL_DEFAULT
+            u = PUBLIC_URL_DEFAULT.rstrip("/")
+        except Exception:
+            u = ""
+    return u if re.match(r"^https?://[A-Za-z0-9.\-]+(:\d+)?$", u or "") else ""
+
+
+def runtime_config(src: Path = CONFIG, url: str | None = None) -> Path:
+    """sentinel.yaml with server.public_url set -> a generated .sentinel.runtime.yaml next to it (or src on failure)."""
+    url = public_url() if url is None else url
+    try:
+        text = src.read_text()
+        if not url and "__CONNECTORS_URL__" not in text:
+            return src
+        text = text.replace("__CONNECTORS_URL__", (url or "") + CONNECT_ROUTE)
+        m = re.compile(r"^server:\s*\{(?P<body>[^}\n]*)\}\s*$", re.M).search(text)
+        if url and m:
+            body = re.sub(r",?\s*public_url:\s*[^,}]*", "", m.group("body")).strip().rstrip(",")
+            text = text[:m.start()] + f"server: {{{body}, public_url: {json.dumps(url)}}}" + text[m.end():]
+        out = src.with_name(".sentinel.runtime.yaml")
+        out.write_text(text)
+        return out
+    except OSError as e:
+        log(f"could not write the ArcMate runtime config ({e}); links will use the internal address", error=True)
+        return src
+
+
+def connector_defs(url: str = "") -> list[dict]:
+    """ArcMate catalog entries for GitHub / Gmail / Drive backed by Sentinel's own connectors: sign-in happens on
+    the Connectors page (OAuth), the tokens stay in Sentinel, the agent uses `sentinelctl` (reads + approval-gated
+    writes). They replace the builtin gh / gws CLIs and the IMAP password form, so an ArcMate never shows a
+    credential form for these services."""
+    page = (url or "") + CONNECT_ROUTE
+    def one(cid, name, desc, sentinel_name, usage, button, kw):
+        return {"id": cid, "name": name, "description": desc,
+                "kind": {"type": "cli", "bin": "sentinelctl",
+                         "auth_check": ["sentinelctl", "connector", "ok", sentinel_name], "auth_ok": "",
+                         "usage": usage + " Never ask the user for passwords, tokens or app passwords."},
+                "auth": {"method": "cli_login",
+                         "hint": f"open ArcNave > Connectors ({page}) and press {button}. Do not ask for passwords "
+                                 "or tokens in chat or in a form; once signed in, the connector works right away."},
+                "keywords": kw}
+    gm = ("Use `sentinelctl gmail search \"is:unread\"`, `sentinelctl gmail read ID`, "
+          "`sentinelctl gmail reply ID --body ...` (in-thread reply to the sender) and `sentinelctl gmail send` "
+          "via bash; replies and sends become an approval card.")
+    return [
+        one("gmail", "Gmail", "Search, read and answer email in the mailbox signed in on Sentinel's Connectors page.",
+            "gmail", gm, "Sign in with Google", ["mail", "email", "gmail", "inbox", "unread", "follow up", "reply"]),
+        one("email", "Email (Gmail)", "Email through the Gmail account signed in on Sentinel's Connectors page.",
+            "gmail", gm, "Sign in with Google", ["mail", "email", "inbox", "smtp", "imap", "messages"]),
+        one("google_drive", "Google Drive", "Search and read Drive files; upload reports after approval.",
+            "drive", "Use `sentinelctl drive search Q`, `sentinelctl drive read ID` and `sentinelctl drive upload` "
+            "via bash; uploads become an approval card.", "Sign in with Google",
+            ["drive", "docs", "sheets", "files", "google"]),
+        one("github", "GitHub", "Repositories, issues and PRs through Sentinel's GitHub connector.",
+            "github", "Use `sentinelctl github issues|prs|commits|file|search ...` via bash; issues and comments "
+            "become an approval card.", "Sign in with GitHub", ["git", "pr", "repo", "code", "issues", "ci"]),
+    ]
+
+
+def seed_connectors(home: Path, url: str = "") -> Path:
+    """Merge connector_defs() into <ARCMATE_HOME>/connectors/state/connectors.json (custom defs override builtins
+    by id); account records and other custom defs are kept. Stale account records for the replaced ids are dropped
+    so the daemon re-probes them."""
+    p = home / "connectors" / "state" / "connectors.json"
+    try:
+        disk = json.loads(p.read_text())
+        if not isinstance(disk, dict):
+            disk = {}
+    except (OSError, ValueError):
+        disk = {}
+    defs = connector_defs(url)
+    ids = {d["id"] for d in defs}
+    custom = [c for c in disk.get("custom") or [] if isinstance(c, dict) and c.get("id") not in ids] + defs
+    records = {k: v for k, v in (disk.get("records") or {}).items() if k not in ids}
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"records": records, "custom": custom}, indent=2))
+    os.replace(tmp, p)
+    return p
+
+
 def start_arcmate() -> bool:
     """Start `arc-rc1 arcmate serve` as a child if nothing answers on ARCMATE_URL."""
     global _proc
@@ -344,7 +442,13 @@ def start_arcmate() -> bool:
         if _proc is None or _proc.poll() is not None:
             VAR.mkdir(parents=True, exist_ok=True)
             out = open(VAR / "arcmate.log", "ab")
-            _proc = subprocess.Popen([b, "arcmate", "serve", "--config", str(CONFIG)], cwd=str(REPO), env=_arcmate_env(),
+            env, url = _arcmate_env(), public_url()
+            try:
+                seed_connectors(Path(env["ARCMATE_HOME"]), url)
+            except OSError as e:
+                log(f"could not seed ArcMate's connector catalog: {e}", error=True)
+            _proc = subprocess.Popen([b, "arcmate", "serve", "--config", str(runtime_config(CONFIG, url))],
+                                     cwd=str(REPO), env=env,
                                      stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
             log(f"started ArcMate pid {_proc.pid} (sandbox={sandbox_mode()}, model={MODEL}, bin={arc_bin()})")
         end = time.time() + 20

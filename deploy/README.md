@@ -64,7 +64,7 @@ ArcMates can use three real connectors through `sentinelctl` (see `arcmate/skill
 | Connector | Reads (run at once) | Writes (ALWAYS an Approve/Decline card first) |
 |---|---|---|
 | GitHub | issues, pull requests, a file, CI status | create an issue, comment on an issue/PR |
-| Gmail | search, read a message | send an email: a draft is created first, every recipient must be in `GMAIL_SEND_ALLOWLIST` |
+| Gmail | search, read a message | send an email: a draft is created first, every recipient must be in `GMAIL_SEND_ALLOWLIST`; reply in-thread to the sender of a mailbox message (draft first) |
 | Google Drive | search, read a file | upload a Markdown report |
 
 Safety model (the live app is public, open mode):
@@ -143,6 +143,7 @@ provider, or 503 JSON `{error, redirect_uri}` until the OAuth client exists); th
 | `GOOGLE_CLIENT_SECRET` | Gmail + Drive | OAuth client secret |
 | `GOOGLE_REFRESH_TOKEN` | Gmail + Drive | from `scripts/google_oauth_token.py` |
 | `GMAIL_SEND_ALLOWLIST` | optional | allowed recipients, comma separated; `@example.com` allows a whole domain. Default after Sign in with Google: only the signed-in address (`GOOGLE_ACCOUNT_EMAIL`); otherwise empty = sending disabled |
+| `GMAIL_REPLY_TO_SENDERS` | optional | `1` (default): `gmail reply` may answer the sender of a message in the mailbox even if not allowlisted (still a draft + approval card; Cc must be allowlisted). `0`: replies follow `GMAIL_SEND_ALLOWLIST` only |
 | `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET` | Sign in with GitHub | GitHub OAuth app (above) |
 | `GOOGLE_OAUTH_WEB_CLIENT_ID` / `GOOGLE_OAUTH_WEB_CLIENT_SECRET` | Sign in with Google | Google OAuth web client (above) |
 | `GITHUB_ACCOUNT`, `GOOGLE_ACCOUNT_EMAIL`, `GOOGLE_REFRESH_CLIENT` | written by the app | signed-in account and which client issued the refresh token |
