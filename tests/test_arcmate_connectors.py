@@ -116,6 +116,21 @@ def test_sentinelctl_gmail_reply_proposes(monkeypatch, capsys):
     assert {k: v for k, v in body["params"].items() if v} == {"message_id": "m1abcdef", "body": "Thanks, on it."}
 
 
+def test_write_card_goes_to_own_chat(monkeypatch, tmp_path):
+    """No --teammate/--incident: the approval card goes to this ArcMate's chat, not unowned to Overview."""
+    seen = []
+    monkeypatch.setattr(cli, "_req", lambda m, path, body=None, **k: seen.append(body) or {"id": "conn-1"})
+    monkeypatch.setenv("ARCMATE_TEAMMATE_ID", "mail-mate-1")
+    assert cli.main(["gmail", "reply", "m1abcdef", "--body", "Thanks"]) == 0
+    assert seen[-1]["teammate_id"] == "mail-mate-1"
+    assert cli.main(["github", "create-issue", "--repo", "a/b", "--title", "T", "--incident", "INC-2"]) == 0
+    assert seen[-1]["teammate_id"] is None and seen[-1]["incident_id"] == 2  # incident owner gets it
+    monkeypatch.delenv("ARCMATE_TEAMMATE_ID")
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["gmail", "send", "--to", "a@b.com", "--subject", "S", "--body", "B"]) == 0
+    assert seen[-1]["teammate_id"] is None
+
+
 def test_gateway_allows_reply_proposal_only():
     rule = next(r for r in ab.GATEWAY_RULES if r[0] == "POST" and r[1].match("/api/connectors/gmail/propose"))
     assert rule[2]({"requested_by": "x"})["requested_by"].startswith("arcmate")
