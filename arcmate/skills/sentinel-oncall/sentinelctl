@@ -26,7 +26,8 @@ Connectors (GitHub, Gmail, Google Drive). Reads run at once; every write only PR
 card in ArcNave and runs only after a person approves (check with `sentinelctl connector status conn-7`).
     sentinelctl connectors                                  (which are Connected / Not connected - setup needed)
     sentinelctl connector ok gmail      (THE connection check: exit 0 connected / 1 not / 3 unknown; say it as `say`)
-    sentinelctl gmail unread ; gmail watch start|status|stop [--every 5]   (new mail -> cards in your chat)
+    sentinelctl gmail unread ; gmail watch start|status|stop [--every 1]   (start = Confirm & create card; then
+                                                                             each new mail -> a card in your chat)
     sentinelctl github issues [--repo o/r] [--state open] ; github pulls ; github ci [--ref main]
     sentinelctl github file README.md [--repo o/r] [--ref main]
     sentinelctl github create-issue --title "..." --body "..." [--labels bug,incident] [--incident INC-1]
@@ -356,11 +357,12 @@ def _connector_parsers(sub) -> None:
     x = gms.add_parser("unread", help="unread mail, sender names cleaned up, with a `say` line")
     x.add_argument("query", nargs="?", default="is:unread in:inbox")
     x.add_argument("--limit", type=int, default=10)
-    x = gms.add_parser("watch", help="start|status|stop the background check that posts each new mail in your chat")
+    x = gms.add_parser("watch", help="start (= propose: a Confirm & create card) | status | stop the background check "
+                                     "that posts each new mail in your chat")
     x.add_argument("action", choices=["start", "status", "stop"])
     x.add_argument("--teammate", help="your ArcMate name or id (default: this chat's ArcMate)")
     x.add_argument("--query", default="", help="Gmail query to watch (default: is:unread in:inbox)")
-    x.add_argument("--every", type=float, help="minutes between checks (default 5, min 1)")
+    x.add_argument("--every", type=float, help="minutes between checks, as the user asked (default 5, min 1)")
     x.add_argument("--id", help="mail-watch-N to stop (default: all of yours)")
     x = common(gms.add_parser("reply"), True, repo=False)
     x.add_argument("id", help="message id to answer (the reply goes to its sender, in the same thread)")

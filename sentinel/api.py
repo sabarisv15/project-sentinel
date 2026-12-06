@@ -781,28 +781,68 @@ def _resolve_teammate(ref: str) -> tuple[str, str]:
     return str(hit[0]["id"]), str(hit[0].get("name") or "")
 
 
+def require_watch_reader(request: Request) -> None:
+    """Watch status: the ArcMate (agent secret), the admin token, or a person in ArcNave (same rule as approving)."""
+    from . import judge
+    from .connectors.agent_auth import is_agent
+    if is_agent(request.headers) or judge.token_role(request) == "admin":
+        return
+    require_human_approver(request)
+
+
 @app.post("/api/connectors/gmail/watch", dependencies=CONNECTOR_AUTH)
 def gmail_watch_start(body: dict = Body(...)):
+    """The ArcMate asks for a watch: this only PROPOSES it (a Confirm & create card in its chat)."""
     from .connectors import ConnectorError, mailwatch
     tid, name = _resolve_teammate(body.get("teammate"))
-    every = body.get("every_min")
     try:
-        return mailwatch.start(db(), tid, name, str(body.get("query") or ""),
-                               float(every) * 60 if every not in (None, "") else None)
+        return mailwatch.propose(db(), tid, name, str(body.get("query") or ""), body.get("every_min"))
     except ConnectorError as e:
         raise _conn_err(e)
-    except (TypeError, ValueError) as e:
-        raise HTTPException(422, f"bad watch params: {e}")
 
 
-@app.get("/api/connectors/gmail/watch", dependencies=CONNECTOR_AUTH)
-def gmail_watch_status(teammate: str = ""):
+@app.post("/api/connectors/gmail/watch/proposals/{pid}/confirm", dependencies=APPROVER_AUTH)
+def gmail_watch_confirm(pid: int, body: dict = Body(default={})):
+    from .connectors import ConnectorError, mailwatch
+    try:
+        return mailwatch.decide(db(), pid, True, str((body or {}).get("by") or "operator"))
+    except ConnectorError as e:
+        raise _conn_err(e)
+
+
+@app.post("/api/connectors/gmail/watch/confirm", dependencies=APPROVER_AUTH)
+def gmail_watch_confirm_direct(body: dict = Body(...)):
+    """A person's Confirm & create on a schedule card that has no Sentinel proposal id (e.g. the engine's own
+    schedule-proposal card): {teammate, every_min, query}. The click is the confirmation; agents can't call it."""
+    from .connectors import ConnectorError, mailwatch
+    tid, name = _resolve_teammate(body.get("teammate"))
+    try:
+        p = mailwatch.propose(db(), tid, name, str(body.get("query") or ""), body.get("every_min"),
+                              post_fn=lambda *_: None)
+        return mailwatch.decide(db(), p["proposal"]["id"], True, str(body.get("by") or "operator"))
+    except ConnectorError as e:
+        raise _conn_err(e)
+
+
+@app.post("/api/connectors/gmail/watch/proposals/{pid}/decline", dependencies=APPROVER_AUTH)
+def gmail_watch_decline(pid: int, body: dict = Body(default={})):
+    from .connectors import ConnectorError, mailwatch
+    try:
+        return mailwatch.decide(db(), pid, False, str((body or {}).get("by") or "operator"))
+    except ConnectorError as e:
+        raise _conn_err(e)
+
+
+@app.get("/api/connectors/gmail/watch", dependencies=[Depends(require_watch_reader)])
+def gmail_watch_status(teammate: str = "", items: int = 10):
+    """Dashboard poll: per watch cadence (every_min), last_check / next_check, new_since_start, recent (newest
+    first, last N), plus pending proposals."""
     from .connectors import mailwatch
     tid = _resolve_teammate(teammate)[0] if teammate else None
-    return mailwatch.status(db(), tid)
+    return mailwatch.status(db(), tid, max(0, min(int(items), mailwatch.RECENT_KEEP)))
 
 
-@app.post("/api/connectors/gmail/watch/stop", dependencies=CONNECTOR_AUTH)
+@app.post("/api/connectors/gmail/watch/stop", dependencies=[Depends(require_watch_reader)])
 def gmail_watch_stop(body: dict = Body(default={})):
     from .connectors import mailwatch
     wid = str(body.get("id") or "").removeprefix("mail-watch-")

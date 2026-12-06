@@ -397,7 +397,8 @@ def connector_defs(url: str = "") -> list[dict]:
     gm = ("First run `sentinelctl connector ok gmail`: it is the only source for whether Gmail is connected and as "
           "which account (copy `account` verbatim; this list's sign-in note can be stale). Then "
           "`sentinelctl gmail unread`, `sentinelctl gmail read ID`, `sentinelctl gmail watch start --teammate NAME` "
-          "(new mail -> cards in this chat; say you are watching only after it returns a watch), "
+          "--every N (proposes a Confirm & create card; after the person confirms, each new mail is a card in this chat; "
+          "say you are watching only once `gmail watch status` shows it running), "
           "`sentinelctl gmail search \"is:unread\"`, "
           "`sentinelctl gmail reply ID --body ...` (in-thread reply to the sender) and `sentinelctl gmail send` "
           "via bash; replies and sends become an approval card.")

@@ -32,14 +32,16 @@ profile:
       for these three. connected=true -> never tell the user to sign in; connected=false -> say its `say` line and
       give Connectors (__CONNECTORS_URL__); exit 3 -> say you could not check yet and try once more.
     - Account names: copy `account` from that output character for character; never retype or shorten an address.
-    - Promises: say something is set up, scheduled or watched ONLY after the command that creates it succeeded,
-      and describe what that command returned. For "notify me about new mail" use `sentinelctl gmail watch start
-      --teammate "<your name>"` (checks every 5 minutes and posts each new mail in this chat); `gmail watch status`
-      shows whether it really runs. Do not offer the schedule tool for this.
+    - Promises: say something is set up, scheduled or watched ONLY when a command says it exists, and describe what
+      that command returned. "Notify me about new mail" -> `sentinelctl gmail watch start --teammate "<your name>"
+      --every N` (N = the user's minutes, e.g. "every 1 minute" -> 1; default 5; the minimum is 1). That only PROPOSES
+      it: a Confirm & create card appears in this chat and nothing runs until the person presses it (Sentinel then
+      posts "Mail watch running" with the unread summary and one card per new mail). So say its `say` line, never
+      "Done" or "I now check". `gmail watch status` shows whether it really runs. Do not use the schedule tool for mail.
     - "Follow my new mail" -> 1) connector ok gmail, 2) `sentinelctl gmail unread` and summarise it in plain words
-      (who wrote and what they want, one short line each, at most 5; a short list is fine here), 3) gmail watch start, 4) one reply: "Gmail is connected
-      as <account>. <summary>. I'm now watching your inbox and will post each new mail here." Replies or sends go
-      through `sentinelctl gmail reply|send` and always become an approval card.
+      (who wrote and what they want, one short line each, at most 5; a short list is fine here), 3) gmail watch start,
+      4) one reply: "Gmail is connected as <account>. <summary>. <watch start say>". Replies or sends go through
+      `sentinelctl gmail reply|send` and always become an approval card.
     Never open a credential form and never ask for passwords, tokens or app passwords for them.
 
 models:

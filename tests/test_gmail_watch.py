@@ -179,7 +179,7 @@ def test_profile_and_skill_carry_the_rules():
     sk = (ab.SKILL_BIN / "SKILL.md").read_text()
     for t in (y, sk):
         assert "sentinelctl connector ok gmail" in t and "gmail watch start" in t and "already signed in" in t
-    assert "character for character" in y and "ONLY after the command that creates it succeeded" in y
+    assert "character for character" in y and "Confirm & create" in y and "only PROPOSES" in y
     gm = next(d for d in ab.connector_defs("https://x") if d["id"] == "gmail")
     assert gm["kind"]["usage"].startswith("First run `sentinelctl connector ok gmail`")
     assert "connector ok gmail" in gm["auth"]["hint"]
@@ -213,12 +213,79 @@ def test_api_watch_routes_agent_only_and_name_resolution(tmp_path, monkeypatch):
     monkeypatch.setattr(mailwatch, "_search", lambda q, n: [mail(1)])
     api.ENGINE = None
     ag = {HEADER: "agent-secret-for-tests-0123456789", "X-Sentinel-Agent": "arcmate"}
+    posts = []
+    monkeypatch.setattr(mailwatch, "_post", lambda t, ev: posts.append((t, ev)))
     with TestClient(api.app) as c:
+        # anonymous visitors can't make the ArcMate propose; the ArcMate can't confirm its own proposal
         assert c.post("/api/connectors/gmail/watch", json={"teammate": "New Helper"}).status_code == 403
-        assert c.get("/api/connectors/gmail/watch").status_code == 403
-        r = c.post("/api/connectors/gmail/watch", json={"teammate": "new helper", "every_min": 5}, headers=ag).json()
-        assert r["watch"]["teammate"] == "new-helper-e497" and r["account"] == ACCT and r["first_pass"]["count"] == 1
+        r = c.post("/api/connectors/gmail/watch", json={"teammate": "new helper", "every_min": 1}, headers=ag).json()
+        p = r["proposal"]
+        assert p["teammate"] == "new-helper-e497" and p["every_min"] == 1 and r["card_posted"]
+        assert posts[-1][1]["approval"]["approve_label"] == "Confirm & create"
+        assert posts[-1][1]["approval"]["approve_url"] == p["confirm_url"]
         assert c.post("/api/connectors/gmail/watch", json={"teammate": "Old"}, headers=ag).status_code == 404
-        assert c.get("/api/connectors/gmail/watch", params={"teammate": "New Helper"}, headers=ag).json()["running"]
+        st = c.get("/api/connectors/gmail/watch", params={"teammate": "New Helper"}, headers=ag).json()
+        assert not st["running"] and st["pending"][0]["status"] == "pending" and "Confirm & create" in st["say"]
+        assert c.post(p["confirm_url"], json={}, headers=ag).status_code == 403
+        assert c.post("/api/connectors/gmail/watch/confirm", json={"teammate": "New Helper"}, headers=ag).status_code == 403
+        # the person presses Confirm & create (open mode: the ArcNave page)
+        ok = c.post(p["confirm_url"], json={"by": "vldeena"}).json()
+        assert ok["watch"]["running"] and ok["watch"]["every"] == "minute" and ok["proposal"]["status"] == "confirmed"
+        assert posts[-1][1]["title"] == "Mail watch running: every minute" and "Asha Rao: Order late?" in posts[-1][1]["body"]
+        assert c.post(p["confirm_url"], json={}).status_code == 409  # once only
+        st = c.get("/api/connectors/gmail/watch", params={"teammate": "New Helper", "items": 3}).json()  # dashboard
+        w = st["watches"][0]
+        assert st["running"] and w["every_min"] == 1 and w["new_since_start"] == 0 and w["recent"] == []
+        assert w["last_check"] and w["next_check"] == w["last_check"] + 60
+        # a schedule card without a Sentinel proposal id: confirm directly
+        d = c.post("/api/connectors/gmail/watch/confirm", json={"teammate": "New Helper", "every_min": 0.2,
+                                                              "query": "from:boss is:unread"}).json()
+        assert d["watch"]["every_min"] == 1 and d["watch"]["query"] == "from:boss is:unread"
         assert c.post("/api/connectors/gmail/watch/stop", json={"teammate": "New Helper"},
-                      headers=ag).json()["stopped"] == [r["watch"]["watch_id"]]
+                      headers=ag).json()["stopped"] == [w["watch_id"], d["watch"]["watch_id"]]
+
+
+def test_propose_respects_cadence_and_minimum(db):
+    posts = []
+    r = mailwatch.propose(db, "tm1", "Mail Mate", "", "1", connected_fn=CONNECTED, post_fn=lambda t, e: posts.append(e))
+    assert r["proposal"]["every_min"] == 1 and r["note"] is None and "every minute" in r["say"]
+    assert "Nothing is running" in r["say"] and posts[0]["data"]["schedule"]["every_min"] == 1
+    r2 = mailwatch.propose(db, "tm1", "", "", 0.1, connected_fn=CONNECTED, post_fn=lambda t, e: None)
+    assert r2["proposal"]["every_min"] == 1 and "fastest" in r2["say"]
+    assert [p["status"] for p in mailwatch._props(db)] == ["replaced", "pending"]  # one open card per mate
+    assert mailwatch.status(db, "tm1")["watches"] == []  # proposing creates nothing
+    with pytest.raises(ConnectorError):
+        mailwatch.propose(db, "tm1", connected_fn=lambda: {"connected": False}, post_fn=lambda t, e: None)
+    with pytest.raises(ConnectorError):
+        mailwatch.cadence("soon")
+
+
+def test_decline_and_expiry(db):
+    posts = []
+    p = mailwatch.propose(db, "tm1", connected_fn=CONNECTED, post_fn=lambda t, e: None, now=0)["proposal"]
+    with pytest.raises(ConnectorError) as e:
+        mailwatch.decide(db, p["id"], True, now=mailwatch.PROPOSAL_TTL_S + 1, post_fn=lambda t, e: None)
+    assert e.value.status == 410
+    p = mailwatch.propose(db, "tm1", connected_fn=CONNECTED, post_fn=lambda t, e: None)["proposal"]
+    r = mailwatch.decide(db, p["id"], False, "me", post_fn=lambda t, e: posts.append(e))
+    assert r["proposal"]["status"] == "declined" and posts[0]["title"] == "Mail watch not created"
+    assert mailwatch.status(db)["watches"] == []
+
+
+def test_recent_activity_for_the_dashboard(db):
+    mailwatch.start(db, "tm1", search_fn=lambda q, n: [], connected_fn=CONNECTED, now=0)
+    mailwatch.tick(db, lambda t, e: None, lambda q, n: [mail(2, subj="B"), mail(1, subj="A")], now=400)
+    mailwatch.tick(db, lambda t, e: None, lambda q, n: [mail(3, subj="C"), mail(2), mail(1)], now=800)
+    w = mailwatch.status(db, "tm1", 2)["watches"][0]
+    assert [m["subject"] for m in w["recent"]] == ["C", "B"] and w["new_since_start"] == 3
+    assert w["recent"][0]["from"] == "Asha Rao" and w["recent"][0]["seen_ts"] == 800
+
+
+def test_old_watch_rows_get_the_activity_column(tmp_path):
+    db = BrainDB(str(tmp_path / "old.db"))
+    db.x("CREATE TABLE mail_watches(id INTEGER PRIMARY KEY AUTOINCREMENT, teammate TEXT, teammate_name TEXT, query TEXT,"
+         " every_s REAL, status TEXT, created REAL, last_check REAL, last_new INTEGER, notified INTEGER, last_error TEXT,"
+         " seen_json TEXT)")
+    db.x("INSERT INTO mail_watches(teammate, query, every_s, status, created, last_check, notified, seen_json) "
+         "VALUES('tm1','is:unread',300,'active',0,0,0,'[]')")
+    assert mailwatch.status(db)["watches"][0]["recent"] == []
