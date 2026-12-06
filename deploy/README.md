@@ -21,6 +21,28 @@ PROJECT=my-project SENTINEL_LLM_API_KEY=... ./deploy/cloudrun.sh
   single container and the collector / agent loops need CPU between requests. Cost: ~1 always-on 2 vCPU / 2 GiB instance.
 * `deploy/service.yaml` is the declarative equivalent (`gcloud run services replace`).
 
+## Durable state across redeploys
+
+Cloud Run's disk is wiped on every deploy, so the supervisor (PID 1) snapshots the state to GCS
+(`sentinel/statesync.py`): `/app/var` (SQLite copied with the online backup API, never a raw file copy) plus
+`ARCMATE_HOME` (teammates, sessions, workspaces, schedules). Runtime dirs (`run/`, `logs/`, `db/`, `deploy/`),
+`-wal/-shm`, sockets and `node_modules` are skipped.
+
+- One-time: `PROJECT=... ./deploy/state_bucket.sh` creates `gs://$PROJECT-sentinel-state` (asia-south1, uniform
+  access, versioned, runtime SA gets objectAdmin on that bucket only), then set `SENTINEL_STATE_BUCKET` on the service.
+- Boot: restore `sentinel-state/latest.tar.gz` before any service starts. During a deploy the new instance asks the
+  old one for a hand-off (`handoff.json`), waits <=25 s for its final snapshot, then takes the lease (`lease.json`);
+  the old instance is fenced and never uploads again, so it can't overwrite newer state.
+- Running: snapshot every 60 s (`SENTINEL_STATE_INTERVAL_S`), uploaded only when the content hash changed.
+- SIGTERM (10 s grace): final snapshot first (<=6 s), then all processes are stopped in parallel.
+- If the restore fails (bucket unreadable), uploads stay disabled so an empty disk never overwrites the bucket.
+- Reset for a clean demo: `--update-env-vars SENTINEL_STATE_RESET=<new value>` (applied once per value), or
+  `POST /api/admin/state/reset` with body `{"confirm":"RESET"}` and the admin token (`X-Sentinel-Token`).
+  `GET /api/admin/state` shows status; `POST /api/admin/state/snapshot` forces a snapshot. These need the real
+  `SENTINEL_ADMIN_TOKEN` even in open mode.
+- gcsfuse alternative: mount the bucket as a Cloud Run volume (e.g. `/mnt/state`) and set `SENTINEL_STATE_DIR=/mnt/state`
+  instead of the bucket var. Only tarballs go there; SQLite stays on local disk (never run it live on gcsfuse).
+
 ## Executors
 `SENTINEL_EXECUTOR=local` (default; supervisor control API) or `cloudrun` (Cloud Run Admin API v2 via google-auth,
 for when each microservice is its own Cloud Run service named `sentinel-<svc>`):

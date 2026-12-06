@@ -23,9 +23,10 @@ spec:
           env:
             - {name: SENTINEL_EXECUTOR, value: local}
             - {name: SENTINEL_LLM_MODEL, value: qwen3.8-flash}
+            - {name: SENTINEL_STATE_BUCKET, value: PROJECT-sentinel-state}  # deploy/state_bucket.sh
             - name: SENTINEL_LLM_API_KEY
               valueFrom: {secretKeyRef: {name: SENTINEL_LLM_API_KEY, key: latest}}
           startupProbe:
             httpGet: {path: /api/overview, port: 8080}
             periodSeconds: 5
-            failureThreshold: 24
+            failureThreshold: 24  # 120 s: boot may wait <=25 s for the old instance's state hand-off

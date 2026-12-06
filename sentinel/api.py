@@ -1434,6 +1434,52 @@ def fleet_summary():
     return fleet().summary()
 
 
+# ------------------------------------------------------------------------------------------ durable state
+# Snapshots of var/ + ARCMATE_HOME to GCS (sentinel/statesync.py, run by the supervisor). Strictly the admin token:
+# open mode (SENTINEL_OPEN=1) and judge tokens never qualify; with no admin token configured only loopback callers.
+SUPERVISOR_URL = os.environ.get("SENTINEL_SUPERVISOR_URL", "http://127.0.0.1:8090")
+
+
+def require_state_admin(request: Request) -> None:
+    if os.environ.get("SENTINEL_ADMIN_TOKEN", ""):
+        from . import judge
+        if judge.token_role(request) != "admin":
+            raise HTTPException(401, "State admin needs the admin token (X-Sentinel-Token or Authorization: Bearer).")
+        return
+    host = getattr(getattr(request, "client", None), "host", "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost", "testclient") or request.headers.get("x-forwarded-for"):
+        raise HTTPException(403, "Set SENTINEL_ADMIN_TOKEN to manage state remotely.")
+
+
+STATE_AUTH = [Depends(require_state_admin)]
+
+
+async def _sup(method: str, path: str) -> JSONResponse:
+    try:
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.request(method, f"{SUPERVISOR_URL}{path}")
+        return JSONResponse(r.json(), status_code=r.status_code)
+    except Exception as e:
+        raise HTTPException(503, f"supervisor unreachable: {type(e).__name__}")
+
+
+@app.get("/api/admin/state", dependencies=STATE_AUTH)
+async def admin_state():
+    return await _sup("GET", "/state")
+
+
+@app.post("/api/admin/state/snapshot", dependencies=STATE_AUTH)
+async def admin_state_snapshot():
+    return await _sup("POST", "/state/snapshot")
+
+
+@app.post("/api/admin/state/reset", dependencies=STATE_AUTH)
+async def admin_state_reset(body: dict = Body(default={})):
+    if str((body or {}).get("confirm", "")) != "RESET":
+        raise HTTPException(422, 'Send {"confirm": "RESET"}: this wipes ArcMates, chats and incidents.')
+    return await _sup("POST", "/state/reset")
+
+
 # ------------------------------------------------------------------------------------------ dashboard
 # ArcNave (the ArcMates app served by `arcmate serve`) is the public front end at "/"; the Sentinel ops dashboard
 # moves to /ops. SENTINEL_UI=ops keeps the dashboard at "/" (no ArcMate).

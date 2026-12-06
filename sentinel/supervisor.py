@@ -192,7 +192,10 @@ class Proc:
 
 
 class Supervisor:
-    def __init__(self, specs: dict[str, dict[str, Any]] | None = None, autorestart_services: bool | None = None):
+    def __init__(self, specs: dict[str, dict[str, Any]] | None = None, autorestart_services: bool | None = None,
+                 statesync: Any = None):
+        self.statesync = statesync
+        self._resetting = False
         self.procs = {n: Proc(n, s) for n, s in (specs or default_specs()).items()}
         if autorestart_services is None:
             autorestart_services = os.environ.get("SENTINEL_AUTORESTART") == "1"
@@ -208,6 +211,46 @@ class Supervisor:
     def stop_all(self) -> None:
         for p in reversed(list(self.procs.values())):
             p.stop()
+
+    def stop_fast(self, names: list[str] | None = None, grace_s: float = 2.5) -> None:
+        """SIGTERM every (selected) process group at once, SIGKILL whatever is left after grace_s."""
+        procs = [p for n, p in self.procs.items() if names is None or n in names]
+        for p in procs:
+            with p.lock:
+                p.wanted = False
+                if p.p is not None and p.p.poll() is None:
+                    try:
+                        os.killpg(p.p.pid, signal.SIGTERM)
+                    except Exception:
+                        pass
+        deadline = time.time() + grace_s
+        for p in procs:
+            if p.p is None:
+                continue
+            try:
+                p.p.wait(max(0.05, deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.p.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+                try:
+                    p.p.wait(2)
+                except Exception:
+                    pass
+            p.last_exit = p.p.returncode
+
+    def state_reset(self) -> None:
+        """Stop everything that touches durable state, wipe it, upload the empty snapshot, start again."""
+        infra = [n for n, p in self.procs.items() if p.spec["kind"] == "infra"]
+        try:
+            self.stop_fast(infra)
+            res = self.statesync.reset() if self.statesync else {"ok": False}
+            print(f"[supervisor] state reset: {res}", flush=True)
+        finally:
+            for n in infra:
+                self.procs[n].start()
+            self._resetting = False
 
     def watch(self) -> None:
         while not self._stop.wait(1.0):
@@ -228,6 +271,21 @@ class Supervisor:
 
     def handle(self, method: str, path: str) -> tuple[int, dict[str, Any]]:
         parts = [x for x in path.split("?")[0].split("/") if x]
+        if parts and parts[0] == "state":
+            ss = self.statesync
+            if ss is None:
+                return 200 if method == "GET" else 409, {"enabled": False, "ok": False,
+                                                         "detail": "persistence is off (set SENTINEL_STATE_BUCKET)"}
+            if parts == ["state"] and method == "GET":
+                return 200, {**ss.status(), "resetting": self._resetting}
+            if parts == ["state", "snapshot"] and method == "POST":
+                return 200, ss.snapshot(force=True, reason="manual")
+            if parts == ["state", "reset"] and method == "POST":
+                if self._resetting:
+                    return 409, {"ok": False, "detail": "reset already running"}
+                self._resetting = True
+                threading.Thread(target=self.state_reset, daemon=True).start()
+                return 202, {"ok": True, "detail": "reset started: services restart in a few seconds"}
         if parts == ["procs"] and method == "GET":
             return 200, {n: p.status() for n, p in self.procs.items()}
         if len(parts) >= 2 and parts[0] == "procs":
@@ -289,20 +347,31 @@ class Supervisor:
         signal.signal(signal.SIGINT, _sig)
         srv = self.serve()
         self.start_all()
+        if self.statesync is not None:
+            self.statesync.start()
         names = ", ".join(f"{n}" for n in self.procs)
         print(f"[supervisor] running: {names}; control on :{SUP_PORT}; api on :{api_port()}", flush=True)
         try:
             self.watch()
         finally:
             print("[supervisor] shutting down", flush=True)
+            if self.statesync is not None:  # Cloud Run: SIGTERM then 10 s -> snapshot first, then stop fast
+                self.statesync.final(float(os.environ.get("SENTINEL_STATE_SIGTERM_BUDGET_S", "6")))
+                self.stop_fast(grace_s=2.0)
+            else:
+                self.stop_all()
             srv.shutdown()
-            self.stop_all()
 
 
 def main() -> None:
     for d in ("logs", "deploy", "run", "chaos", "db"):
         (VAR / d).mkdir(parents=True, exist_ok=True)
-    Supervisor().run()
+    from sentinel.statesync import StateSync
+
+    ss = StateSync.from_env()
+    if ss is not None:  # restore durable state BEFORE any process starts
+        ss.boot()
+    Supervisor(statesync=ss).run()
 
 
 if __name__ == "__main__":
