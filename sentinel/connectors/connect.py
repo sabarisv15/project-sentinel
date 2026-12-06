@@ -191,13 +191,19 @@ def github_scope() -> str:
     return "repo"
 
 
-def github_start(ret: str | None) -> tuple[str, str]:
+_HINT_EMAIL = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}$")
+_HINT_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9\-]{0,38})$")
+
+
+def github_start(ret: str | None, login_hint: str | None = None) -> tuple[str, str]:
     cl = github_client()
     if not cl:
         raise FlowError(setup_message("github"), 503)
     state = new_state("github", "github", safe_return(ret))
     q = {"client_id": cl[0], "redirect_uri": redirect_uri("github"), "scope": github_scope(), "state": state,
          "allow_signup": "false"}
+    if login_hint and _HINT_LOGIN.match(str(login_hint)):  # GitHub pre-fills the username ("login")
+        q["login"] = str(login_hint)
     return f"{GH_AUTHORIZE}?{urlencode(q)}", state
 
 
@@ -291,7 +297,7 @@ def github_token_connect(token: str, repos: list[str], ip: str) -> None:
 
 
 # ------------------------------------------------------------------------------------------- Google
-def google_start(connector: str, ret: str | None) -> tuple[str, str]:
+def google_start(connector: str, ret: str | None, login_hint: str | None = None) -> tuple[str, str]:
     cl = google_client()
     if not cl:
         raise FlowError(setup_message("google"), 503)
@@ -300,6 +306,8 @@ def google_start(connector: str, ret: str | None) -> tuple[str, str]:
     q = {"client_id": cl[0], "redirect_uri": redirect_uri("google"), "response_type": "code",
          "scope": " ".join(G_SCOPES), "access_type": "offline", "prompt": "consent", "include_granted_scopes": "true",
          "state": state}
+    if login_hint and _HINT_EMAIL.match(str(login_hint)):  # Google pre-selects / pre-fills that account
+        q["login_hint"] = str(login_hint)
     return f"{G_AUTHORIZE}?{urlencode(q)}", state
 
 

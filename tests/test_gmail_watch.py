@@ -40,7 +40,8 @@ def test_connector_ok_not_connected_never_shows_stale_account(monkeypatch, capsy
     monkeypatch.setattr(cli, "_req", lambda m, p, **k: {"connected": False, "account": ACCT})
     assert cli.main(["connector", "ok", "gmail"]) == 1
     out = json.loads(capsys.readouterr().out)
-    assert out["account"] is None and "Sign in with Google" in out["say"] and ACCT not in out["say"]
+    assert out["account"] is None and out["say"] == "Gmail is not connected yet." and ACCT not in out["say"]
+    assert out["next"].startswith("sentinelctl connector card gmail")
 
 
 def test_connector_ok_unreachable_is_exit_3_not_not_signed_in(monkeypatch, capsys):

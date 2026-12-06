@@ -88,12 +88,17 @@ Connection state comes from ONE command: `sentinelctl connector ok gmail` (or `g
 say anything about a connection, and again when the user says "already signed in". Exit 0 = connected, 1 = not
 connected, 3 = could not check. Say its `say` line; copy `account` exactly as printed (never retype an address).
 Sign-in notes in your tool list (OUTDATED, "not signed in") can be stale for these three: the command wins. If it
-says connected, never ask the user to sign in. If not, sign-in is done by the person on the ArcNave Connectors page
-(`/app/harness/#/connectors`, button "Sign in with Google" / "Sign in with GitHub"). Never use `connect_connector` or
-a credential form for GitHub, Gmail or Drive and never ask for passwords, tokens or app passwords.
+says connected, never ask the user to sign in. If not, or whenever the user asks you to connect (any account,
+"connector card"), run `sentinelctl connector card gmail --teammate "<your name>" [--account <the account the user
+named>] --task "<what to do once connected>"`: a "Sign in with Google" / "Sign in with GitHub" card appears in this
+chat and the person signs in on it. Reply with its `say` line. Never say you can't open a sign-in card and don't
+send the user to the Connectors page instead. After the sign-in Sentinel posts "<X> connected as <account>" and a
+note telling you to carry on: run `connector ok` again and finish the pending request. Never use `connect_connector`
+or a credential form for GitHub, Gmail or Drive and never ask for passwords, tokens or app passwords.
 
 Mail follow-up ("follow my new mail", "notify me on every new mail"):
-1. `sentinelctl connector ok gmail` (stop here with its `say` line if it is not connected).
+1. `sentinelctl connector ok gmail` (if it is not connected: `connector card gmail --task "follow new mail"`, reply
+   with its `say`, and continue from step 2 once Sentinel says it is connected).
 2. `sentinelctl gmail unread`: summarise in plain words, one short line per mail (who, what they want), at most 5.
 3. `sentinelctl gmail watch start --teammate "<your name>" --every N` (N = the minutes the user asked for, e.g.
    "every 1 minute" -> 1; default 5, minimum 1). This only PROPOSES the watch: a "Confirm & create" card appears in
@@ -109,6 +114,7 @@ Mail follow-up ("follow my new mail", "notify me on every new mail"):
 | `sentinelctl github issues [--repo o/r] [--state open]` / `github pulls` | issues / pull requests (only repos in the allowlist) |
 | `sentinelctl github file PATH [--repo o/r] [--ref main]` / `github ci [--ref main]` | read a file / CI status (`overall`) |
 | `sentinelctl connector ok gmail` | THE connection check: `connected`, `account` (verbatim), `say` |
+| `sentinelctl connector card gmail [--account a@b.com] [--task T]` | a Sign in card in your chat (a person signs in) |
 | `sentinelctl gmail unread` / `gmail search "QUERY"` / `gmail read ID` | unread mail / Gmail search / one message |
 | `sentinelctl gmail watch start --teammate NAME [--every 5]` / `watch status` / `watch stop` | new mail -> cards in your chat |
 | `sentinelctl drive search "TEXT"` / `drive read ID` | Drive files / one file's text |
