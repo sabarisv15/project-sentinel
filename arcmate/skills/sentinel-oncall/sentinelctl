@@ -307,8 +307,8 @@ def _connector_parsers(sub) -> None:
 
     sub.add_parser("connectors", help="connector status: Connected only when configured and healthy")
     c = sub.add_parser("connector", help="status of a proposed connector write")
-    c.add_argument("op", choices=["status", "list"])
-    c.add_argument("target", nargs="?", help="conn-7 or 7")
+    c.add_argument("op", choices=["status", "list", "ok"])
+    c.add_argument("target", nargs="?", help="conn-7 or 7; for ok: github | gmail | drive (exit 0 = connected)")
 
     gh = sub.add_parser("github", help="GitHub: issues, pulls, file, ci; create-issue/comment need approval")
     gs = gh.add_subparsers(dest="op", required=True)
@@ -340,6 +340,11 @@ def _connector_parsers(sub) -> None:
     x.add_argument("--limit", type=int, default=10)
     x = gms.add_parser("read")
     x.add_argument("id")
+    x = common(gms.add_parser("reply"), True, repo=False)
+    x.add_argument("id", help="message id to answer (the reply goes to its sender, in the same thread)")
+    x.add_argument("--cc", default="")
+    x.add_argument("--body", default="")
+    x.add_argument("--body-file")
     x = common(gms.add_parser("send"), True, repo=False)
     x.add_argument("--to", required=True, help="comma-separated")
     x.add_argument("--cc", default="")
@@ -387,6 +392,12 @@ def _connector_cmd(a) -> int:
         _out(_req("GET", "/connectors"))
         return 0
     if a.cmd == "connector":
+        if a.op == "ok":  # sign-in check for ArcMate's connector catalog: exit 0 only when connected and healthy
+            st = _req("GET", f"/connectors/{str(a.target or '').lower()}", timeout=2.5)
+            ok = isinstance(st, dict) and st.get("connected") is True
+            print(json.dumps({"connector": a.target, "connected": ok,
+                              "account": (st or {}).get("account") if isinstance(st, dict) else None}))
+            return 0 if ok else 1
         if a.op == "list" or not a.target:
             _out(_req("GET", "/connectors/actions"), 20)
         else:
@@ -420,6 +431,7 @@ def _connector_cmd(a) -> int:
               ("github", "comment"): ("comment", lambda: {"repo": a.repo, "number": a.number, "body": _text_arg(a)}),
               ("gmail", "send"): ("send", lambda: {"to": _csv(a.to), "cc": _csv(a.cc), "subject": a.subject,
                                                    "body": _text_arg(a)}),
+              ("gmail", "reply"): ("reply", lambda: {"message_id": a.id, "cc": _csv(a.cc), "body": _text_arg(a)}),
               ("drive", "upload"): ("upload_report", lambda: {"name": a.name, "content": _text_arg(a, "content"),
                                                               "folder_id": a.folder})}
     op, mk = writes[key]

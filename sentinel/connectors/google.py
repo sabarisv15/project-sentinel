@@ -119,7 +119,8 @@ class Gmail(_Google):
     prefix = "GMAIL"
     description = "Search and read email; send (to allowlisted recipients only) after your OK."
     reads = {"search": "search messages (Gmail query syntax)", "read": "read one message by id"}
-    writes = {"send": "send an email (a draft is created first; recipients must be in GMAIL_SEND_ALLOWLIST)"}
+    writes = {"send": "send an email (a draft is created first; recipients must be in GMAIL_SEND_ALLOWLIST)",
+              "reply": "reply in-thread to the sender of a message in this mailbox (a draft is created first)"}
 
     def __init__(self) -> None:
         super().__init__()
@@ -236,8 +237,66 @@ class Gmail(_Google):
         j = self._req("POST", f"{GMAIL}/drafts/send", "Gmail send draft", json={"id": draft_id})
         return {"ok": True, "detail": f"sent to {', '.join(actual)}", "message_id": j.get("id")}
 
+    # ---- reply: answer the sender of a message that is in this mailbox, in the same thread. The one recipient is the
+    # message's Reply-To / From (never chosen by the model). Allowed when that address is in the send allowlist or,
+    # unless GMAIL_REPLY_TO_SENDERS=0, because it wrote to this mailbox. Always a draft + an Approve card first.
+    def _reply_ok(self, addr: str) -> bool:
+        return self.allowed(addr) or (env("GMAIL_REPLY_TO_SENDERS") or "1") != "0" and bool(_EMAIL.match(addr))
+
+    def p_reply(self, message_id: str, body: str, cc: Any = None):
+        mid = str(message_id or "")
+        if not _ID.match(mid):
+            raise ConnectorError("message_id must be a Gmail message id", 422)
+        if env("GMAIL_QUERY_SCOPE") and mid not in self._seen:
+            raise NotAllowed("GMAIL_QUERY_SCOPE is set: only messages returned by a search can be answered")
+        if not str(body or "").strip() or len(body) > MAX_REPORT:
+            raise ConnectorError("body is required", 422)
+        j = self._req("GET", f"{GMAIL}/messages/{mid}", "Gmail message", params={
+            "format": "metadata", "metadataHeaders": ["From", "Reply-To", "Subject", "Message-ID", "References"]})
+        hd = {h["name"].lower(): h["value"] for h in (j.get("payload") or {}).get("headers") or []}
+        to = (_addrs([hd.get("reply-to", "")]) or _addrs([hd.get("from", "")]))[:1]
+        if not to:
+            raise ConnectorError("the message has no sender address to reply to", 422)
+        me = env("GOOGLE_ACCOUNT_EMAIL").lower()
+        if me and to[0] == me:
+            raise ConnectorError("that message is from this mailbox itself; nothing to reply to", 422)
+        if not self._reply_ok(to[0]):
+            raise NotAllowed(f"replying to {to[0]} is not allowed (GMAIL_SEND_ALLOWLIST / GMAIL_REPLY_TO_SENDERS)")
+        cc_l = _addrs(cc)
+        bad = [a for a in cc_l if not self.allowed(a)]
+        if bad:
+            raise NotAllowed(f"cc recipient(s) not in GMAIL_SEND_ALLOWLIST: {', '.join(bad)}")
+        subj = re.sub(r"[\r\n]+", " ", hd.get("subject") or "").strip()
+        subj = (subj if subj.lower().startswith("re:") else f"Re: {subj}".strip())[:250]
+        msg = EmailMessage()
+        msg["To"] = to[0]
+        if cc_l:
+            msg["Cc"] = ", ".join(cc_l)
+        msg["Subject"] = subj
+        if hd.get("message-id"):
+            msg["In-Reply-To"] = hd["message-id"]
+            msg["References"] = f"{hd.get('references', '')} {hd['message-id']}".strip()
+        msg.set_content(body)
+        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+        d = self._req("POST", f"{GMAIL}/drafts", "Gmail create draft",
+                      json={"message": {"raw": raw, "threadId": j.get("threadId")}})
+        p = {"draft_id": d.get("id"), "to": to, "cc": cc_l, "subject": subj, "reply_to": to[0]}
+        return p, {"summary": f"Reply to {to[0]}: {subj}", "to": to, "cc": cc_l, "subject": subj,
+                   "body": clip(body, 1500), "draft_id": d.get("id"), "in_reply_to": mid}
+
+    def x_reply(self, draft_id: str, to: list[str], reply_to: str, cc: list[str] | None = None, subject: str = ""):
+        d = self._req("GET", f"{GMAIL}/drafts/{draft_id}", "Gmail get draft", params={"format": "metadata"})
+        hd = {h["name"].lower(): h["value"] for h in ((d.get("message") or {}).get("payload") or {}).get("headers")
+              or []}
+        actual = _addrs([hd.get("to", "")]) + _addrs([hd.get("cc", "")]) + _addrs([hd.get("bcc", "")])
+        bad = [a for a in actual if not (self.allowed(a) or a == reply_to and self._reply_ok(a))]
+        if bad or not actual:
+            raise NotAllowed(f"the draft now has recipient(s) that are not allowed: {', '.join(bad) or 'none'}")
+        j = self._req("POST", f"{GMAIL}/drafts/send", "Gmail send draft", json={"id": draft_id})
+        return {"ok": True, "detail": f"replied to {', '.join(actual)}", "message_id": j.get("id")}
+
     def discard(self, op: str, params: dict[str, Any]) -> None:
-        if op == "send" and params.get("draft_id"):
+        if op in ("send", "reply") and params.get("draft_id"):
             try:
                 self._raw("DELETE", f"{GMAIL}/drafts/{params['draft_id']}", "Gmail delete draft")
             except Exception:

@@ -1200,7 +1200,12 @@ _PUBLIC_GET = [re.compile(p) for p in (
     r"^v1/workspace/(dashboard|approvals)$",
     r"^v1/sessions/(work-)?tm-[A-Za-z0-9_-]+(/messages|/agents|/status|/events)?$",  # work-tm-: "Open details"
     r"^v1/health$", r"^livez$",
+    r"^v1/connectors/forms/[A-Za-z0-9_-]{32,}$",
 )]
+# ArcMate's one-time credential forms (the unguessable id is the capability, as in ArcMate itself): the link shown in
+# chat is on the public URL, so an anonymous visitor must be able to open AND submit it. GitHub / Gmail / Drive never
+# use these forms (they sign in on the Connectors page), only third-party connectors do.
+_PUBLIC_POST = [re.compile(r"^v1/connectors/forms/[A-Za-z0-9_-]{32,}$")]
 _HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade",
         "proxy-authorization", "authorization", "cookie", "x-sentinel-token"}
 
@@ -1237,7 +1242,9 @@ def build_router():
         method = request.method.upper()
         admin = _is_admin(request)
         if not admin:
-            if method not in ("GET", "HEAD") or not any(p.match(path) for p in _PUBLIC_GET):
+            allowed = any(p.match(path) for p in _PUBLIC_GET) if method in ("GET", "HEAD") else \
+                method == "POST" and any(p.match(path) for p in _PUBLIC_POST)
+            if not allowed:
                 return JSONResponse({"error": "This action needs the admin token. Judges can do everything else.",
                                      "read_only": True}, status_code=403)
         q = [(k, v) for k, v in request.query_params.multi_items() if k != "token"]
