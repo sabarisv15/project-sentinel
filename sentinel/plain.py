@@ -3,7 +3,7 @@
 Every ArcMate-authored message mirrored into chat during incident work goes through :func:`rewrite` (cheap Qwen
 model, short prompt); the original text stays in the incident report and in the card's ``data.full`` ("Show more").
 When the model call fails or returns jargon, a deterministic template is used instead:
-"<Service> had a problem (<plain fault name>). I <plain action>. Fixed in <mm:ss>."
+"<Service> had a problem (<plain fault name>). I <plain action>. Fixed in <3 min 37 s>."
 """
 from __future__ import annotations
 
@@ -58,6 +58,18 @@ def svc_name(svc: str | None) -> str:
 
 def _cap(s: str) -> str:
     return s[:1].upper() + s[1:] if s else s
+
+
+def dur_words(seconds: float | None) -> str:
+    """Time to fix in words ("3 min 37 s", "49 s", "1 h 5 min") - "03:37" reads like a clock time."""
+    if seconds is None:
+        return "?"
+    s = max(0, int(round(float(seconds))))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60} s" if s % 60 else f"{s // 60} min"
+    return f"{s // 3600} h {s % 3600 // 60} min" if s % 3600 // 60 else f"{s // 3600} h"
 
 
 def mmss(seconds: float | None) -> str:
@@ -127,7 +139,7 @@ def template(db, iid: int) -> str:
     out = [f"{_cap(svc_name(f['service']))} had a problem ({f['fault_plain'] or 'something went wrong'})."]
     out.append(f["what_i_did"])
     if f["resolved"]:
-        out.append(f"Fixed in {mmss(f['duration_s'])} and healthy again.")
+        out.append(f"Fixed in {dur_words(f['duration_s'])} and healthy again.")
     else:
         out.append("I'm still working on it.")
     return " ".join(out)
@@ -214,8 +226,12 @@ def check(text: str, f: dict, final: bool = False) -> list[str]:
         for m, s_ in re.findall(r"\b(\d{1,3}):(\d{2})\b", t):
             if abs(int(m) * 60 + int(s_) - dur) > 5:
                 bad.append("wrong time to fix")
-        for n in re.findall(r"\b(\d{1,3})\s*(?:min|mins|minutes)\b", t):
-            if abs(int(n) * 60 - dur) > 90:
+        for h_, m_, s_ in re.findall(r"\b(?:(\d{1,2})\s*(?:h|hours?)\s*)?(?:(\d{1,3})\s*(?:min|mins|minutes?)\s*)?"
+                                     r"(?:(\d{1,2})\s*(?:s|sec|secs|seconds?)\b)?", t):
+            if not (h_ or m_ or s_):
+                continue
+            said = int(h_ or 0) * 3600 + int(m_ or 0) * 60 + int(s_ or 0)
+            if abs(said - dur) > (5 if s_ else 90):
                 bad.append("wrong time to fix")
     return bad
 
@@ -261,7 +277,7 @@ def context_line(db, iid: int | None, f: dict | None = None) -> str:
     else:
         parts.append("no fix has been applied yet")
     if f.get("resolved") and f.get("duration_s") is not None:
-        parts.append(f"fixed now, time to fix {mmss(f['duration_s'])} (mm:ss)")
+        parts.append(f"fixed now, time to fix {dur_words(f['duration_s'])} (write it exactly like that)")
     parts.append("never say you (the ArcMate) approved anything; do not name other services or actions")
     return "; ".join(parts)
 
@@ -517,6 +533,18 @@ def action_card(db, kind: str, text: str, evidence=None, inc: dict | None = None
     return None
 
 
+def closing_note(db, iid: int, owner_name: str) -> str:
+    """The short closing reply for every other ArcMate chat that took part ("Incident 1 is fixed by ...")."""
+    f = facts(db, iid)
+    if not f:
+        return f"Incident {iid} is fixed by {owner_name}."
+    did = f["what_i_did"]
+    did = (owner_name + did[1:]) if did.startswith("I ") else did
+    tail = f" Fixed in {dur_words(f['duration_s'])} and healthy again." if f.get("duration_s") is not None else ""
+    return (f"Incident {iid} is fixed by {owner_name}: {svc_name(f['service'])} had a problem "
+            f"({f['fault_plain'] or 'something went wrong'}). {did}{tail}")
+
+
 def final_reply(db, iid: int, draft: str = "") -> str:
     """The owner ArcMate's ONE closing chat reply: what broke, what was done, who approved (or auto), how long,
     healthy now - 2-4 plain sentences, fact-checked (template when the model's wording does not match the facts)."""
@@ -526,7 +554,7 @@ def final_reply(db, iid: int, draft: str = "") -> str:
         out = template(db, iid)  # the reply must say who approved, or that it ran on its own
     if f.get("approved_by") and f["approved_by"].lower() not in out.lower():
         out = template(db, iid)
-    if f.get("resolved") and f.get("duration_s") is not None and mmss(f["duration_s"]) not in out:
+    if f.get("resolved") and f.get("duration_s") is not None and dur_words(f["duration_s"]) not in out:
         out = template(db, iid)
     return out
 

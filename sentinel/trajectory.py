@@ -98,7 +98,7 @@ def build(db, iid: int, final_reply: str | None = None) -> str:
     out += ["| | |", "|---|---|",
             f"| Opened | {_utc(opened)} |",
             f"| Closed | {_utc(inc.get('closed_ts'))} |",
-            f"| Time to fix | {plain.mmss(f.get('duration_s')) if f.get('duration_s') is not None else 'still open'} |",
+            f"| Time to fix | {plain.dur_words(f.get('duration_s')) if f.get('duration_s') is not None else 'still open'} |",
             f"| Severity | {inc.get('severity') or '-'} |",
             f"| Services | {', '.join(inc.get('services') or []) or '-'} |",
             f"| What broke | {f.get('what_broke', '-')} |",

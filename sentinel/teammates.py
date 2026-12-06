@@ -571,7 +571,8 @@ class Fleet:
                               (incident_id, best["id"], "owner", time.time()))
                     on_it[best["id"]] = "owner"
                 self.db.add_timeline(incident_id, "fleet", "assigned",
-                                     f"assigned to {_dn(best['name'])} (root cause on {root})", {"teammate_id": best["id"]})
+                                     f"assigned to {_dn(best['name'])} (root cause on {root})",
+                                     {"teammate_id": best["id"], "from_teammate_id": cur, "root_cause_service": root})
                 self.activity_add(best["id"], "assigned", f"Took over INC-{incident_id}: root cause on {root}",
                                   "warn", incident_id)
                 self.set_status(best["id"], "investigating", incident_id)

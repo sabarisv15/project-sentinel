@@ -49,7 +49,7 @@ def test_gateway_restart_claim_for_an_orders_fix_is_rejected(env, monkeypatch):
     assert plain.check(bad, f, final=True)
     monkeypatch.setattr(plain, "_llm", lambda p, t, c: bad)
     out = plain.final_reply(db, iid, "resolved by restart orders")
-    assert "gateway" not in out and "restarted orders" in out and "Fixed in 02:05" in out
+    assert "gateway" not in out and "restarted orders" in out and "Fixed in 2 min 5 s" in out
     assert "no approval needed" in out
 
 
@@ -97,7 +97,9 @@ def test_wrong_duration_is_rejected(env):
     iid, _ = _incident(db, "orders: latency", "orders", "latency", "restart", "orders")
     f = plain.facts(db, iid)
     assert plain.check("I restarted orders. Fixed in 10 minutes.", f, final=True)
-    assert not plain.check("I restarted orders. Fixed in 02:05.", f, final=True)
+    assert not plain.check("I restarted orders. Fixed in 2 min 5 s.", f, final=True)
+    assert plain.check("I restarted orders. Fixed in 3 min 37 s.", f, final=True)
+    assert plain.dur_words(217) == "3 min 37 s" and plain.dur_words(49) == "49 s" and plain.dur_words(120) == "2 min"
 
 
 def test_template_passes_its_own_check_for_every_fault(env):
@@ -136,7 +138,7 @@ def test_final_reply_is_last_with_structured_data_and_trajectory(env, monkeypatc
     assert d["as_reply"] is True and d["report_url"] == f"/api/incidents/{iid}/report.md"
     assert "memory" in d["what_broke"].lower() and d["what_i_did"].startswith("I restarted payments")
     body = finals[-1]["body"]
-    assert "restarted payments" in body and "no approval needed" in body and "Fixed in 02:05" in body
+    assert "restarted payments" in body and "no approval needed" in body and "Fixed in 2 min 5 s" in body
     assert 2 <= body.count(".") <= 5 and "I approved" not in body
     (att,) = d["attachments"]
     assert att["name"] == f"incident-{iid}-trajectory.md" and att["mime"] == "text/markdown"
@@ -161,3 +163,61 @@ def test_trajectory_download_endpoint(tmp_path, monkeypatch):
         assert r.status_code == 200 and f"incident-{iid}-trajectory.md" in r.headers["content-disposition"]
         assert r.text.startswith(f"# Incident {iid} trajectory")
         assert c.get("/api/incidents/9999/trajectory.md").status_code == 404
+
+
+def test_owner_handoff_note_and_closing_in_every_chat(env, monkeypatch):
+    """INC opens as "orders: latency" (Edge & Orders Guardian), the cause is in payments (Payments On-call takes
+    over): the old owner hears about the handoff right away and every chat that took part gets a closing reply;
+    only the owner's carries the trajectory file, and nothing lands after it."""
+    db, fl, _ = env
+    monkeypatch.setattr(plain, "_llm", lambda p, t, c: None)
+    from sentinel import arcnave
+    t0 = time.time() - 600
+    iid = db.create_incident("orders: latency", "sev2", ["orders", "payments"], 50, ts=t0)
+    fl.route(iid, ["orders", "payments"], "orders: latency")
+    sent = []
+    m = arcnave.Mirror(db, post_fn=lambda a, e: sent.append((a, e)) or (201, {}))
+    names = {r["id"]: r["name"] for r in db.q("SELECT id, name FROM teammates")}
+    edge = next(k for k, v in names.items() if v == "Edge & Orders Guardian")
+    pay = next(k for k, v in names.items() if v == "Payments On-call")
+
+    def pump():
+        for e in db.timeline(iid):
+            for tid, ev in m.translate(e):
+                sent.append((tid, ev))
+    pump()
+    assert edge in {t for t, _ in sent}
+    db.update_incident(iid, title="payments: cpu spike",
+                       rca={"root_cause_service": "payments", "fault": "cpu_spike", "confidence": 0.9})
+    fl.on_rca(iid, {"root_cause_service": "payments", "fault": "cpu_spike"})
+    pump()
+    hand = [ev for t, ev in sent if t == edge and ev["title"] == "Handed over"]
+    assert hand and hand[0]["body"] == "Handed to Payments On-call: the real cause is in payments."
+    assert any(t == pay and "taken over from Edge & Orders Guardian" in ev["body"] for t, ev in sent)
+    aid = db.create_action(iid, "scale", "payments", {"reasons": ["low risk"]}, "approved", "low", ts=t0 + 60)
+    db.update_action(aid, approved_by="policy:autonomous", status="succeeded")
+    db.update_incident(iid, status="resolved", closed_ts=t0 + 217)
+    m._collect(iid, "spawn", "spawned helper /root/metrics", time.time())  # a late helper round
+    sent.clear()
+    for e in ({"incident_id": iid, "actor": "engine", "kind": "reporting", "text": "Incident resolved",
+               "ts": t0 + 217},
+              {"incident_id": iid, "actor": "verifier", "kind": "verification_failed", "ts": t0 + 218,
+               "text": "scale payments did not restore health"}):
+        for tid, ev in m.translate(e):
+            sent.append((tid, ev))
+    sent += m._order(m.flush(force=True))
+    by = {}
+    for t, ev in sent:
+        by.setdefault(t, []).append(ev)
+    assert set(by) >= {edge, pay}
+    own = by[pay][-1]
+    assert own["title"] == "Fixed" and own["attachments"][0]["name"] == f"incident-{iid}-trajectory.md"
+    assert "Fixed in 3 min 37 s" in own["body"] and "added capacity to payments" in own["body"]
+    close = by[edge][-1]
+    assert close["title"] == "Fixed" and close["as_reply"] and "attachments" not in close
+    assert close["body"].startswith(f"Incident {iid} is fixed by Payments On-call: payments had a problem (the CPU was maxed out).")
+    assert "Payments On-call added capacity to payments (safe, no approval needed)" in close["body"]
+    assert not any(ev["title"] in ("Still not healthy", "Looking into it", "Looking again")
+                   for _, ev in sent)  # nothing after closure
+    d = arcnave.to_event(close)["data"]
+    assert d["as_reply"] and d["approved_by"] is None and d["duration_s"] == 217 and "attachments" not in d

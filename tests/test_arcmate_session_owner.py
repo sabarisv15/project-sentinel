@@ -99,7 +99,7 @@ def test_mirror_retitle_and_interrupted_report(tmp_path, monkeypatch):
     pm = [e for e in evs if e["kind"] == "resolved"]
     assert len({e["dedupe_key"] for e in pm}) == 1 and len(pm) == 2 and pm[1].get("replace") is True
     assert pm[0]["data"]["incident_title"] == "payments: memory growth"
-    assert "rss_mb" not in pm[-1]["body"] and "confidence" not in pm[-1]["body"] and "Fixed in 02:05" in pm[-1]["body"]
+    assert "rss_mb" not in pm[-1]["body"] and "confidence" not in pm[-1]["body"] and "Fixed in 2 min 5 s" in pm[-1]["body"]
     assert "rss_mb=900" in pm[-1]["data"]["full"] and pm[-1]["ts"] == pm[0]["ts"]
     assert not any("Delivered to" in e["body"] for e in evs)
     assert "created_at" not in pm[0]["data"] and "ts" not in pm[0]["data"] and pm[0]["created_at"]
