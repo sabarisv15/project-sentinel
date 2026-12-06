@@ -1,10 +1,10 @@
 """Regression: a user-created ArcMate and its chat must survive snapshot -> fresh boot (restore + seed + sync).
 
-Live incident (rev 00042 -> 00043): "New Helper" vanished after a redeploy. arcmate.sqlite WAS in every snapshot, but
-the copy was stale: frozen at the harness's second start (05:04:46), while the process answering on ARCMATE_URL still
-served New Helper (created about 05:10) and its trajectory files were on disk. The file on disk was not the DB the live
-harness wrote. Fix: every snapshot also exports teammates, sessions and messages through the live harness API
-(var/arcmate_export.json), and restore merges that export into arcmate.sqlite before the harness starts.
+Live incident (rev 00042 -> 00043): "New Helper" disappeared. Not a storage bug: it was deleted in the ArcNave UI
+at 05:18:34Z (DELETE /v1/teammates/new-helper-9518 -> tombstone; its session messages removed), and every snapshot
+held what the harness had committed (WAL mode: the main file's mtime stays at harness start). These tests pin that
+down with the real binary (rows committed after boot are in the snapshot), keep the API-export belt-and-braces
+(var/arcmate_export.json merged before the harness starts; tombstones respected), and cover the offline rebuild.
 """
 from __future__ import annotations
 
@@ -306,3 +306,76 @@ def test_real_harness_stale_disk_db_is_rebuilt_from_live_export(tmp_path, monkey
         assert [(x["role"], x["text"]) for x in got] == [(x["role"], x["text"]) for x in chat]
     finally:
         hb.stop()
+
+
+@pytest.mark.skipif(_arc_bin() is None, reason="arc-harness binary not available (scripts/fetch_arc.sh)")
+def test_real_harness_row_committed_after_boot_is_in_the_snapshot(tmp_path):
+    """The WAL is never checkpointed at this size, so arcmate.sqlite's mtime stays at harness start (the 00042 red
+    herring); the backup API still sees every committed row."""
+    var = tmp_path / "var"
+    home = var / "arcmate"
+    h = Harness(_arc_bin(), home, tmp_path)
+    try:
+        db = home / "arcmate.sqlite"
+        m0 = db.stat().st_mtime_ns
+        time.sleep(1.1)
+        tid = requests.post(h.url + "/v1/teammates", json={"name": "Late Mate", "role": "qa"}, timeout=10).json()[
+            "teammate"]["id"]
+        data, _, man = ss.build_snapshot({"var": var})
+        assert db.stat().st_mtime_ns == m0 and (home / "arcmate.sqlite-wal").stat().st_size > 0
+    finally:
+        h.stop()
+    t = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    (tmp_path / "s.db").write_bytes(t.extractfile("var/arcmate/arcmate.sqlite").read())
+    c = sqlite3.connect(tmp_path / "s.db")
+    assert tid in {r[0] for r in c.execute("SELECT id FROM teammates")}
+    assert c.execute("SELECT count(*) FROM messages WHERE session=?", (f"tm-{tid}",)).fetchone()[0] >= 1
+    c.close()
+
+
+@pytest.mark.skipif(_arc_bin() is None, reason="arc-harness binary not available (scripts/fetch_arc.sh)")
+def test_rebuild_script_brings_back_a_ui_deleted_mate_offline(tmp_path):
+    """New Helper was deleted in the UI (tombstone + session messages removed). scripts/rebuild_arcmate.py rebuilds it
+    from arcnave_sync.json + its trajectory into an offline DB copy; a harness started on it serves it again."""
+    import importlib.util
+
+    var = tmp_path / "var"
+    home = var / "arcmate"
+    h = Harness(_arc_bin(), home, tmp_path / "1")
+    try:
+        r = requests.post(h.url + "/v1/teammates", json={"id": "new-helper-9518", "name": "New Helper", "role": "mail"},
+                          timeout=10).json()
+        assert r["teammate"]["id"] == "new-helper-9518"
+        assert requests.delete(h.url + "/v1/teammates/new-helper-9518", timeout=10).status_code == 200
+        assert "new-helper-9518" in requests.get(h.url + "/v1/teammates", timeout=5).json()["deleted"]
+    finally:
+        h.stop()
+    (var / "arcnave_sync.json").write_text(json.dumps({"6": {
+        "created": 1796533800.0, "state": "deleted", "imported": True, "arc_id": "new-helper-9518",
+        "written": {"name": "New Helper", "role": "mail", "scope": {"services": ["gateway"], "signals": []}}}}))
+    tr = home / "harness" / "trajectories"
+    tr.mkdir(parents=True, exist_ok=True)
+    (tr / "tm-new-helper-9518.jsonl").write_text("\n".join(json.dumps(x) for x in [
+        {"t": 0, "ts": 1796533810.0, "kind": "session_start", "user": "u"},
+        {"t": 1, "ts": 1796533811.0, "kind": "task", "text": "summarise my inbox"},
+        {"t": 2, "ts": 1796533812.0, "kind": "tool", "name": "mail.search"},
+        {"t": 9, "ts": 1796533869.0, "kind": "final", "text": "3 new mails, 1 needs a reply.", "stopped_by": "done"},
+    ]) + "\n{\"cut")
+    spec = importlib.util.spec_from_file_location("rebuild_arcmate", REPO / "scripts" / "rebuild_arcmate.py")
+    rb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rb)
+    out = tmp_path / "nh.json"
+    assert rb.main(["--var", str(var), "--id", "new-helper-9518", "--out", str(out),
+                    "--apply-db", str(home / "arcmate.sqlite")]) == 0
+    post = json.loads(out.read_text())["post_body"]
+    assert post["restore"] is True and post["name"] == "New Helper" and post["scope"] == "gateway"
+    h2 = Harness(_arc_bin(), home, tmp_path / "2")
+    try:
+        d = requests.get(h2.url + "/v1/teammates", timeout=5).json()
+        assert "new-helper-9518" not in d["deleted"]
+        assert {t["id"]: t["name"] for t in d["teammates"]}["new-helper-9518"] == "New Helper"
+        msgs = requests.get(h2.url + "/v1/sessions/tm-new-helper-9518/messages", timeout=5).json()
+        assert [(m["role"], m["text"]) for m in msgs] == [("user", "summarise my inbox"),
+                                                          ("assistant", "3 new mails, 1 needs a reply.")]
+    finally:
+        h2.stop()

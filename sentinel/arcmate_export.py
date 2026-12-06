@@ -1,10 +1,9 @@
 """Logical backup of the ArcMate teammates, taken through the live harness API.
 
-Why: in rev sentinel-00042 the snapshot's ``arcmate.sqlite`` (copied with the SQLite backup API) was
-stale. It stopped at the harness's second start (05:04:46), while the harness was still serving "New
-Helper" (created about 05:10) and its trajectory files were on disk. Whatever the exact mechanism (a
-second ``arcmate serve`` start, a process writing to an unlinked inode, a different home), the file on
-disk was not what the process answering on ARCMATE_URL served. A file-level copy alone can't see that.
+Why: belt-and-braces. A file-level copy of ``arcmate.sqlite`` (SQLite backup API) is only as good as the file at
+that path; if it ever differs from what the process answering on ARCMATE_URL serves (a replaced or unlinked file,
+a second home, a stuck transaction), the snapshot would silently lose ArcMates. (Rev 00042's "New Helper" turned
+out to be a user delete in the UI, not such a loss: its tombstone is in the snapshot.)
 
 So every snapshot also asks the process users actually talk to, ``GET /v1/teammates`` plus each
 teammate's session and messages, and writes ``<SENTINEL_VAR>/arcmate_export.json`` into the tarball.
@@ -127,14 +126,21 @@ def reconcile(var: Path, home: Path) -> dict[str, Any]:
     Runs before the harness starts, so nobody else holds the DB. Only adds; never changes or deletes."""
     path = var / EXPORT_NAME
     db = home / "arcmate.sqlite"
-    res: dict[str, Any] = {"teammates": [], "messages": 0}
     if not path.exists() or not db.exists():
-        return res
+        return {"teammates": [], "messages": 0}
     try:
         exp = json.loads(path.read_text())
     except Exception as e:
         _log(f"arcmate export unreadable ({e}); not reconciling")
-        return res
+        return {"teammates": [], "messages": 0}
+    return merge(exp, db)
+
+
+def merge(exp: dict[str, Any], db: Path, revive: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Add the export's teammates/sessions/messages that ``db`` lacks (only adds). Tombstoned ids are skipped unless
+    listed in ``revive`` (then their tombstone is removed, as POST /v1/teammates with restore: true does).
+    The harness must not be running on ``db``."""
+    res: dict[str, Any] = {"teammates": [], "messages": 0}
     c = sqlite3.connect(str(db), timeout=10)
     try:
         if not _cols(c, "teammates"):
@@ -142,6 +148,12 @@ def reconcile(var: Path, home: Path) -> dict[str, Any]:
         dead = {r[0] for r in c.execute("SELECT id FROM teammate_tombstones")} if _cols(c, "teammate_tombstones") \
             else set()
         dead |= set(exp.get("deleted") or [])
+        for tid in revive:
+            if _cols(c, "teammate_tombstones"):
+                c.execute("DELETE FROM teammate_tombstones WHERE id=?", (tid,))
+            dead.discard(tid)
+        if revive:
+            c.commit()
         have = {r[0] for r in c.execute("SELECT id FROM teammates")}
         mcols = _cols(c, "messages")
         has_fts = bool(c.execute("SELECT 1 FROM sqlite_master WHERE name='messages_fts'").fetchone())

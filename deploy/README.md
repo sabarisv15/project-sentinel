@@ -38,8 +38,9 @@ Cloud Run's disk is wiped on every deploy, so the supervisor (PID 1) snapshots t
   chat); other files over `SENTINEL_STATE_MAX_FILE_MB` (50) are skipped and listed in `GET /api/admin/state`.
 - Each snapshot also exports every ArcMate, its session and its messages through the live harness API
   (`var/arcmate_export.json`). On restore, before the harness starts, anything in that export that the restored
-  `arcmate.sqlite` lacks is added back (deleted ArcMates stay deleted). This covers a disk file that is staler
-  than the harness serving it (rev 00042: New Helper). A mismatch is logged as `[statesync] WARNING: the live
+  `arcmate.sqlite` lacks is added back (deleted ArcMates stay deleted). This guards against a disk file that is staler
+  than the harness serving it (belt-and-braces; rev 00042's New Helper was a UI delete, not this).
+  `scripts/rebuild_arcmate.py` rebuilds a deleted ArcMate offline from a snapshot (sync record + trajectory). A mismatch is logged as `[statesync] WARNING: the live
   harness serves teammates missing from ...`, with the `arcmate serve` pids and any deleted or replaced
   `arcmate.sqlite*` fds; `GET /api/admin/state` shows `arcmate_export`, `arcmate_reconcile` and `arcmate_procs`.
   Turn it off with `SENTINEL_STATE_ARCMATE_EXPORT=0`.
