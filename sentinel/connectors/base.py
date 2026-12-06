@@ -24,7 +24,11 @@ TIMEOUT_S = float(os.environ.get("SENTINEL_CONNECTOR_TIMEOUT_S", "15"))
 HEALTH_TTL_S = float(os.environ.get("SENTINEL_CONNECTOR_HEALTH_TTL_S", "120"))
 MAX_TEXT = 60_000  # characters returned by any single read
 
-SECRET_ENVS = ("GITHUB_TOKEN", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN", "DRIVE_CLIENT_SECRET",
+# credentials connected from the UI at runtime (see secretstore.py); they win over the deploy env
+RUNTIME: dict[str, str] = {}
+_RUNTIME_HOOKS: list = []  # called after RUNTIME changes (drop cached health / access tokens)
+
+SECRET_ENVS = ("GITHUB_OAUTH_CLIENT_SECRET", "GOOGLE_OAUTH_WEB_CLIENT_SECRET", "GITHUB_TOKEN", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN", "DRIVE_CLIENT_SECRET",
                "DRIVE_REFRESH_TOKEN", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GMAIL_CLIENT_ID",
                "DRIVE_CLIENT_ID", "GOOGLE_CLIENT_ID")
 _TOKEN_RE = re.compile(r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|ya29\.[A-Za-z0-9._\-]{20,}|"
@@ -53,9 +57,9 @@ class NotAllowed(ConnectorError):
 def redact(text: Any) -> str:
     s = str(text)
     for k in SECRET_ENVS:
-        v = os.environ.get(k)
-        if v and len(v) >= 6:
-            s = s.replace(v, "[redacted]")
+        for v in (os.environ.get(k), RUNTIME.get(k)):
+            if v and len(v) >= 6:
+                s = s.replace(v, "[redacted]")
     s = _TOKEN_RE.sub("[redacted]", s)
     return re.sub(r"(?i)(bearer\s+|access_token[\"':=\s]+|refresh_token[\"':=\s]+)[A-Za-z0-9._\-/]{8,}",
                   r"\1[redacted]", s)
@@ -64,10 +68,30 @@ def redact(text: Any) -> str:
 def env(*names: str) -> str:
     """First non-empty env value of `names` (stripped)."""
     for n in names:
-        v = (os.environ.get(n) or "").strip()
+        v = (RUNTIME.get(n) or os.environ.get(n) or "").strip()
         if v:
             return v
     return ""
+
+
+def source(name: str) -> str | None:
+    """Where a value comes from: 'runtime' (connected in the UI / Secret Manager), 'env' (deploy) or None."""
+    if (RUNTIME.get(name) or "").strip():
+        return "runtime"
+    return "env" if (os.environ.get(name) or "").strip() else None
+
+
+def set_runtime(values: dict[str, str]) -> None:
+    RUNTIME.update({k: v for k, v in values.items() if v})
+    for h in list(_RUNTIME_HOOKS):
+        h()
+
+
+def clear_runtime(names) -> None:
+    for n in names:
+        RUNTIME.pop(n, None)
+    for h in list(_RUNTIME_HOOKS):
+        h()
 
 
 def csv_env(*names: str) -> list[str]:

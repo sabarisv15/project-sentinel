@@ -1,6 +1,7 @@
 """Real connectors for ArcMates: GitHub, Gmail, Google Drive. See base.py (rules) and gate.py (approval gate)."""
 from __future__ import annotations
 
+from . import base
 from .base import Connector, ConnectorError, NotAllowed, NotConnected  # noqa: F401
 from .github import GitHub
 from .google import Drive, Gmail
@@ -23,9 +24,19 @@ def get(name: str) -> Connector:
 
 
 def statuses(force: bool = False) -> list[dict]:
-    return [c.status(force) for c in registry().values()]
+    return [status(c.name, force) for c in registry().values()]
+
+
+def status(name: str, force: bool = False) -> dict:
+    """Connector status plus the Connect fields the ArcNave page needs (connect.meta)."""
+    from . import connect
+    c = get(name)
+    return c.status(force) | connect.meta(c.name)
 
 
 def reset() -> None:
     """Tests: drop cached health/tokens."""
     REGISTRY.clear()
+
+
+base._RUNTIME_HOOKS.append(reset)  # new credentials -> fresh connectors (no stale health or access tokens)
