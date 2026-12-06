@@ -1,11 +1,14 @@
 """Gmail watch: "tell me about every new mail" as a real, checkable background job (no LLM loop).
 
-    ArcMate: `sentinelctl gmail watch start` -> POST /api/connectors/gmail/watch (agent gateway)
-        -> needs Gmail connected (else 409, nothing is created) -> baseline: the mail that is already there is
-           returned once (the first pass) and marked seen -> a row in mail_watches
+    ArcMate: `sentinelctl gmail watch start --every 1` -> POST /api/connectors/gmail/watch (agent gateway)
+        -> needs Gmail connected (else 409) -> a PROPOSAL + a "Confirm & create" card in the ArcMate's chat
+    person presses Confirm & create -> POST /api/connectors/gmail/watch/proposals/{id}/confirm (people only)
+        -> baseline: the mail already there is the first pass (summarised on the "Mail watch running" card) and is
+           marked seen -> a row in mail_watches.  "Not now" -> .../decline, nothing is created.
     loop() every TICK_S: each due watch runs its Gmail search; every message it has not seen yet becomes one
         "New mail" card in that ArcMate's ArcNave chat (cards only: no model call, no reply, no write to Gmail)
-    `sentinelctl gmail watch status|stop` -> the real state, so an ArcMate only says "I'm watching" when a row exists.
+    GET /api/connectors/gmail/watch?teammate=  -> cadence, last/next check, new since start, last N mails, pending
+        proposals: what the dashboard polls and what `sentinelctl gmail watch status` reports.
 
 Mail text is untrusted data: it is shown to the user on a card and never fed to a model from here.
 """
@@ -21,7 +24,7 @@ from typing import Any, Callable
 
 from .base import ConnectorError
 
-TICK_S = float(os.environ.get("SENTINEL_MAIL_WATCH_TICK_S", "30"))
+TICK_S = float(os.environ.get("SENTINEL_MAIL_WATCH_TICK_S", "15"))
 MIN_EVERY_S = float(os.environ.get("SENTINEL_MAIL_WATCH_MIN_S", "60"))
 DEFAULT_EVERY_S = 300.0
 MAX_ACTIVE = int(os.environ.get("SENTINEL_MAIL_WATCH_MAX", "10"))
@@ -33,7 +36,11 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS mail_watches(id INTEGER PRIMARY KEY AUTOINCREMENT, teammate TEXT, teammate_name TEXT,
   query TEXT, every_s REAL, status TEXT, created REAL, last_check REAL, last_new INTEGER, notified INTEGER,
   last_error TEXT, seen_json TEXT);
+CREATE TABLE IF NOT EXISTS mail_watch_proposals(id INTEGER PRIMARY KEY AUTOINCREMENT, teammate TEXT, teammate_name TEXT,
+  query TEXT, every_s REAL, status TEXT, created REAL, decided_by TEXT, decided_ts REAL, watch_id INTEGER);
 """
+RECENT_KEEP = 20
+PROPOSAL_TTL_S = 24 * 3600.0
 _lock = threading.RLock()
 _TID = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 
@@ -43,6 +50,9 @@ def _ensure(db) -> None:
         for stmt in SCHEMA.strip().split(";"):
             if stmt.strip():
                 db.x(stmt)
+        cols = {r["name"] for r in db.q("PRAGMA table_info(mail_watches)")}
+        if "recent_json" not in cols:  # watches made by the first release (#111) have no activity list yet
+            db.x("ALTER TABLE mail_watches ADD COLUMN recent_json TEXT")
         db._mailwatch_schema = True
 
 
@@ -67,7 +77,12 @@ def _public(r: dict) -> dict:
                                  "last_check", "last_new", "notified", "last_error")}
     out["watch_id"] = f"mail-watch-{r['id']}"
     out["every"] = _mins(r.get("every_s") or DEFAULT_EVERY_S)
+    out["every_min"] = round(float(r.get("every_s") or DEFAULT_EVERY_S) / 60, 2)
     out["running"] = r.get("status") == "active"
+    out["new_since_start"] = int(r.get("notified") or 0)
+    lc = r.get("last_check")
+    out["next_check"] = (float(lc) + float(r.get("every_s") or DEFAULT_EVERY_S)) if lc and out["running"] else None
+    out["recent"] = list(reversed(json.loads(r.get("recent_json") or "[]")))  # newest first
     return out
 
 
@@ -77,8 +92,11 @@ def _rows(db, where: str = "", args: tuple = ()) -> list[dict]:
                                   " ORDER BY id", args)]
 
 
-def say_status(ws: list[dict]) -> str:
+def say_status(ws: list[dict], pending: list[dict] | None = None) -> str:
     on = [w for w in ws if w.get("running")]
+    if not on and pending:
+        return (f"Nothing is running yet: the card to check every {pending[-1]['every']} is waiting for "
+                "Confirm & create.")
     if not on:
         return "No mail watch is running for you right now."
     w = on[0]
@@ -95,7 +113,7 @@ def start(db, teammate: str, teammate_name: str = "", query: str = "", every_s: 
     if not _TID.match(tid):
         raise ConnectorError("teammate must be the ArcMate's id (sentinelctl fills it in from the chat)", 422)
     q = re.sub(r"\s+", " ", str(query or DEFAULT_QUERY)).strip()[:200] or DEFAULT_QUERY
-    every = max(MIN_EVERY_S, min(float(every_s or DEFAULT_EVERY_S), 24 * 3600.0))
+    every = max(MIN_EVERY_S, min(float(every_s or DEFAULT_EVERY_S), 24 * 3600.0))  # seconds
     st = (connected_fn or _gmail_status)()
     if not st.get("connected"):
         raise ConnectorError("Gmail is not connected, so no watch was started. A person has to press Sign in with "
@@ -126,9 +144,132 @@ def start(db, teammate: str, teammate_name: str = "", query: str = "", every_s: 
                    "each new mail in this chat."}
 
 
-def status(db, teammate: str | None = None) -> dict:
+def status(db, teammate: str | None = None, items: int = RECENT_KEEP) -> dict:
+    """What the dashboard polls and the ArcMate reports: cadence, last/next check, new mail since start, last N."""
     ws = [_public(r) for r in (_rows(db, "teammate=?", (teammate,)) if teammate else _rows(db))]
-    return {"watches": ws, "running": any(w["running"] for w in ws), "say": say_status(ws)}
+    for w in ws:
+        w["recent"] = w["recent"][:max(0, int(items))]
+    pend = [_pub_prop(p) for p in _props(db, "status='pending'" + (" AND teammate=?" if teammate else ""),
+                                          (teammate,) if teammate else ())]
+    return {"watches": ws, "running": any(w["running"] for w in ws), "pending": pend, "say": say_status(ws, pend)}
+
+
+# ---- proposals: the ArcMate proposes, the person presses "Confirm & create" on the card, only then a watch exists
+def _props(db, where: str = "", args: tuple = ()) -> list[dict]:
+    _ensure(db)
+    return [dict(r) for r in db.q("SELECT * FROM mail_watch_proposals" + (f" WHERE {where}" if where else "") +
+                                  " ORDER BY id", args)]
+
+
+def _pub_prop(p: dict) -> dict:
+    return {"id": p["id"], "proposal_id": f"mail-watch-proposal-{p['id']}", "teammate": p["teammate"],
+            "query": p["query"], "every_min": round(float(p["every_s"]) / 60, 2), "every": _mins(p["every_s"]),
+            "status": p["status"], "created": p["created"], "decided_by": p.get("decided_by"),
+            "watch_id": f"mail-watch-{p['watch_id']}" if p.get("watch_id") else None,
+            "confirm_url": f"/api/connectors/gmail/watch/proposals/{p['id']}/confirm",
+            "decline_url": f"/api/connectors/gmail/watch/proposals/{p['id']}/decline"}
+
+
+def cadence(every_min: Any) -> tuple[float, str]:
+    """User's cadence in minutes -> seconds, clamped to [MIN_EVERY_S, 1 day]; a note when it was raised."""
+    try:
+        want = float(every_min) * 60 if every_min not in (None, "") else DEFAULT_EVERY_S
+    except (TypeError, ValueError):
+        raise ConnectorError("every must be a number of minutes", 422)
+    got = max(MIN_EVERY_S, min(want, 24 * 3600.0))
+    note = f"The fastest I can check is every {_mins(MIN_EVERY_S)}, so I set that." if want < MIN_EVERY_S else ""
+    return got, note
+
+
+def proposal_card(p: dict, account: str = "") -> dict:
+    pp = _pub_prop(p)
+    q = p["query"] if p["query"] != DEFAULT_QUERY else "new mail in your inbox"
+    return {"kind": "approval", "title": f"Confirm: check Gmail every {pp['every']}"[:200],
+            "body": f"I'll check {q}" + (f" on {account}" if account else "") + f" every {pp['every']} and post each "
+                    "new mail in this chat. Nothing runs until you press Confirm & create.",
+            "severity": "info", "source": "sentinel",
+            "data": {"step": "schedule_proposal", "connector": "gmail", "proposal_id": pp["proposal_id"],
+                     "schedule": {"kind": "watch", "what": "gmail", "query": p["query"], "every_min": pp["every_min"],
+                                  "label": f"Every {pp['every']}"}},
+            "dedupe_key": f"mail-watch-proposal-{p['id']}",
+            "approval": {"action_id": pp["proposal_id"], "approve_url": pp["confirm_url"],
+                         "decline_url": pp["decline_url"], "approve_label": "Confirm & create",
+                         "decline_label": "Not now"}}
+
+
+def propose(db, teammate: str, teammate_name: str = "", query: str = "", every_min: Any = None,
+            connected_fn: Callable[[], dict] | None = None, post_fn: Callable[[str, dict], Any] | None = None,
+            now: float | None = None) -> dict:
+    tid = str(teammate or "").strip()
+    if not _TID.match(tid):
+        raise ConnectorError("teammate must be the ArcMate's id (sentinelctl fills it in from the chat)", 422)
+    q = re.sub(r"\s+", " ", str(query or DEFAULT_QUERY)).strip()[:200] or DEFAULT_QUERY
+    every, note = cadence(every_min)
+    st = (connected_fn or _gmail_status)()
+    if not st.get("connected"):
+        raise ConnectorError("Gmail is not connected, so nothing was proposed. A person has to press Sign in with "
+                             "Google on the Connectors page first.", 409)
+    now = time.time() if now is None else now
+    with _lock:
+        _ensure(db)
+        for old in _props(db, "teammate=? AND status='pending'", (tid,)):  # one open proposal per mate
+            db.x("UPDATE mail_watch_proposals SET status='replaced', decided_ts=? WHERE id=?", (now, old["id"]))
+        db.x("INSERT INTO mail_watch_proposals(teammate, teammate_name, query, every_s, status, created) "
+             "VALUES(?,?,?,?,'pending',?)", (tid, teammate_name[:80], q, every, now))
+        p = _props(db, "teammate=? AND status='pending'", (tid,))[-1]
+    posted = True
+    try:
+        (post_fn or _post)(tid, proposal_card(p, st.get("account") or ""))
+    except Exception:
+        posted = False
+    pp = _pub_prop(p)
+    return {"proposal": pp, "card_posted": posted, "account": st.get("account"), "note": note or None,
+            "say": ((note + " ") if note else "") + f"I've put a card in this chat: press Confirm & create and I'll "
+                   f"check your inbox every {pp['every']}. Nothing is running until you do."}
+
+
+def decide(db, pid: int, confirm: bool, by: str = "operator", search_fn=None, connected_fn=None, post_fn=None,
+           now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    with _lock:
+        ps = _props(db, "id=?", (int(pid),))
+        if not ps:
+            raise ConnectorError("no such mail watch proposal", 404)
+        p = ps[0]
+        if p["status"] != "pending":
+            raise ConnectorError(f"this proposal is already {p['status']}", 409)
+        if now - float(p["created"] or 0) > PROPOSAL_TTL_S:
+            db.x("UPDATE mail_watch_proposals SET status='expired', decided_ts=? WHERE id=?", (now, p["id"]))
+            raise ConnectorError("this proposal expired; ask the ArcMate again", 410)
+        if not confirm:
+            db.x("UPDATE mail_watch_proposals SET status='declined', decided_by=?, decided_ts=? WHERE id=?",
+                 (str(by)[:80], now, p["id"]))
+            out = {"proposal": _pub_prop(_props(db, "id=?", (p["id"],))[0]), "say": "OK, no mail watch was created."}
+            ev = {"kind": "info", "title": "Mail watch not created", "severity": "info", "source": "sentinel",
+                  "body": "You chose Not now, so I am not watching the inbox.",
+                  "data": {"step": "schedule_declined", "connector": "gmail", "proposal_id": f"mail-watch-proposal-{p['id']}"},
+                  "dedupe_key": f"mail-watch-proposal-{p['id']}-declined"}
+        else:
+            r = start(db, p["teammate"], p.get("teammate_name") or "", p["query"], p["every_s"], search_fn=search_fn,
+                      connected_fn=connected_fn, now=now)
+            db.x("UPDATE mail_watch_proposals SET status='confirmed', decided_by=?, decided_ts=?, watch_id=? WHERE id=?",
+                 (str(by)[:80], now, r["watch"]["id"], p["id"]))
+            fp = r["first_pass"]
+            lines = [f"- {m['from']}: {m['subject']}" for m in fp["messages"][:5]]
+            body = (f"Watching {r['account'] or 'your Gmail'}: I check every {r['watch']['every']} and post each new "
+                    "mail here. " + (f"{fp['count']} unread right now:\n" + "\n".join(lines) if fp["count"]
+                                     else "No unread mail right now."))
+            out = dict(r, proposal=_pub_prop(_props(db, "id=?", (p["id"],))[0]))
+            ev = {"kind": "resolved", "title": f"Mail watch running: every {r['watch']['every']}"[:200],
+                  "severity": "ok", "source": "sentinel", "body": body[:900],
+                  "data": {"step": "schedule_created", "connector": "gmail", "watch_id": r["watch"]["watch_id"],
+                           "proposal_id": f"mail-watch-proposal-{p['id']}", "every_min": r["watch"]["every_min"]},
+                  "dedupe_key": f"mail-watch-proposal-{p['id']}-confirmed"}
+    try:
+        (post_fn or _post)(p["teammate"], ev)
+    except Exception:
+        pass
+    return out
 
 
 def stop(db, teammate: str | None = None, wid: int | None = None) -> dict:
@@ -199,9 +340,11 @@ def tick(db, post_fn: Callable[[str, dict], Any], search_fn: Callable[[str, int]
             except Exception:
                 pass
         seen = (seen + [m["id"] for m in new])[-SEEN_KEEP:]
+        recent = (json.loads(r.get("recent_json") or "[]") + [dict(brief(m), seen_ts=now) for m in new])[-RECENT_KEEP:]
         with _lock:
-            db.x("UPDATE mail_watches SET last_check=?, last_error=NULL, last_new=?, notified=?, seen_json=? "
-                 "WHERE id=?", (now, len(new), int(r.get("notified") or 0) + len(new), json.dumps(seen), r["id"]))
+            db.x("UPDATE mail_watches SET last_check=?, last_error=NULL, last_new=?, notified=?, seen_json=?, "
+                 "recent_json=? WHERE id=?", (now, len(new), int(r.get("notified") or 0) + len(new), json.dumps(seen),
+                                             json.dumps(recent), r["id"]))
     return posted
 
 

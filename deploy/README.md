@@ -86,7 +86,7 @@ ArcMates can use three real connectors through `sentinelctl` (see `arcmate/skill
 | Connector | Reads (run at once) | Writes (ALWAYS an Approve/Decline card first) |
 |---|---|---|
 | GitHub | issues, pull requests, a file, CI status | create an issue, comment on an issue/PR |
-| Gmail | search, read a message, unread mail; a mail watch (`sentinelctl gmail watch start`: every 5 min, each new mail becomes a card in that ArcMate's chat, no model call; `SENTINEL_MAIL_WATCH=0` turns it off) | send an email: a draft is created first, every recipient must be in `GMAIL_SEND_ALLOWLIST`; reply in-thread to the sender of a mailbox message (draft first) |
+| Gmail | search, read a message, unread mail; a mail watch (`sentinelctl gmail watch start --every N` posts a Confirm & create card; once a person confirms, Sentinel checks every N min (min 1, default 5) and each new mail becomes a card in that ArcMate's chat, no model call; `GET /api/connectors/gmail/watch?teammate=` is the dashboard poll: cadence, last/next check, new since start, last N mails, pending proposals; `SENTINEL_MAIL_WATCH=0` turns it off) | send an email: a draft is created first, every recipient must be in `GMAIL_SEND_ALLOWLIST`; reply in-thread to the sender of a mailbox message (draft first) |
 | Google Drive | search, read a file | upload a Markdown report |
 
 `sentinelctl connector ok gmail|github|drive` is the one connection check (exit 0 connected, 1 not, 3 could not

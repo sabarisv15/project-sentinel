@@ -95,11 +95,13 @@ a credential form for GitHub, Gmail or Drive and never ask for passwords, tokens
 Mail follow-up ("follow my new mail", "notify me on every new mail"):
 1. `sentinelctl connector ok gmail` (stop here with its `say` line if it is not connected).
 2. `sentinelctl gmail unread`: summarise in plain words, one short line per mail (who, what they want), at most 5.
-3. `sentinelctl gmail watch start --teammate "<your name>"`: the real background check (every 5 minutes; each new
-   mail becomes a card in this chat; no model run per mail). Only after it returns a `watch` may you say you are
-   watching; use its `say` line. `gmail watch status` / `gmail watch stop` show / end it. Do not use the schedule
-   tool for mail.
-4. One reply: "Gmail is connected as <account>. <summary>. <watch say>". Answers go through `gmail reply ID --body ...`
+3. `sentinelctl gmail watch start --teammate "<your name>" --every N` (N = the minutes the user asked for, e.g.
+   "every 1 minute" -> 1; default 5, minimum 1). This only PROPOSES the watch: a "Confirm & create" card appears in
+   the chat and nothing runs until the person presses it. Then Sentinel posts "Mail watch running" with the unread
+   summary and, from then on, one card per new mail (no model run per mail). Use the command's `say` line; never say
+   "Done" or "I now check" before `gmail watch status` shows it `running`. `gmail watch stop` ends it. Do not use the
+   schedule tool for mail.
+4. One reply: "Gmail is connected as <account>. <summary>. <watch start say>". Answers go through `gmail reply ID --body ...`
    (each one is an approval card).
 
 | Command | What |
