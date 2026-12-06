@@ -8,5 +8,6 @@ WORKDIR /app
 COPY . .
 RUN if [ -x vendor/arc/arc-rc1 ]; then rm -rf /opt/arc && mv vendor/arc /opt/arc; fi \
     && rm -rf vendor tests/__pycache__ \
+    && install -m 0755 arcmate/skills/sentinel-oncall/sentinelctl /usr/local/bin/sentinelctl \
     && chown -R sentinel /app /opt/arc
 USER sentinel

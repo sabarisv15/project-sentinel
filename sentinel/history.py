@@ -24,7 +24,7 @@ FAULT_TEXT = {
 ACTION_TEXT = {
     "restart": "restarted {svc}", "scale": "scaled {svc} out", "rollback": "rolled back the {svc} deploy",
     "isolate": "isolated {svc}", "unisolate": "brought {svc} back", "clear_cache": "cleared the {svc} cache",
-    "set_config": "changed a {svc} setting", "toggle_feature_flag": "turned off a {svc} feature flag",
+    "set_config": "changed a setting in {svc}", "toggle_feature_flag": "turned off a feature flag in {svc}",
     "resize_pool": "resized the {svc} connection pool", "shed_load": "shed load on {svc}",
     "circuit_break": "opened a circuit breaker on {svc}", "drain": "drained {svc}", "clear_queue": "cleared the "
     "{svc} queue", "traffic_shift": "shifted {svc} traffic off the canary", "remediation_plan": "ran a fix plan on {svc}",

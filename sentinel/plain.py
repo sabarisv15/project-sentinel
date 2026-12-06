@@ -28,7 +28,7 @@ FAULT_PLAIN = {
 ACTION_PLAIN = {
     "restart": "restarted {svc}", "scale": "added capacity to {svc}", "rollback": "rolled back the bad release of {svc}",
     "isolate": "took {svc} out of service", "unisolate": "brought {svc} back", "clear_cache": "cleared {svc}'s cache",
-    "set_config": "adjusted {svc}'s settings", "toggle_feature_flag": "switched off a {svc} feature",
+    "set_config": "adjusted {svc}'s settings", "toggle_feature_flag": "switched off a feature in {svc}",
     "resize_pool": "gave {svc} more connections", "shed_load": "eased the load on {svc}",
     "circuit_break": "paused {svc}'s calls to the failing service", "drain": "moved traffic off {svc}",
     "clear_queue": "cleared {svc}'s backlog", "traffic_shift": "moved {svc}'s traffic back to the stable version",
