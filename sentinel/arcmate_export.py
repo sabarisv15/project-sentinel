@@ -50,8 +50,8 @@ def fetch(base: str | None = None, timeout: float = 3.0) -> dict[str, Any] | Non
         lst = _get(f"{base}/v1/teammates", timeout)
     except Exception:
         return None
-    out: dict[str, Any] = {"ts": time.time(), "url": base, "deleted": list(lst.get("deleted") or []),
-                           "teammates": []}
+    # no timestamp in here: the export is part of the snapshot's content hash ("unchanged" must stay unchanged)
+    out: dict[str, Any] = {"url": base, "deleted": list(lst.get("deleted") or []), "teammates": []}
     for s in lst.get("teammates") or []:
         tid = str(s.get("id") or "")
         if not tid:
@@ -110,8 +110,14 @@ def write_export(var: Path, home: Path, base: str | None = None) -> dict[str, An
             _log(f"WARNING: the live harness serves teammates missing from {home / 'arcmate.sqlite'}: "
                  f"{missing}; the export keeps them ({diagnose(home)})")
     path = var / EXPORT_NAME
+    body = json.dumps(exp, separators=(",", ":"), sort_keys=True)
+    try:
+        if path.read_text() == body:
+            return info  # same content: leave the file (and the snapshot hash) alone
+    except OSError:
+        pass
     tmp = path.with_name(path.name + ".part")
-    tmp.write_text(json.dumps(exp, separators=(",", ":")))
+    tmp.write_text(body)
     os.replace(tmp, path)
     return info
 
