@@ -587,6 +587,10 @@ class Mirror:
         self.final: dict[int, dict] = {}  # incident -> the one final card (owner, plain body, original time)
         self.last_ts: dict[int, float] = {}  # incident -> newest event time posted (the final goes after it)
         self.seq: dict[int, int] = {}  # incident -> events posted so far (data.seq, for the UI's ordering)
+        self.chats: dict[int, set] = {}  # incident -> chats (teammate ids) that got any of its events
+        self.owners: dict[int, Any] = {}  # incident -> the owner its last event went to (handoff notes)
+        self.last_key: dict[int, str] = {}  # incident -> dedupe key of its latest posted event
+        self.inv_key: dict[int, str] = {}  # incident -> its current "Looking into it" card key
         self.notes: dict[int, list[str]] = {}  # incident -> the ArcMate's own wrap-up texts (merged into Show more)
         self.q: queue.Queue = queue.Queue(maxsize=2000)
         self.seen: set = set()
@@ -644,7 +648,7 @@ class Mirror:
                     self.stats["failed"] += 1
                     self.stats["last_error"] = str(e)[:300]
             try:
-                for tid, ev in self.flush():
+                for tid, ev in self._order(self.flush()):
                     self._send(tid, ev)
             except Exception as e:
                 self.stats["failed"] += 1
@@ -697,14 +701,19 @@ class Mirror:
 
     # -- translation
     def translate(self, e: dict) -> list[tuple[int, dict]]:
-        """Sentinel timeline step -> chat events, in incident order: every event gets data.seq, and the owner's
-        final reply ("Fixed") is always the incident's LAST event - anything that arrives after it (a late helper
-        reply) is dated just before it and the final is re-posted (replace) so it moves back to the end."""
-        out = self._translate(e)
+        """Sentinel timeline step -> chat events, in incident order (see _order)."""
+        return self._order(self._translate(e))
+
+    LATE_OK = {"consult_reply"}  # after closure only a helper's reply is still shown (dated before the closing)
+
+    def _order(self, out: list[tuple[int, dict]]) -> list[tuple[int, dict]]:
+        """Every event gets data.seq, and in every chat that took part the closing reply ("Fixed") is the incident's
+        LAST event: a late helper reply is dated just before it and the closing is re-posted (replace) so it moves
+        back to the end; any other step arriving after closure ("Looking into it", "Still not healthy") is dropped."""
         if not out:
             return out
         res: list[tuple[int, dict]] = []
-        late = False
+        repost: dict[tuple[int, Any], tuple[Any, dict]] = {}
         for tid, ev in out:
             iid = ev.get("incident_id")
             if iid is None:
@@ -712,32 +721,35 @@ class Mirror:
                 continue
             iid = int(iid)
             fin = self.final.get(iid)
-            is_final = ev.get("dedupe_key") == f"INC-{iid}-final"
+            key = str(ev.get("dedupe_key") or "")
+            is_final = key == f"INC-{iid}-final" or key.startswith(f"INC-{iid}-final-")
             last = self.last_ts.get(iid, 0.0)
+            evs = fin.setdefault("evs", {}) if fin is not None else {}
             if is_final:
-                if not ev.get("replace"):
-                    ev["ts"] = max(float(ev.get("ts") or 0), last + 0.001)
-                    if fin is not None:
+                if not ev.get("replace") or tid not in evs:
+                    ev["ts"] = max(float(ev.get("ts") or 0), last + 0.001, float(fin["ts"]) if fin else 0)
+                    if fin is not None and key == f"INC-{iid}-final":
                         fin["ts"] = ev["ts"]
-                elif fin is not None:
-                    ev["ts"] = fin["ts"]
+                else:
+                    ev["ts"] = evs[tid][1]["ts"]
                 if fin is not None:
-                    fin["ev"] = (tid, dict(ev))
-            elif fin is not None and "ev" in fin:
-                ev["ts"] = round(fin["ts"] - 0.001, 3)  # before the final reply, never after it
-                late = True
+                    evs[tid] = (tid, dict(ev))
+            elif evs:
+                if ev.get("kind") not in self.LATE_OK or tid not in evs:
+                    continue  # after closure: never a progress step after "Fixed"
+                ev["ts"] = round(evs[tid][1]["ts"] - 0.001, 3)  # before the closing reply, never after it
+                repost[(iid, tid)] = evs[tid]
             self.last_ts[iid] = max(last, float(ev.get("ts") or 0))
+            self.last_key[iid] = key
             self.seq[iid] = self.seq.get(iid, 0) + 1
             ev["seq"] = self.seq[iid]
+            self.chats.setdefault(iid, set()).add(tid)
             res.append((tid, ev))
-        if late:
-            iids = {int(ev["incident_id"]) for _, ev in res if ev.get("incident_id") is not None}
-            for iid in iids:
-                fin = self.final.get(iid) or {}
-                if "ev" in fin and not any(ev.get("dedupe_key") == f"INC-{iid}-final" for _, ev in res):
-                    tid, ev = fin["ev"]
-                    self.seq[iid] = self.seq.get(iid, 0) + 1
-                    res.append((tid, ev | {"replace": True, "seq": self.seq[iid]}))
+        for (iid, tid), (_, ev) in repost.items():
+            if any(t == tid and e.get("dedupe_key") == ev.get("dedupe_key") for t, e in res):
+                continue
+            self.seq[iid] = self.seq.get(iid, 0) + 1
+            res.append((tid, ev | {"replace": True, "seq": self.seq[iid]}))
         return res
 
     def _translate(self, e: dict) -> list[tuple[int, dict]]:
@@ -795,6 +807,11 @@ class Mirror:
             return out
         if owner is None:
             owner = UNOWNED  # no available ArcMate: the card goes to the Overview, marked unowned
+        if kind != "assigned":
+            self.owners[int(iid)] = owner
+        else:
+            ev0 = e.get("evidence") if isinstance(e.get("evidence"), dict) else {}
+            self.owners.setdefault(int(iid), ev0.get("from_teammate_id", owner))
         if kind == "rca":
             # the RCA is re-posted as it is refined; only post when it changes
             sig = text[:300]
@@ -839,17 +856,42 @@ class Mirror:
             out.append((owner, base | pm | self._final_data(int(iid), owner, body) | {
                 "kind": "incident_step", "step": "resolved", "title": "Fixed", "body": body, "full": full,
                 "dedupe_key": f"INC-{iid}-final", "replace": replace}))
+            if not replace:  # every other ArcMate chat that took part gets a short closing reply (no file)
+                note = plain.closing_note(self.db, int(iid), self._name(owner) or "the owner")
+                fd = {k: v for k, v in self._final_data(int(iid), None, note).items() if k != "attachments"}
+                for tid in self._participants(int(iid)):
+                    if tid == owner:
+                        continue
+                    out.append((tid, base | pm | fd | {
+                        "kind": "incident_step", "step": "resolved", "title": "Fixed", "body": note, "full": full,
+                        "owner": self._name(owner), "dedupe_key": f"INC-{iid}-final-{tid}"}))
         else:
             body, full = text, None
-            if kind in ("detected", "assigned"):  # one card each per incident (re-routes / replays post twice)
-                if (int(iid), kind) in self.once:
+            ev_ = e.get("evidence") if isinstance(e.get("evidence"), dict) else {}
+            new_owner = ev_.get("teammate_id", owner) if kind == "assigned" else owner
+            once = (int(iid), kind) if kind == "detected" else (int(iid), kind, new_owner)
+            if kind in ("detected", "assigned"):  # one card each per incident and owner (replays post twice)
+                if once in self.once:
                     return out
-                self.once.add((int(iid), kind))
+                self.once.add(once)
             if kind == "detected":
                 body = f"{plain.incident_line(inc)}. I'm on it."
                 full = f"{text}\n\nSeverity {inc.get('severity', '?')}, services {', '.join(inc.get('services') or [])}."
             elif kind == "assigned":
+                prev = ev_.get("from_teammate_id")
+                prev = prev if prev is not None else self.owners.get(int(iid))
+                owner = new_owner if new_owner is not None else owner
                 body, full = "I'm the owner of this incident.", text
+                if prev is not None and prev != owner and prev != UNOWNED:
+                    new_name = self._name(owner) or "another ArcMate"
+                    m = re.search(r"root cause on ([\w-]+)", text)
+                    why = (f"the real cause is in {plain.svc_name(m.group(1))}" if m else
+                           re.sub(r"^.*\((.+)\)\s*$", r"\1", text) if "(" in text else "it fits them better")
+                    out.append((prev, base | {"kind": "incident_step", "step": "assigned", "title": "Handed over",
+                                              "body": f"Handed to {new_name}: {why}.", "full": text,
+                                              "handoff_to": self._name(owner)}))
+                    body = f"I'm the owner of this incident now (taken over from {self._name(prev) or 'another ArcMate'})."
+                self.owners[int(iid)] = owner
             elif kind in ("action_proposed", "action_executed", "action_failed"):
                 # built from the structured action record only: the model never words a fix or an approval
                 card = plain.action_card(self.db, kind, text, e.get("evidence"), inc)
@@ -882,6 +924,20 @@ class Mirror:
                                        "body": body, "full": full}))
         out.extend(self._approval_cards(int(iid), owner, base))
         return out
+
+    def _participants(self, iid: int) -> list:
+        """ArcMate chats that took part in an incident: every assignment (owner, consults, earlier owners) and any
+        chat that got one of its events."""
+        ids: list = []
+        try:
+            rows = self.db.q("SELECT teammate_id FROM incident_assignments WHERE incident_id=? ORDER BY ts", (iid,)) \
+                if self.db is not None else []
+        except Exception:
+            rows = []
+        for t in [r["teammate_id"] for r in rows] + sorted(self.chats.get(iid, set()), key=str):
+            if t is not None and t != UNOWNED and t not in ids:
+                ids.append(t)
+        return ids
 
     def _final_data(self, iid: int, owner: Any, body: str) -> dict:
         """Structured facts on the final reply + its incident-<N>-trajectory.md attachment (a single .md chip)."""
@@ -917,6 +973,8 @@ class Mirror:
             if not p or not (force or time.time() >= p["deadline"]):
                 continue
             del self.pending[i]
+            if i in self.final or str(self._incident(i).get("status") or "") in ("resolved", "closed"):
+                continue  # the incident is closed: a late "Looking into it" would read as if it reopened
             owner, _ = self._assign(i)
             if owner is None:
                 owner = UNOWNED
@@ -925,16 +983,26 @@ class Mirror:
             n = len(hs)
             self.round[i] = self.round.get(i, 0) + 1
             first = self.round[i] == 1
-            p["ts"] = self.inv_ts.setdefault(i, p["ts"])  # ONE investigating card per incident, updated in place
+            # ONE investigating card per incident, updated in place while it is still the latest step; a later
+            # round (after other steps) is a new card at its own time, never the old card moved to the end
+            key = self.inv_key.get(i) or f"INC-{i}-investigating"
+            if first or self.last_key.get(i) == key:
+                p["ts"] = self.inv_ts.setdefault(i, p["ts"])
+                replace = not first
+            else:
+                key = f"INC-{i}-investigating-{self.round[i]}"
+                self.inv_ts[i] = p["ts"] = max(p["ts"], self.last_ts.get(i, 0.0) + 0.001)
+                replace = False
+            self.inv_key[i] = key
             out.append((owner, {
                 "incident_id": i, "step": "investigating", "kind": "incident_step", "severity": inc.get("severity"),
                 "status": inc.get("status"), "incident_title": inc.get("title"),
                 "source": "sentinel", "ts": p["ts"], "helpers": hs,
-                "title": "Looking into it",
+                "title": "Looking into it" if first else "Looking again",
                 "body": f"{plain.incident_line(inc)}. " + (f"I'm checking with {n} helper{'s' if n != 1 else ''}."
                                                            if n else "I'm looking into it."),
                 "full": f"Helpers: {', '.join(hs)}." if n else None,
-                "dedupe_key": f"INC-{i}-investigating", "replace": not first}))
+                "dedupe_key": key, "replace": replace}))
         return out
 
     def _name(self, tid) -> str | None:
