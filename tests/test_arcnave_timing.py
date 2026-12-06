@@ -95,5 +95,5 @@ def test_one_assigned_and_detected_card_and_plain_start(tmp_path, monkeypatch):
 
 def test_chaos_owner_name_is_friendly():
     from sentinel import plain
-    assert plain.display_name("Payments On-call") == "Payments Buddy"
+    assert plain.display_name("Payments On-call") == "Payments On-call"
     assert plain.display_name("My Own Mate") == "My Own Mate"

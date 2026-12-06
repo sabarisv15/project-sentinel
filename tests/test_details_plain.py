@@ -91,4 +91,4 @@ def test_report_is_plain(tmp_path, monkeypatch):
     tl = md.split("## Timeline")[1].split("## Root cause")[0]
     for bad in ("session", "model", "policy:", "rss_mb", "[interrupted]", "knowledge base", "`"):
         assert bad not in tl, bad
-    assert "Payments Buddy took ownership" in tl and "[interrupted]" not in md
+    assert "Payments On-call took ownership" in tl and "[interrupted]" not in md

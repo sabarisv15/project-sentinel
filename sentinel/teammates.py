@@ -79,7 +79,7 @@ _FAULT_SIGNALS = {"cpu_spike": ("cpu",), "memory_leak": ("memory",), "latency": 
                   "db_pool_exhaustion": ("pool",), "dependency_timeout": ("latency",)}
 
 def _dn(name: str | None) -> str:
-    """The friendly ArcNave name judges see (Payments Buddy, Data Keeper...); custom names pass through."""
+    """The friendly ArcNave name judges see (Payments On-call, Database Guardian...); custom names pass through."""
     try:
         from .plain import display_name
         return display_name(name) or str(name or "")

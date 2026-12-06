@@ -196,13 +196,13 @@ def incident_line(inc: dict) -> str:
 
 # ArcNave's friendly ArcMate names: fleet name -> (name, description, what it watches in plain words)
 FRIENDLY = {
-    "Payments On-call": ("Payments Buddy", "Keeps an eye on payments so customers can always pay.", "Payments"),
-    "Edge & Orders Guardian": ("Orders Keeper", "Makes sure the website loads and orders go through.",
+    "Payments On-call": ("Payments On-call", "Keeps an eye on payments so customers can always pay.", "Payments"),
+    "Edge & Orders Guardian": ("Edge & Orders Guardian", "Makes sure the website loads and orders go through.",
                                "Website and orders"),
-    "Database Guardian": ("Data Keeper", "Looks after the database so nothing gets stuck or lost.",
+    "Database Guardian": ("Database Guardian", "Looks after the database so nothing gets stuck or lost.",
                           "Database and stock"),
-    "Release Guard": ("Release Checker", "Checks every new release and undoes a bad one.", "New releases"),
-    "Cost & Capacity Analyst": ("Cost Saver", "Spots waste and suggests ways to spend less.", "Spending and capacity"),
+    "Release Guard": ("Release Guard", "Checks every new release and undoes a bad one.", "New releases"),
+    "Cost & Capacity Analyst": ("Cost & Capacity Analyst", "Spots waste and suggests ways to spend less.", "Spending and capacity"),
 }
 
 
