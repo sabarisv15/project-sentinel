@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -60,6 +61,13 @@ async def lifespan(app: FastAPI):
                              name="connector-secret-resync").start()
     except Exception as e:
         print(f"[api] connector secret re-sync not started: {type(e).__name__}", flush=True)
+    try:  # Gmail watches ("notify me about every new mail"): cards into the ArcMate's chat, no model calls
+        from . import arcnave as _an
+        from .connectors import mailwatch as _mw
+        if _an.enabled() and os.environ.get("SENTINEL_MAIL_WATCH", "1") != "0":
+            threading.Thread(target=_mw.loop, args=(_resync_stop, eng.db), daemon=True, name="mail-watch").start()
+    except Exception as e:
+        print(f"[api] mail watch loop not started: {type(e).__name__}", flush=True)
     if os.environ.get("SENTINEL_ENGINE", "1") != "0":
         eng.start()
     stop = asyncio.Event()
@@ -750,6 +758,58 @@ def connector_propose(name: str, body: dict = Body(...)):
         raise _conn_err(e)
     except TypeError as e:
         raise HTTPException(422, f"bad params for {name}.{body.get('op')}: {e}")
+
+
+# ---- Gmail watch: "notify me about every new mail" as a real background job (sentinel/connectors/mailwatch.py)
+def _resolve_teammate(ref: str) -> tuple[str, str]:
+    """ArcMate id or display name -> (arc teammate id, name). An unknown name is refused, so a watch never posts
+    into somebody else's chat by accident."""
+    from . import arcnave
+    ref = str(ref or "").strip()
+    if not ref:
+        raise HTTPException(422, "teammate is required (sentinelctl fills it in from the chat)")
+    code, r = arcnave._am("GET", "/v1/teammates", timeout=6)
+    if code != 200 or not isinstance(r, dict):
+        if re.match(r"^[A-Za-z0-9_.\-]{1,64}$", ref):
+            return ref, ""
+        raise HTTPException(503, "ArcNave is not reachable to look up the teammate")
+    tms = [t for t in r.get("teammates") or [] if isinstance(t, dict) and not t.get("archived")]
+    hit = [t for t in tms if str(t.get("id")) == ref] or \
+        [t for t in tms if str(t.get("name") or "").strip().lower() == ref.lower()]
+    if len(hit) != 1:
+        raise HTTPException(404 if not hit else 409, f"no single ArcMate called {ref!r}; pass its id")
+    return str(hit[0]["id"]), str(hit[0].get("name") or "")
+
+
+@app.post("/api/connectors/gmail/watch", dependencies=CONNECTOR_AUTH)
+def gmail_watch_start(body: dict = Body(...)):
+    from .connectors import ConnectorError, mailwatch
+    tid, name = _resolve_teammate(body.get("teammate"))
+    every = body.get("every_min")
+    try:
+        return mailwatch.start(db(), tid, name, str(body.get("query") or ""),
+                               float(every) * 60 if every not in (None, "") else None)
+    except ConnectorError as e:
+        raise _conn_err(e)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(422, f"bad watch params: {e}")
+
+
+@app.get("/api/connectors/gmail/watch", dependencies=CONNECTOR_AUTH)
+def gmail_watch_status(teammate: str = ""):
+    from .connectors import mailwatch
+    tid = _resolve_teammate(teammate)[0] if teammate else None
+    return mailwatch.status(db(), tid)
+
+
+@app.post("/api/connectors/gmail/watch/stop", dependencies=CONNECTOR_AUTH)
+def gmail_watch_stop(body: dict = Body(default={})):
+    from .connectors import mailwatch
+    wid = str(body.get("id") or "").removeprefix("mail-watch-")
+    tid = _resolve_teammate(body.get("teammate"))[0] if body.get("teammate") else None
+    if not wid and not tid:
+        raise HTTPException(422, "pass the watch id or the teammate")
+    return mailwatch.stop(db(), tid, int(wid) if wid.isdigit() else None)
 
 
 @app.get("/api/models")

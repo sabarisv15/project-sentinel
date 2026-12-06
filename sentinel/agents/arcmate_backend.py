@@ -196,6 +196,9 @@ GATEWAY_RULES: list[tuple[str, re.Pattern, Callable[[dict], dict] | None]] = [
     ("POST", re.compile(r"^/api/connectors/(github|gmail|drive)/read$"), None),
     ("POST", re.compile(r"^/api/connectors/(github|gmail|drive)/propose$"), _force("requested_by", "arcmate")),
     ("POST", re.compile(r"^/api/connectors/report$"), None),
+    # Gmail watch: a read-only background check that posts "New mail" cards into the asking ArcMate's chat
+    ("GET", re.compile(r"^/api/connectors/gmail/watch$"), None),
+    ("POST", re.compile(r"^/api/connectors/gmail/watch(/stop)?$"), None),
 ]
 
 
@@ -386,10 +389,16 @@ def connector_defs(url: str = "") -> list[dict]:
                          "auth_check": ["sentinelctl", "connector", "ok", sentinel_name], "auth_ok": "",
                          "usage": usage + " Never ask the user for passwords, tokens or app passwords."},
                 "auth": {"method": "cli_login",
-                         "hint": f"open ArcNave > Connectors ({page}) and press {button}. Do not ask for passwords "
+                         "hint": f"first run `sentinelctl connector ok {sentinel_name}` (it may already be connected; "
+                                 f"then just use it). If not: open ArcNave > Connectors ({page}) and press {button}. "
+                                 "Do not ask for passwords "
                                  "or tokens in chat or in a form; once signed in, the connector works right away."},
                 "keywords": kw}
-    gm = ("Use `sentinelctl gmail search \"is:unread\"`, `sentinelctl gmail read ID`, "
+    gm = ("First run `sentinelctl connector ok gmail`: it is the only source for whether Gmail is connected and as "
+          "which account (copy `account` verbatim; this list's sign-in note can be stale). Then "
+          "`sentinelctl gmail unread`, `sentinelctl gmail read ID`, `sentinelctl gmail watch start --teammate NAME` "
+          "(new mail -> cards in this chat; say you are watching only after it returns a watch), "
+          "`sentinelctl gmail search \"is:unread\"`, "
           "`sentinelctl gmail reply ID --body ...` (in-thread reply to the sender) and `sentinelctl gmail send` "
           "via bash; replies and sends become an approval card.")
     return [

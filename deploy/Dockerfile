@@ -69,12 +69,15 @@ RUN python3 -m pip install --ignore-installed -r requirements.txt \
     && rm -rf /root/.cache /tmp/*
 
 # repo (see .dockerignore); vendor/arc (ArcMate binary bundle, fetched by deploy/cloudrun.sh via
-# scripts/fetch_arc.sh) is moved to /opt/arc when present (whole bundle, including apps/web)
+# scripts/fetch_arc.sh) is moved to /opt/arc when present (whole bundle, including apps/web). sentinelctl goes to
+# /usr/local/bin so every ArcMate's shell has it (the sandbox PATH is fixed; before, only a mate that had loaded the
+# sentinel-oncall skill could reach it, so a mail-only mate could not even check whether Gmail was connected)
 COPY . .
 COPY --from=dashboard /dash/dist dashboard/dist
 RUN if [ -x vendor/arc/arc-rc1 ]; then mkdir -p /opt && mv vendor/arc /opt/arc; else mkdir -p /opt/arc; fi \
     && rm -rf vendor tests/__pycache__ \
     && chmod +x deploy/verify_sandbox.sh \
+    && install -m 0755 arcmate/skills/sentinel-oncall/sentinelctl /usr/local/bin/sentinelctl \
     && (userdel -r ubuntu 2>/dev/null || true) \
     && useradd -m -u 10001 sentinel && mkdir -p /app/var && chown -R sentinel /app /opt/arc
 USER sentinel

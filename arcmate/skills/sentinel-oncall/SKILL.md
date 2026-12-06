@@ -1,6 +1,6 @@
 ---
 name: sentinel-oncall
-description: Sentinel on-call SRE. Load for any Sentinel incident (INC-...) or ops question about the Sentinel demo services: investigate with helpers, write an evidence-cited RCA, propose remediation through Sentinel's policy, verify recovery.
+description: Sentinel on-call SRE. Load for any Sentinel incident (INC-...) or ops question about the Sentinel demo services: investigate with helpers, write an evidence-cited RCA, propose remediation through Sentinel's policy, verify recovery. Also load for Gmail, GitHub or Google Drive work (is it connected, unread mail, watch my inbox, reply).
 ---
 
 # Sentinel on-call SRE
@@ -84,19 +84,31 @@ RCA schema (`sentinelctl rca submit INC --json '...'` or `--file rca.json`):
 
 ## Connectors: GitHub, Gmail, Google Drive
 
-First `sentinelctl connectors`: use a connector only when its `label` is `Connected`. If it says
-`Not connected – setup needed`, tell the user plainly that it is not set up yet; never pretend.
-Sign-in is done by the person on the ArcNave Connectors page (`/app/harness/#/connectors`, button "Sign in with
-Google" / "Sign in with GitHub"). Never use `connect_connector` or a credential form for GitHub, Gmail or Drive and
-never ask for passwords, tokens or app passwords. When the user says "connect my gmail" and Gmail is already
-`Connected`, simply use it. Follow-up on unread mail: `gmail search "is:unread"`, `gmail read ID`, then
-`gmail reply ID --body ...` per message that needs an answer (each one is an approval card).
+Connection state comes from ONE command: `sentinelctl connector ok gmail` (or `github` / `drive`). Run it before you
+say anything about a connection, and again when the user says "already signed in". Exit 0 = connected, 1 = not
+connected, 3 = could not check. Say its `say` line; copy `account` exactly as printed (never retype an address).
+Sign-in notes in your tool list (OUTDATED, "not signed in") can be stale for these three: the command wins. If it
+says connected, never ask the user to sign in. If not, sign-in is done by the person on the ArcNave Connectors page
+(`/app/harness/#/connectors`, button "Sign in with Google" / "Sign in with GitHub"). Never use `connect_connector` or
+a credential form for GitHub, Gmail or Drive and never ask for passwords, tokens or app passwords.
+
+Mail follow-up ("follow my new mail", "notify me on every new mail"):
+1. `sentinelctl connector ok gmail` (stop here with its `say` line if it is not connected).
+2. `sentinelctl gmail unread`: summarise in plain words, one short line per mail (who, what they want), at most 5.
+3. `sentinelctl gmail watch start --teammate "<your name>"`: the real background check (every 5 minutes; each new
+   mail becomes a card in this chat; no model run per mail). Only after it returns a `watch` may you say you are
+   watching; use its `say` line. `gmail watch status` / `gmail watch stop` show / end it. Do not use the schedule
+   tool for mail.
+4. One reply: "Gmail is connected as <account>. <summary>. <watch say>". Answers go through `gmail reply ID --body ...`
+   (each one is an approval card).
 
 | Command | What |
 |---|---|
 | `sentinelctl github issues [--repo o/r] [--state open]` / `github pulls` | issues / pull requests (only repos in the allowlist) |
 | `sentinelctl github file PATH [--repo o/r] [--ref main]` / `github ci [--ref main]` | read a file / CI status (`overall`) |
-| `sentinelctl gmail search "QUERY"` / `gmail read ID` | Gmail search (Gmail query syntax) / one message |
+| `sentinelctl connector ok gmail` | THE connection check: `connected`, `account` (verbatim), `say` |
+| `sentinelctl gmail unread` / `gmail search "QUERY"` / `gmail read ID` | unread mail / Gmail search / one message |
+| `sentinelctl gmail watch start --teammate NAME [--every 5]` / `watch status` / `watch stop` | new mail -> cards in your chat |
 | `sentinelctl drive search "TEXT"` / `drive read ID` | Drive files / one file's text |
 | `sentinelctl github create-issue --title T --body B [--incident INC]` / `github comment N --body B` | APPROVAL card |
 | `sentinelctl gmail reply ID --body B` | APPROVAL card: in-thread reply to that message's sender (draft first) |

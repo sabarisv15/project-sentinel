@@ -64,8 +64,12 @@ ArcMates can use three real connectors through `sentinelctl` (see `arcmate/skill
 | Connector | Reads (run at once) | Writes (ALWAYS an Approve/Decline card first) |
 |---|---|---|
 | GitHub | issues, pull requests, a file, CI status | create an issue, comment on an issue/PR |
-| Gmail | search, read a message | send an email: a draft is created first, every recipient must be in `GMAIL_SEND_ALLOWLIST`; reply in-thread to the sender of a mailbox message (draft first) |
+| Gmail | search, read a message, unread mail; a mail watch (`sentinelctl gmail watch start`: every 5 min, each new mail becomes a card in that ArcMate's chat, no model call; `SENTINEL_MAIL_WATCH=0` turns it off) | send an email: a draft is created first, every recipient must be in `GMAIL_SEND_ALLOWLIST`; reply in-thread to the sender of a mailbox message (draft first) |
 | Google Drive | search, read a file | upload a Markdown report |
+
+`sentinelctl connector ok gmail|github|drive` is the one connection check (exit 0 connected, 1 not, 3 could not
+check; `say` and `account` are what the ArcMate repeats verbatim). ArcMate's own catalog status for these CLI
+connectors is only re-probed every 10 minutes, so the prompt tells the mate to trust this command instead.
 
 Safety model (the live app is public, open mode):
 

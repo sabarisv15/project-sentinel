@@ -25,6 +25,8 @@ autonomous mode), wait for a human approval in the dashboard, or refuse.
 Connectors (GitHub, Gmail, Google Drive). Reads run at once; every write only PROPOSES: it shows an Approve/Decline
 card in ArcNave and runs only after a person approves (check with `sentinelctl connector status conn-7`).
     sentinelctl connectors                                  (which are Connected / Not connected - setup needed)
+    sentinelctl connector ok gmail      (THE connection check: exit 0 connected / 1 not / 3 unknown; say it as `say`)
+    sentinelctl gmail unread ; gmail watch start|status|stop [--every 5]   (new mail -> cards in your chat)
     sentinelctl github issues [--repo o/r] [--state open] ; github pulls ; github ci [--ref main]
     sentinelctl github file README.md [--repo o/r] [--ref main]
     sentinelctl github create-issue --title "..." --body "..." [--labels bug,incident] [--incident INC-1]
@@ -36,7 +38,7 @@ card in ArcNave and runs only after a person approves (check with `sentinelctl c
     sentinelctl drive upload --name notes.md --file notes.md
     sentinelctl report email INC-1 --to oncall@example.com ; report upload INC-1   (incident report, approval only)
 
-Output is compact JSON on stdout (lists are truncated with --limit). Exit code 0 ok, 1 API error, 2 usage error.
+Output is compact JSON on stdout (lists are truncated with --limit). Exit code 0 ok, 1 API error, 2 usage error (connector ok: 3 = could not check).
 Env: SENTINEL_API_URL (default http://127.0.0.1:8000), SENTINEL_API_TOKEN (optional bearer), SENTINEL_ACTOR.
 """
 from __future__ import annotations
@@ -44,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -87,8 +90,18 @@ def _req(method: str, path: str, params: dict | None = None, body: dict | None =
         for k in ("no_proxy", "NO_PROXY"):
             os.environ.pop(k, None)  # urllib consults no_proxy even for explicit proxies
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": px} if IN_SANDBOX else {}))
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    t0 = time.monotonic()
     try:
-        with opener.open(req, timeout=timeout) as r:
+        try:
+            r = opener.open(req, timeout=timeout)
+        except urllib.error.URLError as e:
+            # /run/arcnave-proxy also exists on the host when ArcMate runs unsandboxed (Cloud Run), where the daemon's
+            # own sign-in checks have no proxy listening: go straight to the same gateway (it is the allowlist)
+            if not (IN_SANDBOX and isinstance(e.reason, ConnectionRefusedError)):
+                raise
+            r = direct.open(req, timeout=max(0.5, timeout - (time.monotonic() - t0)))
+        with r:
             raw = r.read().decode() or "null"
             try:
                 return json.loads(raw)
@@ -340,6 +353,15 @@ def _connector_parsers(sub) -> None:
     x.add_argument("--limit", type=int, default=10)
     x = gms.add_parser("read")
     x.add_argument("id")
+    x = gms.add_parser("unread", help="unread mail, sender names cleaned up, with a `say` line")
+    x.add_argument("query", nargs="?", default="is:unread in:inbox")
+    x.add_argument("--limit", type=int, default=10)
+    x = gms.add_parser("watch", help="start|status|stop the background check that posts each new mail in your chat")
+    x.add_argument("action", choices=["start", "status", "stop"])
+    x.add_argument("--teammate", help="your ArcMate name or id (default: this chat's ArcMate)")
+    x.add_argument("--query", default="", help="Gmail query to watch (default: is:unread in:inbox)")
+    x.add_argument("--every", type=float, help="minutes between checks (default 5, min 1)")
+    x.add_argument("--id", help="mail-watch-N to stop (default: all of yours)")
     x = common(gms.add_parser("reply"), True, repo=False)
     x.add_argument("id", help="message id to answer (the reply goes to its sender, in the same thread)")
     x.add_argument("--cc", default="")
@@ -387,17 +409,89 @@ def _csv(v: str | None) -> list[str]:
     return [x.strip() for x in str(v or "").split(",") if x.strip()]
 
 
+TITLES = {"gmail": "Gmail", "drive": "Google Drive", "github": "GitHub"}
+BUTTON = {"gmail": "Sign in with Google", "drive": "Sign in with Google", "github": "Sign in with GitHub"}
+
+
+def _connector_ok(target) -> int:
+    """The sign-in check (ArcMate's connector catalog runs it too) and the ONLY source for what an ArcMate says about
+    a connection: exit 0 = connected, 1 = not connected, 3 = could not check. `say` is the sentence to use as is;
+    `account` is copied from Sentinel, never retyped."""
+    name = str(target or "").lower().removeprefix("google_")
+    name = {"email": "gmail", "google-drive": "drive"}.get(name, name)
+    title = TITLES.get(name, name or "?")
+    try:
+        st = _req("GET", f"/connectors/{name}", timeout=2.5)
+    except SystemExit:
+        print(json.dumps({"connector": name, "connected": None, "account": None, "state": "unknown",
+                          "say": f"I couldn't check {title} just now; I'll try again in a moment."}))
+        return 3
+    ok = isinstance(st, dict) and st.get("connected") is True
+    acct = (st.get("account") if isinstance(st, dict) else None) or None
+    if ok:
+        say = f"{title} is connected" + (f" as {acct}." if acct else ".")
+    else:
+        say = (f"{title} is not connected yet. Open Connectors in ArcNave and press {BUTTON.get(name, 'Sign in')}; "
+               "no password or code is needed in chat.")
+    print(json.dumps({"connector": name, "connected": ok, "account": acct if ok else None,
+                      "state": "connected" if ok else "not_connected", "say": say}))
+    return 0 if ok else 1
+
+
+_TM = re.compile(r"(?:^|/)tm-([A-Za-z0-9_.\-]{1,64})(?:/|$)")
+
+
+def _me(v: str | None) -> str:
+    """The ArcMate asking: --teammate (id or exact name), else ARCMATE_TEAMMATE_ID, else the tm-<id> workspace."""
+    if v:
+        return v
+    if os.environ.get("ARCMATE_TEAMMATE_ID"):
+        return os.environ["ARCMATE_TEAMMATE_ID"]
+    for p in (os.getcwd(), os.path.realpath(os.getcwd())):
+        m = _TM.search(p)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _gmail_unread(a) -> int:
+    r = _req("POST", "/connectors/gmail/read", body={"op": "search", "params": {"q": a.query, "limit": a.limit}})
+    msgs = ((r or {}).get("result") or {}).get("messages") or []
+    out = []
+    for m in msgs:
+        frm = str(m.get("from") or "")
+        mm = re.match(r'^\s*"?([^"<]+?)"?\s*<[^>]+>\s*$', frm)
+        out.append({"id": m.get("id"), "from": (mm.group(1) if mm else frm)[:80],
+                    "subject": (m.get("subject") or "(no subject)")[:160], "date": m.get("date"),
+                    "snippet": re.sub(r"\s+", " ", str(m.get("snippet") or ""))[:200]})
+    n = len(out)
+    say = "There is no unread mail." if not n else (
+        f"{n}{'+' if n >= a.limit else ''} unread mail{'s' if n != 1 else ''}: summarise them from `messages`.")
+    print(json.dumps({"query": a.query, "count": n, "messages": out, "say": say}, separators=(",", ":")))
+    return 0
+
+
+def _gmail_watch(a) -> int:
+    me = _me(a.teammate)
+    if a.action == "start":
+        if not me:
+            print(json.dumps({"error": "pass --teammate with your own ArcMate name"}), file=sys.stderr)
+            return 2
+        _out(_req("POST", "/connectors/gmail/watch", body={"teammate": me, "query": a.query, "every_min": a.every}))
+    elif a.action == "stop":
+        _out(_req("POST", "/connectors/gmail/watch/stop", body={"teammate": me, "id": a.id}))
+    else:
+        _out(_req("GET", "/connectors/gmail/watch", params={"teammate": me}))
+    return 0
+
+
 def _connector_cmd(a) -> int:
     if a.cmd == "connectors":
         _out(_req("GET", "/connectors"))
         return 0
     if a.cmd == "connector":
-        if a.op == "ok":  # sign-in check for ArcMate's connector catalog: exit 0 only when connected and healthy
-            st = _req("GET", f"/connectors/{str(a.target or '').lower()}", timeout=2.5)
-            ok = isinstance(st, dict) and st.get("connected") is True
-            print(json.dumps({"connector": a.target, "connected": ok,
-                              "account": (st or {}).get("account") if isinstance(st, dict) else None}))
-            return 0 if ok else 1
+        if a.op == "ok":
+            return _connector_ok(a.target)
         if a.op == "list" or not a.target:
             _out(_req("GET", "/connectors/actions"), 20)
         else:
@@ -413,6 +507,10 @@ def _connector_cmd(a) -> int:
             body |= {"to": _csv(a.to), "cc": _csv(a.cc), "subject": a.subject}
         _out(_req("POST", "/connectors/report", body=body))
         return 0
+    if (a.cmd, a.op) == ("gmail", "watch"):
+        return _gmail_watch(a)
+    if (a.cmd, a.op) == ("gmail", "unread"):
+        return _gmail_unread(a)
     reads = {("github", "issues"): lambda: {"repo": a.repo, "state": a.state, "limit": a.limit, "labels": a.labels},
              ("github", "pulls"): lambda: {"repo": a.repo, "state": a.state, "limit": a.limit},
              ("github", "file"): lambda: {"repo": a.repo, "path": a.path, "ref": a.ref},
