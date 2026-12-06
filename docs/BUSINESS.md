@@ -53,11 +53,11 @@ Every action still goes through the same policy and approval layer, whatever the
 
 | Teammate (example) | Owns | Typical job |
 |---|---|---|
-| Payments Buddy | payments | Checkout errors and latency, payment-path incidents |
-| Orders Keeper | gateway, orders | User-facing errors and latency at the edge |
-| Data Keeper | dbproxy (stateful), inventory | Pool saturation and data-tier health; any action on the database needs a human |
-| Release Checker | all services, deploy events | Bad deploys and rollback proposals |
-| Cost Saver | all services | Proactive capacity and cost insights (traffic trends, over-provisioning) |
+| Payments On-call | payments | Checkout errors and latency, payment-path incidents |
+| Edge & Orders Guardian | gateway, orders | User-facing errors and latency at the edge |
+| Database Guardian | dbproxy (stateful), inventory | Pool saturation and data-tier health; any action on the database needs a human |
+| Release Guard | all services, deploy events | Bad deploys and rollback proposals |
+| Cost & Capacity Analyst | all services | Proactive capacity and cost insights (traffic trends, over-provisioning) |
 
 | Plan | Price | Includes |
 |---|---|---|

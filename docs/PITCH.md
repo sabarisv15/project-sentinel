@@ -2,7 +2,7 @@
 
 ## Core story
 
-One company, many ArcMates in ArcNave. Each ArcMate owns a monitoring job: Payments Buddy, Orders Keeper (gateway, orders), Data Keeper (dbproxy, inventory), Release Checker, and Cost Saver. Sentinel
+One company, many ArcMates in ArcNave. Each ArcMate owns a monitoring job: Payments On-call, Edge & Orders Guardian (gateway, orders), Database Guardian (dbproxy, inventory), Release Guard, and Cost & Capacity Analyst. Sentinel
 routes every incident to the teammate that owns the root-cause service, which consults the teammates whose
 scope is impacted. Teammates also raise proactive insights (predicted exhaustion, cost and capacity). Every
 action, from any teammate, goes through the same policy and approval layer.
@@ -43,10 +43,10 @@ ready.
 | Time | Say | Do |
 |---|---|---|
 | 0:00 to 0:30 | "Every minute of downtime costs money, and most of an incident is spent finding the cause. Sentinel gives you an on-call team of AI teammates." | Slide 3 (fleet and loop) |
-| 0:30 to 1:00 | "This is a live 5-service shop with real traffic. Each teammate owns part of it: Payments Buddy owns payments, Data Keeper owns the database." | Dashboard: teammates, topology, charts |
-| 1:00 to 2:00 | "Let's push a bad deploy to orders." | Break something panel: bad_deploy on orders. The incident is routed to Orders Keeper, with Release Checker consulted; ArcMate spawns its helper analysts. Show the RCA citing the version change, the automatic rollback (medium risk, allowed in autonomous mode), verification, resolved, and the MTTR |
-| 2:00 to 3:15 | "Now the database pool is exhausted. A safe pool resize can run on its own; restarting the stateful database proxy needs a human." | Break something panel: db_pool_exhaustion. On Cloud Run Data Keeper raised pool_size 8 to 24 (medium risk) and healed it in 86 s; if it proposes a dbproxy restart, that is critical and waits for Approve. It is routed to Data Keeper, payments is consulted. Show the RCA, the approval card with its rollback plan, click Approve, then show recovery and the incident report |
-| 3:15 to 3:45 | "It does not panic on normal traffic, and it cannot be talked into anything." | Show the Cost Saver insight on traffic, the kill switch and observe mode, and mention the prompt-injection probe |
+| 0:30 to 1:00 | "This is a live 5-service shop with real traffic. Each teammate owns part of it: Payments On-call owns payments, Database Guardian owns the database." | Dashboard: teammates, topology, charts |
+| 1:00 to 2:00 | "Let's push a bad deploy to orders." | Break something panel: bad_deploy on orders. The incident is routed to Edge & Orders Guardian, with Release Guard consulted; ArcMate spawns its helper analysts. Show the RCA citing the version change, the automatic rollback (medium risk, allowed in autonomous mode), verification, resolved, and the MTTR |
+| 2:00 to 3:15 | "Now the database pool is exhausted. A safe pool resize can run on its own; restarting the stateful database proxy needs a human." | Break something panel: db_pool_exhaustion. On Cloud Run Database Guardian raised pool_size 8 to 24 (medium risk) and healed it in 86 s; if it proposes a dbproxy restart, that is critical and waits for Approve. It is routed to Database Guardian, payments is consulted. Show the RCA, the approval card with its rollback plan, click Approve, then show recovery and the incident report |
+| 3:15 to 3:45 | "It does not panic on normal traffic, and it cannot be talked into anything." | Show the Cost & Capacity Analyst insight on traffic, the kill switch and observe mode, and mention the prompt-injection probe |
 | 3:30 to 3:45 | "Anyone can hire a teammate." | New ArcMate: a goal, 7 short questions, on duty in about 20 s (measured on Cloud Run) |
 | 3:45 to 4:30 | "We measured it." | Slide 6: the eval numbers, read honestly, including what failed |
 | 4:30 to 5:00 | "It runs on Cloud Run, and you pay per teammate, like hiring on-call staff." | Slides 7 and 8 |
