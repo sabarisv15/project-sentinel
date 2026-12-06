@@ -31,6 +31,7 @@ IAM_HINT = ("the runtime service account needs Secret Manager access: gcloud pro
             "--member serviceAccount:RUNTIME_SA --role roles/secretmanager.admin (or pre-create the secret and grant "
             "roles/secretmanager.secretVersionManager + roles/secretmanager.secretAccessor on it)")
 _tok: tuple[str, float] | None = None
+_sleep = time.sleep  # tests patch this
 _lock = threading.Lock()
 
 
@@ -167,27 +168,60 @@ def remove(names: list[str], actor: str = "ui") -> dict[str, Any]:
     return {"persisted": persisted, "names": names}
 
 
-def load_persisted() -> dict[str, Any]:
-    """Startup: names whose env is empty are read back from Secret Manager, so a redeploy keeps the connection."""
+def load_persisted(retries: int = 3, sync: bool = False, quiet: bool = False) -> dict[str, Any]:
+    """Startup: names whose env is empty are read back from Secret Manager, so a redeploy keeps the connection.
+    Transient failures (metadata server or Secret Manager not ready on a cold start) are retried with backoff.
+    sync=True (periodic re-sync): also drops runtime values whose secret has no enabled version any more (a
+    disconnect on another instance), but never on a read error, and only for names that came from runtime."""
     if not enabled():
         return {"loaded": [], "enabled": False}
-    got, errors = {}, []
-    for n in PERSISTED:
-        if (os.environ.get(n) or "").strip():
-            continue
+    got: dict[str, str] = {}
+    gone: list[str] = []
+    todo = [n for n in PERSISTED if not (os.environ.get(n) or "").strip()]
+    errors: dict[str, str] = {}
+    for attempt in range(max(1, retries)):
+        errors = {}
+        for n in todo:
+            try:
+                v = _access(n)
+            except Exception as e:
+                errors[n] = base.redact(e)[:160]
+                continue
+            if v:
+                got[n] = v
+            elif base.source(n) == "runtime":
+                gone.append(n)
+        todo = list(errors)
+        if not todo:
+            break
+        if attempt + 1 < retries:
+            global _tok
+            _tok = None  # a stale/failed metadata token is fetched again
+            _sleep(min(10.0, 1.5 * 3 ** attempt))
+    changed = {k: v for k, v in got.items() if base.RUNTIME.get(k) != v}
+    if changed:
+        base.set_runtime(changed)
+    if sync and gone:
+        base.clear_runtime(gone)
+    if not quiet or changed or (sync and gone) or errors:
+        audit("secrets_synced" if sync else "secrets_loaded", names=",".join(sorted(got)) or "none",
+              changed=",".join(sorted(changed)) if sync else None, cleared=",".join(sorted(gone)) if sync else None,
+              errors=len(errors))
+    for n, e in list(errors.items())[:3]:
+        audit("secret_load_error", secret=n, detail=e)
+    return {"loaded": sorted(got), "enabled": True, "errors": [f"{n}: {e}" for n, e in errors.items()],
+            "cleared": sorted(gone) if sync else []}
+
+
+def resync_loop(stop: threading.Event, every_s: float | None = None) -> None:
+    """Background: re-read the persisted connector secrets every SENTINEL_SECRET_RESYNC_S (default 300 s), so a
+    connection made or removed on another instance (or a startup load that failed) converges without a restart."""
+    every = float(every_s if every_s is not None else os.environ.get("SENTINEL_SECRET_RESYNC_S") or 300)
+    while not stop.wait(max(15.0, every)):
         try:
-            v = _access(n)
+            load_persisted(retries=1, sync=True, quiet=True)
         except Exception as e:
-            errors.append(f"{n}: {base.redact(e)[:160]}")
-            continue
-        if v:
-            got[n] = v
-    if got:
-        base.set_runtime(got)
-    audit("secrets_loaded", names=",".join(sorted(got)) or "none", errors=len(errors))
-    for e in errors[:3]:
-        audit("secret_load_error", detail=e)
-    return {"loaded": sorted(got), "enabled": True, "errors": errors}
+            audit("secret_resync_failed", error=base.redact(e)[:160])
 
 
 def reset() -> None:

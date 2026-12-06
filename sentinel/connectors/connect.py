@@ -348,7 +348,7 @@ def disconnect(name: str, ip: str) -> None:
                               json={"access_token": tok}, headers={"accept": "application/vnd.github+json"})
             except Exception:
                 pass
-        secretstore.audit("github_disconnected", ip=ip)
+        secretstore.audit("github_disconnected", connector=name, ip=ip)
         return
     if name in ("gmail", "drive", "google"):
         if base.source("GOOGLE_REFRESH_TOKEN") != "runtime":
@@ -361,7 +361,7 @@ def disconnect(name: str, ip: str) -> None:
                 c.post(G_REVOKE, data={"token": rt})
         except Exception:
             pass
-        secretstore.audit("google_disconnected", ip=ip)
+        secretstore.audit("google_disconnected", connector=name, note="gmail+drive", ip=ip)
         return
     raise FlowError(f"unknown connector {name}", 404)
 
