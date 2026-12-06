@@ -338,32 +338,65 @@ def services_for(fid: str) -> list[str]:
     return list(SERVICES)
 
 
+def _approval_svcs() -> set[str]:
+    """Services where any fix is critical (stateful or protected tier): the fix waits for a human OK."""
+    try:
+        from .safeguards import load_policy
+        pol = load_policy() or {}
+    except Exception:
+        pol = {}
+    return {s for s in SERVICES if TOPOLOGY.is_stateful(s)} | set(pol.get("stateful_services") or []) | \
+        set(pol.get("protected_services") or [])
+
+
 class RandomBreaker:
     """Non-repetitive random faults: a shuffled bag of all 8 faults (every fault before any repeat), a random
-    valid service, never the previous (fault, svc) pair; sometimes a compound pair or a custom fault."""
+    valid service, never the previous (fault, svc) pair; sometimes a compound pair or a custom fault.
+
+    Self-healing comes first: every fault in a round lands on a service the ArcMate may fix on its own, and the
+    one fault whose fix needs a human OK (a restart on the stateful database tier) is always the last pick of the
+    round, on its own (no compound, no custom in that slot)."""
 
     LOG_LINES = ["upstream TLS handshake failed: certificate expired", "cache stampede: 4k misses/s on hot key",
                  "feature flag service returned malformed payload", "disk quota exceeded writing audit log",
                  "clock skew detected: token not yet valid", "thread pool saturated: 64/64 workers busy",
                  "serialization error: unexpected field 'qty_v2'", "rate limiter misconfigured: burst=0"]
 
-    def __init__(self, rnd=None, p_compound: float = 0.15, p_custom: float = 0.15):
+    def __init__(self, rnd=None, p_compound: float = 0.15, p_custom: float = 0.15, approval_svcs=None):
         import random
         self.rnd = rnd or random.Random()
+        self.approval_svcs = set(_approval_svcs() if approval_svcs is None else approval_svcs)
         self.p_compound, self.p_custom = p_compound, p_custom
         self.bag: list[str] = []
         self.last: set[tuple[str, str]] = set()
         self._lock = threading.Lock()
 
+    def needs_approval(self, fid: str) -> bool:
+        """True when the fault can only land on an approval-tier service (its fix needs a human OK)."""
+        return bool(services_for(fid)) and all(s in self.approval_svcs for s in services_for(fid))
+
+    def _refill(self) -> None:
+        auto = [f for f in FAULT_IDS if not self.needs_approval(f)]
+        gated = [f for f in FAULT_IDS if self.needs_approval(f)]
+        self.rnd.shuffle(auto)
+        self.rnd.shuffle(gated)
+        self.bag = gated + auto  # pop() takes from the end: self-healing faults first, approval faults last
+
+    def _last_slot(self) -> bool:
+        """The round is down to its approval-gated fault(s)."""
+        return bool(self.bag) and all(self.needs_approval(f) for f in self.bag)
+
     def _next_fault(self) -> str:
         if not self.bag:
-            self.bag = list(FAULT_IDS)
-            self.rnd.shuffle(self.bag)
+            self._refill()
         return self.bag.pop()
 
     def _one(self, avoid_pairs: set, avoid_svcs: set) -> dict:
         fid = self._next_fault()
+        if not self.needs_approval(fid):  # self-healing slot: keep it off the approval tier
+            avoid_svcs = set(avoid_svcs) | self.approval_svcs
         svcs = [s for s in services_for(fid) if (fid, s) not in avoid_pairs and s not in avoid_svcs] or \
+            [s for s in services_for(fid) if (fid, s) not in avoid_pairs and s not in self.approval_svcs] or \
             [s for s in services_for(fid) if (fid, s) not in avoid_pairs] or services_for(fid)
         return {"svc": self.rnd.choice(svcs), "fault": fid, "duration_s": float(self.rnd.choice([120, 180, 300]))}
 
@@ -371,19 +404,25 @@ class RandomBreaker:
         r = self.rnd
         c = {"log_line": r.choice(self.LOG_LINES), "error_rate": round(r.uniform(0.15, 0.6), 2),
              "latency_ms": float(r.choice([0, 300, 600, 1200])), "rss_growth_mb_s": float(r.choice([0, 0, 1, 3]))}
-        svcs = [s for s in SERVICES if s not in avoid_svcs and ("custom", s) not in self.last] or list(SERVICES)
+        svcs = [s for s in SERVICES if s not in avoid_svcs and s not in self.approval_svcs
+                and ("custom", s) not in self.last] or [s for s in SERVICES if s not in self.approval_svcs] or \
+            list(SERVICES)
         return {"svc": r.choice(svcs), "fault": "custom", "duration_s": 120.0, "custom": c}
 
     def pick(self, busy: set[str] | None = None) -> list[dict]:
         """-> 1 or 2 normalised injections. ``busy``: services with a live fault (avoided when possible)."""
         with self._lock:
             busy = set(busy or ())
+            if not self.bag:
+                self._refill()
             x = self.rnd.random()
-            if x < self.p_custom:
+            if self._last_slot():  # the approval fault closes the round, alone
+                out = [self._one(self.last, busy)]
+            elif x < self.p_custom:
                 out = [self._custom(busy)]
             else:
                 out = [self._one(self.last, busy)]
-                if x < self.p_custom + self.p_compound:
+                if x < self.p_custom + self.p_compound and self.bag and not self._last_slot():
                     second = self._one(self.last, busy | {out[0]["svc"], target_of(out[0]["svc"], out[0]["fault"])})
                     if target_of(second["svc"], second["fault"]) != target_of(out[0]["svc"], out[0]["fault"]):
                         out.append(second)

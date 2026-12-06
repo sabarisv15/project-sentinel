@@ -372,3 +372,23 @@ def test_incident_owner_uses_friendly_name():
     r = public_ref({"id": 3, "slug": "db-guardian", "name": "Database Guardian", "display_name": "Database Guardian"})
     assert r["name"] == "Database Guardian" and r["fleet_name"] == "Database Guardian"
     assert public_ref(None) is None
+
+
+def test_breaker_approval_fault_closes_each_round():
+    import random
+    from sentinel import judge
+    for seed in range(20):
+        b = judge.RandomBreaker(random.Random(seed), p_compound=0.3, p_custom=0.3)
+        assert b.approval_svcs == {"dbproxy"}
+        bag_picks = 0
+        for _ in range(60):
+            out = b.pick()
+            gated = [i for i in out if i["fault"] != "custom" and b.needs_approval(i["fault"])]
+            if gated:
+                assert len(out) == 1 and bag_picks == len(judge.FAULT_IDS) - 1, (seed, bag_picks)
+                bag_picks = 0
+                continue
+            for i in out:
+                assert judge.target_of(i["svc"], i["fault"]) not in b.approval_svcs  # self-healing slots only
+                if i["fault"] != "custom":
+                    bag_picks += 1
