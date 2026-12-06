@@ -1,0 +1,12 @@
+# Fast redeploy: reuse the last full image (system packages, Python deps, dashboard build) and only swap the
+# repo code and the arc-harness bundle (vendor/arc -> /opt/arc). Used by deploy/quick.sh. Takes a few minutes
+# instead of ~15. Use the full deploy/Dockerfile whenever requirements.txt, the dashboard or system deps change.
+ARG BASE
+FROM ${BASE}
+USER root
+WORKDIR /app
+COPY . .
+RUN if [ -x vendor/arc/arc-rc1 ]; then rm -rf /opt/arc && mv vendor/arc /opt/arc; fi \
+    && rm -rf vendor tests/__pycache__ \
+    && chown -R sentinel /app /opt/arc
+USER sentinel
