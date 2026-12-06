@@ -34,6 +34,8 @@ Cloud Run's disk is wiped on every deploy, so the supervisor (PID 1) snapshots t
   old one for a hand-off (`handoff.json`), waits <=25 s for its final snapshot, then takes the lease (`lease.json`);
   the old instance is fenced and never uploads again, so it can't overwrite newer state.
 - Running: snapshot every 60 s (`SENTINEL_STATE_INTERVAL_S`), uploaded only when the content hash changed.
+  SQLite databases are always included whatever their size (the harness's `arcmate.sqlite` holds every ArcMate and
+  chat); other files over `SENTINEL_STATE_MAX_FILE_MB` (50) are skipped and listed in `GET /api/admin/state`.
 - SIGTERM (10 s grace): final snapshot first (<=6 s), then all processes are stopped in parallel.
 - If the restore fails (bucket unreadable), uploads stay disabled so an empty disk never overwrites the bucket.
 - Reset for a clean demo: `--update-env-vars SENTINEL_STATE_RESET=<new value>` (applied once per value), or
