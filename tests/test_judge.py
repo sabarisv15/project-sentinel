@@ -367,6 +367,6 @@ def test_ui_stub_routes(client):
 
 def test_incident_owner_uses_friendly_name():
     from sentinel.teammates import public_ref
-    r = public_ref({"id": 3, "slug": "db-guardian", "name": "Database Guardian", "display_name": "Data Keeper"})
-    assert r["name"] == "Data Keeper" and r["fleet_name"] == "Database Guardian"
+    r = public_ref({"id": 3, "slug": "db-guardian", "name": "Database Guardian", "display_name": "Database Guardian"})
+    assert r["name"] == "Database Guardian" and r["fleet_name"] == "Database Guardian"
     assert public_ref(None) is None

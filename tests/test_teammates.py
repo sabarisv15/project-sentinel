@@ -39,7 +39,7 @@ def test_routing_owner_consults_and_stats(fleet):
     assert [c["name"] for c in asg["consults"]] == ["Edge & Orders Guardian"]
     texts = [t["text"] for t in db.timeline(iid)]
     # the timeline uses the same friendly names as the UI and the chaos response
-    assert "assigned to Payments Buddy" in texts and "consulting Orders Keeper" in texts
+    assert "assigned to Payments On-call" in texts and "consulting Edge & Orders Guardian" in texts
     owner = by_name(fleet, "Payments On-call")
     assert owner["status"] == "investigating" and owner["current_incident_id"] == iid
     db.create_action(iid, "restart", "payments", {}, "pending_approval", "medium")
