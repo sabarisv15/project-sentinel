@@ -22,6 +22,20 @@ autonomous mode), wait for a human approval in the dashboard, or refuse.
     sentinelctl verify INC-1 --svc payments
     sentinelctl note INC-1 "metrics analyst: pool_in_use pinned at 20/20 since 12:01:03"
 
+Connectors (GitHub, Gmail, Google Drive). Reads run at once; every write only PROPOSES: it shows an Approve/Decline
+card in ArcNave and runs only after a person approves (check with `sentinelctl connector status conn-7`).
+    sentinelctl connectors                                  (which are Connected / Not connected - setup needed)
+    sentinelctl github issues [--repo o/r] [--state open] ; github pulls ; github ci [--ref main]
+    sentinelctl github file README.md [--repo o/r] [--ref main]
+    sentinelctl github create-issue --title "..." --body "..." [--labels bug,incident] [--incident INC-1]
+    sentinelctl github comment 42 --body "..." [--repo o/r]
+    sentinelctl gmail search "from:alerts newer_than:1d" ; gmail read <message-id>
+    sentinelctl gmail send --to oncall@example.com --subject "..." --body "..."   (a draft is created first;
+                                                                                    allowlisted recipients only)
+    sentinelctl drive search "postmortem" ; drive read <file-id>
+    sentinelctl drive upload --name notes.md --file notes.md
+    sentinelctl report email INC-1 --to oncall@example.com ; report upload INC-1   (incident report, approval only)
+
 Output is compact JSON on stdout (lists are truncated with --limit). Exit code 0 ok, 1 API error, 2 usage error.
 Env: SENTINEL_API_URL (default http://127.0.0.1:8000), SENTINEL_API_TOKEN (optional bearer), SENTINEL_ACTOR.
 """
@@ -189,7 +203,11 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("text")
     c.add_argument("--kind", default="note")
 
+    _connector_parsers(sub)
+
     a = p.parse_args(argv)
+    if a.cmd in ("connectors", "connector", "github", "gmail", "drive", "report"):
+        return _connector_cmd(a)
 
     if a.cmd == "overview":
         _out(_req("GET", "/overview"))
@@ -268,6 +286,147 @@ def main(argv: list[str] | None = None) -> int:
         _out(_req("POST", f"/incidents/{a.incident}/verify", body={"svc": a.svc, "window_s": a.window}, timeout=a.window + 30))
     elif a.cmd == "note":
         _out(_req("POST", f"/incidents/{a.incident}/timeline", body={"actor": _actor(), "kind": a.kind, "text": a.text}))
+    return 0
+
+
+def _iid(v) -> int | None:
+    if v in (None, ""):
+        return None
+    return int(str(v).upper().removeprefix("INC-"))
+
+
+def _connector_parsers(sub) -> None:
+    def common(c, write: bool = False, repo: bool = True):
+        if repo:
+            c.add_argument("--repo", help="owner/repo (must be in GITHUB_REPOS; optional when only one)")
+        if write:
+            c.add_argument("--incident", help="incident id (INC-1 or 1): the card goes to its owner's chat")
+            c.add_argument("--teammate", help="ArcMate (fleet) id whose chat gets the approval card")
+            c.add_argument("--reason", default="")
+        return c
+
+    sub.add_parser("connectors", help="connector status: Connected only when configured and healthy")
+    c = sub.add_parser("connector", help="status of a proposed connector write")
+    c.add_argument("op", choices=["status", "list"])
+    c.add_argument("target", nargs="?", help="conn-7 or 7")
+
+    gh = sub.add_parser("github", help="GitHub: issues, pulls, file, ci; create-issue/comment need approval")
+    gs = gh.add_subparsers(dest="op", required=True)
+    for n in ("issues", "pulls"):
+        x = common(gs.add_parser(n))
+        x.add_argument("--state", default="open", choices=["open", "closed", "all"])
+        x.add_argument("--limit", type=int, default=20)
+        if n == "issues":
+            x.add_argument("--labels")
+    x = common(gs.add_parser("file"))
+    x.add_argument("path")
+    x.add_argument("--ref")
+    x = common(gs.add_parser("ci"))
+    x.add_argument("--ref")
+    x = common(gs.add_parser("create-issue"), True)
+    x.add_argument("--title", required=True)
+    x.add_argument("--body", default="")
+    x.add_argument("--body-file")
+    x.add_argument("--labels", default="")
+    x = common(gs.add_parser("comment"), True)
+    x.add_argument("number", type=int)
+    x.add_argument("--body", default="")
+    x.add_argument("--body-file")
+
+    gm = sub.add_parser("gmail", help="Gmail: search, read; send needs approval + allowlisted recipients")
+    gms = gm.add_subparsers(dest="op", required=True)
+    x = gms.add_parser("search")
+    x.add_argument("query", nargs="?", default="")
+    x.add_argument("--limit", type=int, default=10)
+    x = gms.add_parser("read")
+    x.add_argument("id")
+    x = common(gms.add_parser("send"), True, repo=False)
+    x.add_argument("--to", required=True, help="comma-separated")
+    x.add_argument("--cc", default="")
+    x.add_argument("--subject", required=True)
+    x.add_argument("--body", default="")
+    x.add_argument("--body-file")
+
+    dr = sub.add_parser("drive", help="Google Drive: search, read; upload needs approval")
+    drs = dr.add_subparsers(dest="op", required=True)
+    x = drs.add_parser("search")
+    x.add_argument("query", nargs="?", default="")
+    x.add_argument("--limit", type=int, default=10)
+    x = drs.add_parser("read")
+    x.add_argument("id")
+    x = common(drs.add_parser("upload"), True, repo=False)
+    x.add_argument("--name", required=True)
+    x.add_argument("--file")
+    x.add_argument("--content")
+    x.add_argument("--folder")
+
+    rp = sub.add_parser("report", help="email or upload an incident report (always via an approval card)")
+    rp.add_argument("op", choices=["email", "upload"])
+    rp.add_argument("incident")
+    rp.add_argument("--to", default="")
+    rp.add_argument("--cc", default="")
+    rp.add_argument("--subject")
+    rp.add_argument("--teammate")
+    rp.add_argument("--reason", default="")
+
+
+def _text_arg(a, key: str = "body") -> str:
+    f = getattr(a, f"{key}_file", None) or (getattr(a, "file", None) if key == "content" else None)
+    if f:
+        with (sys.stdin if f == "-" else open(f)) as fh:
+            return fh.read()
+    return getattr(a, key, "") or ""
+
+
+def _csv(v: str | None) -> list[str]:
+    return [x.strip() for x in str(v or "").split(",") if x.strip()]
+
+
+def _connector_cmd(a) -> int:
+    if a.cmd == "connectors":
+        _out(_req("GET", "/connectors"))
+        return 0
+    if a.cmd == "connector":
+        if a.op == "list" or not a.target:
+            _out(_req("GET", "/connectors/actions"), 20)
+        else:
+            _out(_req("GET", f"/connectors/actions/{str(a.target).lower().removeprefix('conn-')}"))
+        return 0
+    if a.cmd == "report":
+        body = {"incident_id": _iid(a.incident), "connector": "gmail" if a.op == "email" else "drive",
+                "teammate_id": a.teammate, "reason": a.reason}
+        if a.op == "email":
+            if not a.to:
+                print(json.dumps({"error": "report email needs --to"}), file=sys.stderr)
+                return 2
+            body |= {"to": _csv(a.to), "cc": _csv(a.cc), "subject": a.subject}
+        _out(_req("POST", "/connectors/report", body=body))
+        return 0
+    reads = {("github", "issues"): lambda: {"repo": a.repo, "state": a.state, "limit": a.limit, "labels": a.labels},
+             ("github", "pulls"): lambda: {"repo": a.repo, "state": a.state, "limit": a.limit},
+             ("github", "file"): lambda: {"repo": a.repo, "path": a.path, "ref": a.ref},
+             ("github", "ci"): lambda: {"repo": a.repo, "ref": a.ref},
+             ("gmail", "search"): lambda: {"q": a.query, "limit": a.limit},
+             ("gmail", "read"): lambda: {"id": a.id},
+             ("drive", "search"): lambda: {"q": a.query, "limit": a.limit},
+             ("drive", "read"): lambda: {"id": a.id}}
+    key = (a.cmd, a.op)
+    if key in reads:
+        params = {k: v for k, v in reads[key]().items() if v not in (None, "")}
+        _out(_req("POST", f"/connectors/{a.cmd}/read", body={"op": a.op, "params": params}))
+        return 0
+    writes = {("github", "create-issue"): ("create_issue", lambda: {"repo": a.repo, "title": a.title,
+                                                                    "body": _text_arg(a), "labels": _csv(a.labels)}),
+              ("github", "comment"): ("comment", lambda: {"repo": a.repo, "number": a.number, "body": _text_arg(a)}),
+              ("gmail", "send"): ("send", lambda: {"to": _csv(a.to), "cc": _csv(a.cc), "subject": a.subject,
+                                                   "body": _text_arg(a)}),
+              ("drive", "upload"): ("upload_report", lambda: {"name": a.name, "content": _text_arg(a, "content"),
+                                                              "folder_id": a.folder})}
+    op, mk = writes[key]
+    params = {k: v for k, v in mk().items() if v not in (None, "")}
+    _out(_req("POST", f"/connectors/{a.cmd}/propose", body={
+        "op": op, "params": params, "reason": a.reason, "incident_id": _iid(a.incident), "teammate_id": a.teammate,
+        "requested_by": _actor()}))
     return 0
 
 

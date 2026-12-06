@@ -42,6 +42,8 @@ async def lifespan(app: FastAPI):
     try:  # ArcNave: incident steps -> each ArcMate's chat page
         from . import arcnave
         arcnave.install(eng.db, getattr(eng, "fleet", None))
+        from .connectors import gate as _cgate
+        _cgate.install_arcnave(eng.db)  # connector approval cards -> the ArcMate's chat
     except Exception as e:  # never block the API on the front end
         print(f"[api] arcnave mirror not installed: {e}", flush=True)
     if os.environ.get("SENTINEL_ENGINE", "1") != "0":
@@ -441,10 +443,157 @@ def me(request: Request):
             "scopes": w.get("scopes", [])}
 
 
+# ------------------------------------------------------------------------------------------ connectors
+# Real GitHub / Gmail / Google Drive connectors (sentinel/connectors). Status is public (no secrets); reads and write
+# proposals are for ArcMates (agent gateway secret) or the admin token only, never anonymous open-mode visitors;
+# every write waits for a human Approve on its card.
+def require_connector_caller(request: Request) -> None:
+    from . import judge
+    from .connectors.agent_auth import is_agent
+    if is_agent(request.headers) or judge.token_role(request) == "admin":
+        return
+    raise HTTPException(403, "Connector reads and write proposals are only available to ArcMates (sentinelctl) "
+                             "or with the admin token.")
+
+
+def require_human_approver(request: Request) -> None:
+    from .connectors.agent_auth import HEADER
+    if request.headers.get(HEADER) or request.headers.get("X-Sentinel-Agent"):
+        raise HTTPException(403, "ArcMates cannot approve their own connector actions; a person must.")
+    require_judge(request)
+
+
+CONNECTOR_AUTH = [Depends(require_connector_caller)]
+APPROVER_AUTH = [Depends(require_human_approver)]
+
+
+def _conn_err(e) -> HTTPException:
+    return HTTPException(getattr(e, "status", 502), str(e))
+
+
 @app.get("/api/connectors")
-def connectors():
-    """Sentinel has no external connectors; the UI only lists them."""
-    return {"connectors": [], "items": []}
+def connectors(refresh: int = 0):
+    """GitHub, Gmail, Google Drive: "connected" only when the env is set AND the live health check passes."""
+    from . import connectors as conn
+    items = [s | {"enabled": s["connected"]} for s in conn.statuses(force=bool(refresh))]
+    return {"managed": True, "servers": items, "connectors": items, "items": items,
+            "note": "Connectors are configured by the operator (Secret Manager env). Writes always need your OK."}
+
+
+@app.get("/api/connectors/actions")
+def connector_actions(status: str | None = None, limit: int = 50):
+    from .connectors import gate
+    return [gate.public(a) for a in gate.list_actions(db(), status, min(int(limit), 200))]
+
+
+@app.get("/api/connectors/actions/{aid}")
+def connector_action(aid: int):
+    from .connectors import gate
+    a = gate.get_action(db(), aid)
+    if a is None:
+        raise HTTPException(404, "connector action not found")
+    return gate.public(a)
+
+
+@app.post("/api/connectors/actions/{aid}/approve", dependencies=APPROVER_AUTH)
+def connector_approve(aid: int, body: dict = Body(default={})):
+    from .connectors import gate
+    try:
+        return gate.approve(db(), aid, str(body.get("by") or "operator")[:80], safe=engine().safe)
+    except KeyError:
+        raise HTTPException(404, "connector action not found")
+    except PermissionError as e:
+        raise HTTPException(423, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post("/api/connectors/actions/{aid}/reject", dependencies=APPROVER_AUTH)
+def connector_reject(aid: int, body: dict = Body(default={})):
+    from .connectors import gate
+    try:
+        return gate.reject(db(), aid, str(body.get("by") or "operator")[:80], str(body.get("reason") or "")[:500],
+                           safe=engine().safe)
+    except KeyError:
+        raise HTTPException(404, "connector action not found")
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post("/api/connectors/report", dependencies=CONNECTOR_AUTH)
+def connector_report(body: dict = Body(...)):
+    """Email (Gmail) or upload (Drive) an incident report. Always becomes an approval card first."""
+    from .connectors import ConnectorError, gate
+    try:
+        iid = int(body.get("incident_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(422, "incident_id is required")
+    inc = db().get_incident(iid)
+    if inc is None:
+        raise HTTPException(404, "incident not found")
+    try:
+        md = engine().reporter.report(iid)
+    except KeyError:
+        raise HTTPException(404, "incident not found")
+    via = str(body.get("connector") or body.get("via") or "").lower()
+    fname = f"incident-INC-{iid}-report.md"
+    title = str(inc.get("title") or f"INC-{iid}")[:150]
+    try:
+        if via == "gmail":
+            params = {"to": body.get("to"), "cc": body.get("cc"),
+                      "subject": body.get("subject") or f"Incident report INC-{iid}: {title}",
+                      "body": f"Incident report for INC-{iid} ({inc.get('status')}): {title}\n\n{md}",
+                      "attachment_name": fname, "attachment_text": md}
+            op = "send"
+        elif via == "drive":
+            params, op = {"name": body.get("name") or fname, "content": md, "folder_id": body.get("folder_id")}, \
+                "upload_report"
+        else:
+            raise HTTPException(422, "connector must be gmail or drive")
+        return gate.propose(db(), via, op, params, "arcmate", str(body.get("reason") or f"incident report INC-{iid}"),
+                            iid, body.get("teammate_id"), safe=engine().safe)
+    except ConnectorError as e:
+        raise _conn_err(e)
+
+
+@app.get("/api/connectors/{name}")
+def connector_status(name: str, refresh: int = 0):
+    from . import connectors as conn
+    try:
+        return conn.get(name).status(force=bool(refresh))
+    except conn.ConnectorError as e:
+        raise _conn_err(e)
+
+
+@app.post("/api/connectors/{name}/read", dependencies=CONNECTOR_AUTH)
+def connector_read(name: str, body: dict = Body(...)):
+    from . import connectors as conn
+    try:
+        c = conn.get(name)
+        op = str(body.get("op") or "")
+        out = c.read(op, body.get("params") or {})
+    except conn.ConnectorError as e:
+        raise _conn_err(e)
+    except TypeError as e:  # wrong/missing params for the read
+        raise HTTPException(422, f"bad params for {name}.{body.get('op')}: {e}")
+    try:
+        engine().safe.record("connector_read", "arcmate", f"{c.name}.{op}", connector=c.name)
+    except Exception:
+        pass
+    return {"connector": c.name, "op": op, "result": out}
+
+
+@app.post("/api/connectors/{name}/propose", dependencies=CONNECTOR_AUTH)
+def connector_propose(name: str, body: dict = Body(...)):
+    from .connectors import ConnectorError, gate
+    try:
+        return gate.propose(db(), name, str(body.get("op") or ""), body.get("params") or {},
+                            str(body.get("requested_by") or "arcmate")[:80], str(body.get("reason") or ""),
+                            body.get("incident_id"), body.get("teammate_id"), safe=engine().safe)
+    except ConnectorError as e:
+        raise _conn_err(e)
+    except TypeError as e:
+        raise HTTPException(422, f"bad params for {name}.{body.get('op')}: {e}")
 
 
 @app.get("/api/models")

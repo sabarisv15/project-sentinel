@@ -148,7 +148,13 @@ def _admin_headers() -> dict:
     # the admin token lives only here (gateway / backend); ArcMate's sandbox never sees it
     t = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
     # agent identity: never gets the SENTINEL_OPEN anonymous-admin grant
-    return {"X-Sentinel-Token": t, "X-Sentinel-Agent": "arcmate"} if t else {"X-Sentinel-Agent": "arcmate"}
+    h = {"X-Sentinel-Token": t, "X-Sentinel-Agent": "arcmate"} if t else {"X-Sentinel-Agent": "arcmate"}
+    try:  # connector reads/proposals: the API only serves them to this gateway (or an admin token)
+        from ..connectors.agent_auth import HEADER, secret
+        h[HEADER] = secret()
+    except Exception:
+        pass
+    return h
 
 
 def _api(method: str, path: str, body: Any = None, timeout: float = 15.0) -> tuple[int, Any]:
@@ -184,6 +190,12 @@ GATEWAY_RULES: list[tuple[str, re.Pattern, Callable[[dict], dict] | None]] = [
     ("POST", re.compile(r"^/api/actions/propose$"), _force("proposed_by", "arcmate")),
     ("POST", re.compile(rf"^/api/incidents/{_ID}/verify$"), None),
     ("POST", re.compile(rf"^/api/incidents/{_ID}/timeline$"), _force("actor", "arcmate")),
+    # connectors: status + reads, and write PROPOSALS (each becomes an approval card). Never approve/reject.
+    ("GET", re.compile(r"^/api/connectors(/(github|gmail|drive))?$"), None),
+    ("GET", re.compile(r"^/api/connectors/actions(/\d+)?$"), None),
+    ("POST", re.compile(r"^/api/connectors/(github|gmail|drive)/read$"), None),
+    ("POST", re.compile(r"^/api/connectors/(github|gmail|drive)/propose$"), _force("requested_by", "arcmate")),
+    ("POST", re.compile(r"^/api/connectors/report$"), None),
 ]
 
 

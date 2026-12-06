@@ -1,0 +1,31 @@
+"""Real connectors for ArcMates: GitHub, Gmail, Google Drive. See base.py (rules) and gate.py (approval gate)."""
+from __future__ import annotations
+
+from .base import Connector, ConnectorError, NotAllowed, NotConnected  # noqa: F401
+from .github import GitHub
+from .google import Drive, Gmail
+
+REGISTRY: dict[str, Connector] = {}
+
+
+def registry() -> dict[str, Connector]:
+    if not REGISTRY:
+        for c in (GitHub(), Gmail(), Drive()):
+            REGISTRY[c.name] = c
+    return REGISTRY
+
+
+def get(name: str) -> Connector:
+    c = registry().get(str(name or "").lower())
+    if c is None:
+        raise ConnectorError(f"unknown connector {name}; available: {sorted(registry())}", 404)
+    return c
+
+
+def statuses(force: bool = False) -> list[dict]:
+    return [c.status(force) for c in registry().values()]
+
+
+def reset() -> None:
+    """Tests: drop cached health/tokens."""
+    REGISTRY.clear()

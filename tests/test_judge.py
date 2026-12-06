@@ -361,7 +361,9 @@ def test_ui_stub_routes(client):
     c = client
     me = c.get("/api/me").json()
     assert me["role"] and "open" in me
-    assert c.get("/api/connectors").json()["connectors"] == []
+    cs = c.get("/api/connectors").json()["connectors"]  # real connectors; never "connected" without env + health
+    assert {x["name"] for x in cs} == {"github", "gmail", "drive"}
+    assert all(x["connected"] is False or x["state"] == "connected" for x in cs)
     assert isinstance(c.get("/api/models").json()["models"], list)
 
 
