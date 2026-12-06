@@ -379,3 +379,43 @@ def test_rebuild_script_brings_back_a_ui_deleted_mate_offline(tmp_path):
                                                           ("assistant", "3 new mails, 1 needs a reply.")]
     finally:
         h2.stop()
+
+
+def test_live_export_does_not_defeat_unchanged_snapshots(tmp_path, monkeypatch):
+    """With a harness answering, two snapshots of the same state must hash the same (no timestamp in the export)."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/v1/teammates/"):
+                b = {"teammate": {"id": "m1", "name": "Mate"}}
+            elif self.path.endswith("/messages"):
+                b = [{"id": 1, "role": "assistant", "kind": "final", "text": "hi", "ts": 1.0}]
+            elif self.path.startswith("/v1/sessions/"):
+                b = {"session": {"id": "tm-m1", "title": "", "created": 1.0, "updated": 1.0}}
+            else:
+                b = {"teammates": [{"id": "m1"}], "deleted": []}
+            data = json.dumps(b).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("ARCMATE_URL", f"http://127.0.0.1:{srv.server_address[1]}")
+        var = tmp_path / "var"
+        (var / "arcmate").mkdir(parents=True)
+        s = StateSync(DirBackend(tmp_path / "b"), roots={"var": var}, instance_id="A")
+        s.boot()
+        assert s.snapshot()["detail"] == "uploaded"
+        assert s.last_export["live"] and s.last_export["teammates"] == 1
+        assert s.snapshot()["detail"] == "unchanged"
+    finally:
+        srv.shutdown()
