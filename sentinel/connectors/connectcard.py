@@ -85,7 +85,7 @@ def card_event(row: dict, state: str = "not_connected", account: str = "", base:
                 "dedupe_key": f"connect-card-{row['id']}", "replace": True}
     who = f" as {row['account_hint']}" if row.get("account_hint") else ""
     return {"kind": "info", "title": f"Sign in to {title}"[:200],
-            "body": f"Press {label}{who} to let me use {title}. You sign in with {INFO[cid][1].title()} yourself; "
+            "body": f"Press {label}{who} to let me use {title}. You sign in with {"GitHub" if provider == "github" else "Google"} yourself; "
                     "no password or code goes into this chat.",
             "severity": "info", "source": "sentinel", "link": url,
             "data": {"step": "connect_card", "card_id": f"connect-card-{row['id']}", "connector": conn,

@@ -554,7 +554,8 @@ def _connector_cmd(a) -> int:
     op, mk = writes[key]
     params = {k: v for k, v in mk().items() if v not in (None, "")}
     _out(_req("POST", f"/connectors/{a.cmd}/propose", body={
-        "op": op, "params": params, "reason": a.reason, "incident_id": _iid(a.incident), "teammate_id": a.teammate,
+        "op": op, "params": params, "reason": a.reason, "incident_id": _iid(a.incident),
+        "teammate_id": a.teammate or (None if a.incident else (_me(None) or None)),
         "requested_by": _actor()}))
     return 0
 
