@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Any
@@ -48,15 +49,24 @@ async def lifespan(app: FastAPI):
         print(f"[api] arcnave mirror not installed: {e}", flush=True)
     try:  # connectors connected in the UI earlier: read back from Secret Manager (env wins)
         from .connectors import secretstore as _cstore
-        await asyncio.wait_for(asyncio.to_thread(_cstore.load_persisted), 30)  # keeps loading after a timeout
+        await asyncio.wait_for(asyncio.to_thread(_cstore.load_persisted), 45)  # keeps loading after a timeout
     except Exception as e:
         print(f"[api] connector secrets not loaded: {type(e).__name__}", flush=True)
+    _resync_stop = threading.Event()
+    try:
+        from .connectors import secretstore as _cstore
+        if _cstore.enabled():
+            threading.Thread(target=_cstore.resync_loop, args=(_resync_stop,), daemon=True,
+                             name="connector-secret-resync").start()
+    except Exception as e:
+        print(f"[api] connector secret re-sync not started: {type(e).__name__}", flush=True)
     if os.environ.get("SENTINEL_ENGINE", "1") != "0":
         eng.start()
     stop = asyncio.Event()
     rec = asyncio.create_task(_reconcile_loop(stop)) if os.environ.get("SENTINEL_CHAOS_AUTOCLEAR", "1") != "0" \
         else None
     yield
+    _resync_stop.set()
     stop.set()
     if rec:
         rec.cancel()
