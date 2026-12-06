@@ -1029,6 +1029,18 @@ def report(iid: int, request: Request):
     return PlainTextResponse(md, media_type="text/markdown")
 
 
+@app.get("/api/incidents/{iid}/trajectory.md")
+def incident_trajectory_md(iid: int):
+    """incident-<N>-trajectory.md: every step with its time (also attached to the owner ArcMate's final reply)."""
+    from . import trajectory
+    try:
+        md = trajectory.build(db(), iid)
+    except KeyError:
+        raise HTTPException(404, "incident not found")
+    return PlainTextResponse(md, media_type="text/markdown; charset=utf-8",
+                             headers={"Content-Disposition": f'attachment; filename="{trajectory.file_name(iid)}"'})
+
+
 @app.get("/api/incidents/{iid}/report.md")
 def incident_report_md(iid: int):
     """The full technical incident report (written on resolve; generated on demand before that)."""
